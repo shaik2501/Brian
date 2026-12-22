@@ -1073,10 +1073,24 @@ fn remember_edit() -> Option<String> {
     name
 }
 
-fn refocus_edit() {
-    if let Some(SendEl(n, e)) = LAST_EDIT.lock().unwrap().as_ref() {
-        uia::refocus(n, e);
+/// Put the keyboard focus back into the field that was clicked last and check that it really is there (by name, or a
+/// text field under the same place). False when there is no remembered field or it would not take the focus.
+fn refocus_edit() -> bool {
+    let guard = LAST_EDIT.lock().unwrap();
+    let Some(SendEl(n, e)) = guard.as_ref() else { return false };
+    uia::refocus(n, e);
+    std::thread::sleep(Duration::from_millis(70));
+    let ok = |p: &uia::Probe| (!n.is_empty() && &p.1 == n) || crate::clickguard::can_type_into(p.0, false, None) && p.0 != 50030;
+    if uia::focused_probe().is_some_and(|p| ok(&p)) {
+        return true;
     }
+    // it would not take the focus by name: click it where it is (the working window is in front at this point)
+    if let Some((cx, cy)) = uia::element_center(e) {
+        let _ = input::click_fast(cx, cy, "left", 1);
+        std::thread::sleep(Duration::from_millis(80));
+        return uia::focused_probe().is_some_and(|p| ok(&p));
+    }
+    false
 }
 
 /// Where the user's focus belongs during a task: their own window at the start, replaced only when the user moves
@@ -1562,12 +1576,20 @@ fn guarded_inner(sh: &Shared, em: &Emitter, action: &Action, frame: &screen::Fra
     let prev = winlist::root(apps::fg().0 as isize);
     let keys = matches!(action, Action::TypeText { .. } | Action::PressKeys { .. });
     if keys && prev != tgt.hwnd {
-        if !winlist::restore_focus(tgt.hwnd) {
+        // no synthetic key goes to whatever has the focus now (the user's film or document)
+        if !(winlist::exists(tgt.hwnd) && apps::activate_quiet(windows::Win32::Foundation::HWND(tgt.hwnd as *mut _))) {
             anyhow::bail!("the working window could not take focus, so nothing was typed or pressed");
         }
-        // the field that was clicked lost its keyboard focus with the window: put it back before typing
-        if matches!(action, Action::TypeText { .. }) {
-            refocus_edit();
+        // the field that was clicked lost its keyboard focus with the window: put it back and check it before typing
+        let field_keys = match action {
+            Action::TypeText { .. } => true,
+            Action::PressKeys { keys } => crate::clickguard::field_key(keys),
+            _ => false,
+        };
+        if field_keys && !refocus_edit() {
+            // hand the focus back at once; nothing was sent
+            let _ = apps::activate_quiet(windows::Win32::Foundation::HWND(prev as *mut _));
+            anyhow::bail!("not typed: no text field has the focus. Click the field first, then type.");
         }
     }
     send_to_working(action, frame, s, elem, tgt)
@@ -2984,10 +3006,20 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                     let (l, r, t, bt) = (a.min(c), a.max(c), b.min(d), b.max(d));
                     let sx = |v: i64| frame.screen_x + (v as f32 / 1000.0 * frame.screen_w as f32) as i32;
                     let sy = |v: i64| frame.screen_y + (v as f32 / 1000.0 * frame.screen_h as f32) as i32;
-                    let mut names: Vec<String> = elems.iter().filter(|e| e.cx >= sx(l) && e.cx <= sx(r) && e.cy >= sy(t) && e.cy <= sy(bt) && !e.name.trim().is_empty()).map(|e| e.name.trim().to_string()).collect();
-                    names.dedup();
-                    let (text, how) = if names.len() >= 1 {
+                    // text boxes and documents give their content (TextPattern or ValuePattern), everything else its name
+                    let inside: Vec<&uia::Elem> = elems.iter().filter(|e| e.cx >= sx(l) && e.cx <= sx(r) && e.cy >= sy(t) && e.cy <= sy(bt)).collect();
+                    let items: Vec<(&str, &str, Option<String>)> = inside.iter().map(|e| (e.ctype, e.name.as_str(), if matches!(e.ctype, "Edit" | "Document" | "ComboBox") { uia::content_of(e) } else { None })).collect();
+                    let names: Vec<String> = crate::clickguard::read_text_lines(&items);
+                    let px = |v: i64, n: u32| (v as f32 / 1000.0 * n as f32) as u32;
+                    let ocr = || crate::ocr::crop_png(&frame.jpeg, px(l, frame.width), px(t, frame.height), px(r, frame.width), px(bt, frame.height)).and_then(crate::ocr::recognize);
+                    let (text, how) = if !names.is_empty() && !crate::clickguard::too_little_text(&names) {
                         (names.into_iter().take(60).collect::<Vec<_>>().join("\n"), "from the page structure")
+                    } else if !names.is_empty() {
+                        // almost no text from the structure: the picture is read too
+                        match ocr() {
+                            Ok(p) if !p.trim().is_empty() => (format!("{}\n{}", names.join("\n"), p), "from the page structure and read from the picture (table columns can be missing)"),
+                            _ => (names.join("\n"), "from the page structure"),
+                        }
                     } else {
                         let px = |v: i64, n: u32| (v as f32 / 1000.0 * n as f32) as u32;
                         match crate::ocr::crop_png(&frame.jpeg, px(l, frame.width), px(t, frame.height), px(r, frame.width), px(bt, frame.height)).and_then(crate::ocr::recognize) {
@@ -3619,7 +3651,10 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                     }
                 }
                 // typing needs a text field with the focus: otherwise nothing is typed and the model clicks the field first
-                if let Action::TypeText { .. } = &action {
+                // (only while the working window itself has the focus; otherwise the field gets it back just before typing)
+                if matches!(&action, Action::TypeText { .. }) && tgt.hwnd != 0 && winlist::root(apps::fg().0 as isize) != tgt.hwnd {
+                    // checked after the focus is put back into the clicked field (guarded_inner)
+                } else if let Action::TypeText { .. } = &action {
                     if let Some(p) = uia::focused_probe() {
                         let (_, fexe) = apps::foreground_info();
                         let browser = ["chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe"].iter().any(|b| fexe.eq_ignore_ascii_case(b));

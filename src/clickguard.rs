@@ -210,3 +210,65 @@ mod state_tests {
         assert!(!state_effect("click via UIA: Invoke [Button] 'Save'", None));
     }
 }
+
+/// A key press that belongs to the text field that was clicked last (so the field gets the focus back first).
+/// Never a browser or window command (ctrl+t, alt+f4, win+...).
+pub fn field_key(keys: &str) -> bool {
+    let k = keys.to_lowercase().replace(' ', "");
+    matches!(k.as_str(), "enter" | "return" | "tab" | "shift+tab" | "backspace" | "delete" | "escape" | "esc" | "up" | "down" | "left" | "right" | "home" | "end" | "ctrl+a" | "pageup" | "pagedown")
+}
+
+#[cfg(test)]
+mod field_key_tests {
+    use super::field_key;
+    #[test]
+    fn only_keys_of_the_field_return_the_focus_to_it() {
+        for k in ["Enter", "tab", "ctrl+a", "Down", "backspace"] {
+            assert!(field_key(k), "{k}");
+        }
+        for k in ["ctrl+t", "alt+f4", "win+d", "ctrl+w", "alt+left", "f5", "ctrl+l"] {
+            assert!(!field_key(k), "{k}");
+        }
+    }
+}
+
+/// The text read_text hands back for a region: the content of text boxes and documents (all their lines) in place of
+/// their names, and the names of everything else; in the order of the screen, without repeats.
+/// `items` = (control type, name, content when it could be read).
+pub fn read_text_lines(items: &[(&str, &str, Option<String>)]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (ct, name, content) in items {
+        let name = name.trim();
+        let text = match content {
+            Some(c) if matches!(*ct, "Edit" | "Document" | "ComboBox") && !c.trim().is_empty() => c.trim().to_string(),
+            _ => name.to_string(),
+        };
+        if !text.is_empty() && out.last().map_or(true, |l| *l != text) && !out.contains(&text) {
+            out.push(text);
+        }
+    }
+    out
+}
+
+/// Almost no text came from the page structure: the picture should be read too.
+pub fn too_little_text(lines: &[String]) -> bool {
+    lines.iter().map(|l| l.chars().filter(|c| c.is_alphabetic()).count()).sum::<usize>() < 8
+}
+
+#[cfg(test)]
+mod read_text_tests {
+    use super::*;
+    #[test]
+    fn a_text_box_gives_its_lines_not_its_number() {
+        let items = vec![("Text", "Notes", None), ("Edit", "4", Some("first line\nsecond line\nthird\nfourth".to_string())), ("Button", "Save", None)];
+        let l = read_text_lines(&items);
+        assert_eq!(l, vec!["Notes".to_string(), "first line\nsecond line\nthird\nfourth".to_string(), "Save".to_string()]);
+        assert!(!too_little_text(&l));
+    }
+    #[test]
+    fn a_box_that_exposes_only_a_number_needs_the_picture() {
+        let l = read_text_lines(&[("Edit", "4", None)]);
+        assert!(too_little_text(&l));
+        assert!(too_little_text(&[]));
+    }
+}

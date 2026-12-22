@@ -1148,3 +1148,27 @@ mod aumid_tests {
         assert_eq!(pick_by_aumid("Microsoft.Edge.Hotstar_ABC!App", &wins[2..]), None);
     }
 }
+
+/// Bring a window forward without any synthetic key: nothing may be sent to the window that has the focus now
+/// (the user's film or document). False when the window did not take the focus.
+pub fn activate_quiet(h: HWND) -> bool {
+    unsafe {
+        if IsIconic(h).as_bool() {
+            let _ = ShowWindow(h, SW_RESTORE);
+        }
+        if fg() == h {
+            return true;
+        }
+        let cur = GetCurrentThreadId();
+        let fgw = fg();
+        let fg_tid = GetWindowThreadProcessId(fgw, None);
+        let attached = fg_tid != 0 && fg_tid != cur && AttachThreadInput(cur, fg_tid, true).as_bool();
+        let _ = BringWindowToTop(h);
+        let _ = SetForegroundWindow(h);
+        if attached {
+            let _ = AttachThreadInput(cur, fg_tid, false);
+        }
+        sleep(Duration::from_millis(80));
+        fg() == h
+    }
+}

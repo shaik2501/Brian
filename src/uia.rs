@@ -886,3 +886,40 @@ pub fn focused_value_writable() -> Option<bool> {
 pub fn control_type_label(id: i32) -> String {
     control_type_name(id)
 }
+
+/// The centre of an element's rectangle (screen pixels), if it has one.
+pub fn element_center(e: &IUIAutomationElement) -> Option<(i32, i32)> {
+    unsafe {
+        let r = e.CurrentBoundingRectangle().ok()?;
+        if r.right <= r.left || r.bottom <= r.top {
+            return None;
+        }
+        Some(((r.left + r.right) / 2, (r.top + r.bottom) / 2))
+    }
+}
+
+/// The content of a text box or document: through TextPattern (all lines), else ValuePattern. None when the control
+/// exposes neither or holds nothing.
+pub fn content_of(e: &Elem) -> Option<String> {
+    unsafe {
+        if let Ok(p) = e.el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) {
+            if let Ok(r) = p.DocumentRange() {
+                if let Ok(t) = r.GetText(20_000) {
+                    let t = String::from_utf16_lossy(&t);
+                    if !t.trim().is_empty() {
+                        return Some(t);
+                    }
+                }
+            }
+        }
+        if let Ok(p) = e.el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
+            if let Ok(v) = p.CurrentValue() {
+                let v = String::from_utf16_lossy(&v);
+                if !v.trim().is_empty() {
+                    return Some(v);
+                }
+            }
+        }
+        None
+    }
+}
