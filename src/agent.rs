@@ -220,10 +220,13 @@ impl AgentHandle {
                     sh.cont.store(false, Ordering::SeqCst);
                     let s = settings.read().unwrap_or_else(|e| e.into_inner()).clone();
                     let started = Instant::now();
+                    crate::runlog::set_level(&s.log_level);
+                    crate::runlog::job_begin(&format!("{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)), &sh.last_cmd.lock().unwrap().clone(), &s.vision_engine);
                     crate::runlog::line(&format!("job start engine={}", s.vision_engine));
                     // a panic inside one task must not kill the agent thread (busy would stay set forever)
                     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rt.block_on(run_task(&s, cmd, &sh, &em))));
                     crate::runlog::line(&format!("job end {}ms{}", started.elapsed().as_millis(), match &res { Ok(Ok(())) => String::new(), Ok(Err(e)) => format!(" error: {}", crate::memory::secrets::redact(&e.to_string())), Err(_) => " panic".into() }));
+                    crate::runlog::job_end(&match &res { Ok(Ok(())) => "finished".to_string(), Ok(Err(e)) => format!("failed: {e}"), Err(_) => "failed: internal error".into() }, started.elapsed().as_millis());
                     match res {
                         Ok(Err(e)) => em.send(AgentEvent::Error(format!("{e}"))),
                         Err(_) => em.send(AgentEvent::Error("Brian hit an internal error and stopped that task".into())),

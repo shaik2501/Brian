@@ -35,8 +35,59 @@ fn stamp() -> String {
     format!("{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
 }
 
-/// Append one line (flushed). Rotates first when the file is over ~1 MB.
+// ---- per-job trace: every line logged while a job runs is also kept for last-job.log and the day's jobs file ----
+static JOB: Mutex<Option<(String, Vec<String>)>> = Mutex::new(None);
+/// 0 = off, 1 = normal, 2 = verbose
+static LEVEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
+
+pub fn set_level(l: &str) {
+    LEVEL.store(match l { "off" => 0, "verbose" => 2, _ => 1 }, std::sync::atomic::Ordering::Relaxed);
+}
+pub fn verbose() -> bool {
+    LEVEL.load(std::sync::atomic::Ordering::Relaxed) >= 2
+}
+
+/// Start a job trace. `input` is the typed text (or a transcript only when the user allowed that).
+pub fn job_begin(id: &str, input: &str, engine: &str) {
+    let first = format!("{} job {id} input={} engine={engine}", stamp(), crate::memory::secrets::redact(input));
+    *JOB.lock().unwrap_or_else(|e| e.into_inner()) = Some((id.to_string(), vec![first]));
+}
+
+/// Finish: write last-job.log (overwritten) and append the trace to the day's jobs file.
+pub fn job_end(outcome: &str, ms: u128) {
+    let Some((id, mut lines)) = JOB.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+    lines.push(format!("{} job {id} outcome={} total={ms}ms", stamp(), crate::memory::secrets::redact(outcome)));
+    if LEVEL.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        return;
+    }
+    let Some(dir) = FILE.lock().unwrap_or_else(|e| e.into_inner()).clone().and_then(|p| p.parent().map(|d| d.to_path_buf())) else { return };
+    write_job_files(&dir, &lines);
+}
+
+pub fn write_job_files(dir: &std::path::Path, lines: &[String]) {
+    let _ = std::fs::write(dir.join("last-job.log"), lines.join("\n") + "\n");
+    let day = stamp().chars().take(10).collect::<String>();
+    let p = dir.join(format!("jobs-{day}.log"));
+    for l in lines {
+        write_line(&p, l, MAX_BYTES);
+    }
+    write_line(&p, "", MAX_BYTES);
+}
+
+pub fn last_job_text() -> String {
+    std::fs::read_to_string(log_dir().join("last-job.log")).unwrap_or_default()
+}
+
+/// Append one line (flushed). Rotates first when the file is over ~5 MB.
 pub fn line(msg: &str) {
+    if LEVEL.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        return;
+    }
+    if let Some((_, v)) = JOB.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        if v.len() < 5000 {
+            v.push(format!("{} {}", stamp(), crate::memory::secrets::redact(&msg.replace(['\r', '\n'], " "))));
+        }
+    }
     let path = match FILE.lock().unwrap_or_else(|e| e.into_inner()).clone() {
         Some(p) => p,
         None => return,
@@ -113,6 +164,33 @@ mod tests {
         assert_eq!(transcript_line("open my bank", false), "transcript 12 chars");
         assert!(transcript_line("open my bank", true).ends_with("open my bank"));
         assert!(!transcript_line("key AIzaSyA1234567890abcdefghijklmnopqrstu", true).contains("AIzaSyA1234567890abcdefghijklmnopqrstu"));
+    }
+
+    #[test]
+    fn a_job_trace_has_its_fields_hides_keys_and_last_job_is_overwritten() {
+        let d = std::env::temp_dir().join(format!("brian-trace-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&d);
+        init(d.clone());
+        set_level("normal");
+        job_begin("j1", "open notepad key AIzaSyA1234567890abcdefghijklmnopqrstu", "gemini");
+        line("tool click ok 12ms");
+        line("error: key=AIzaSyA1234567890abcdefghijklmnopqrstu rejected");
+        job_end("done", 345);
+        let t = std::fs::read_to_string(d.join("last-job.log")).unwrap();
+        assert!(t.contains("job j1 input=") && t.contains("engine=gemini") && t.contains("tool click ok 12ms") && t.contains("outcome=done total=345ms"));
+        assert!(!t.contains("AIzaSyA1234567890abcdefghijklmnopqrstu"), "{t}");
+        job_begin("j2", "second", "local");
+        job_end("failed: x", 5);
+        let t2 = std::fs::read_to_string(d.join("last-job.log")).unwrap();
+        assert!(t2.contains("job j2") && !t2.contains("job j1"), "overwritten per job");
+        let day = std::fs::read_dir(&d).unwrap().filter_map(|e| e.ok()).any(|e| e.file_name().to_string_lossy().starts_with("jobs-"));
+        assert!(day, "the day's file keeps both");
+        set_level("off");
+        job_begin("j3", "x", "y");
+        job_end("done", 1);
+        assert!(std::fs::read_to_string(d.join("last-job.log")).unwrap().contains("job j2"), "off writes nothing");
+        set_level("normal");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

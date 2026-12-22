@@ -56,6 +56,8 @@ pub struct Settings {
     pub vad_end_ms: u32,
     /// write what you said into brian.log (off by default; only its length is logged otherwise)
     pub log_transcripts: bool,
+    /// "off", "normal" or "verbose": the technical job trace in logs\
+    pub log_level: String,
     pub bubble: bool,
     pub instant_commands: bool,
     pub local_verify: bool,
@@ -172,6 +174,7 @@ impl Default for Settings {
             mic_preroll: true,
             vad_end_ms: 500,
             log_transcripts: false,
+            log_level: "normal".into(),
             bubble: false,
             instant_commands: true,
             local_verify: true,
