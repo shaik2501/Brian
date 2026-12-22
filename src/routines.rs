@@ -99,6 +99,23 @@ pub enum Next {
     Finished,
 }
 
+fn norm(s: &str) -> String {
+    s.chars().filter(|c| c.is_alphanumeric()).flat_map(|c| c.to_lowercase()).collect()
+}
+
+/// Is the app of a saved launch step already open? Gives the title of its window (never one of Brian's own).
+/// `wins` = (title, exe, is_brian).
+pub fn open_window_for(app: &str, wins: &[(String, String, bool)]) -> Option<String> {
+    let want = norm(app);
+    if want.len() < 3 {
+        return None;
+    }
+    wins.iter()
+        .filter(|(t, _, b)| !*b && !t.trim().is_empty())
+        .find(|(t, e, _)| norm(t).contains(&want) || norm(e.trim_end_matches(".exe")) == want)
+        .map(|(t, _, _)| t.clone())
+}
+
 pub fn plan(steps: &[Step], idx: usize, offers: &[Offer]) -> Next {
     let Some(st) = steps.get(idx) else { return Next::Finished };
     if st.tool != "click_element" {
@@ -177,6 +194,17 @@ pub fn lookup<'a>(v: &'a [Routine], command: &str) -> Option<&'a Routine> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_open_app_is_found_by_title_or_exe() {
+        let w = |t: &str, e: &str, b: bool| (t.to_string(), e.to_string(), b);
+        let wins = vec![w("Brian - Disney", "brian.exe", true), w("Disney+ Hotstar", "ApplicationFrameHost.exe", false), w("Calculator", "CalculatorApp.exe", false)];
+        assert_eq!(super::open_window_for("Disney Hotstar", &wins).as_deref(), Some("Disney+ Hotstar"));
+        assert_eq!(super::open_window_for("Hotstar", &wins).as_deref(), Some("Disney+ Hotstar"));
+        assert_eq!(super::open_window_for("calculator", &wins).as_deref(), Some("Calculator"));
+        assert_eq!(super::open_window_for("Disney", &[w("Brian - Disney", "brian.exe", true)]), None, "never Brian's own window");
+        assert_eq!(super::open_window_for("zorb", &wins), None);
+    }
+
     use super::*;
 
     fn off(id: usize, ctype: &str, name: &str, aid: &str) -> Offer {

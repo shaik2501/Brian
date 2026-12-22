@@ -87,8 +87,7 @@ impl crate::memory::Embedder for LocalEmbedder {
     }
     fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
         if self.start {
-            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
-            rt.block_on(ensure_running(&self.exe, &self.models_dir)).map_err(|e| e.to_string())?;
+            crate::blocking::block_on(ensure_running(&self.exe, &self.models_dir)).map_err(|e| e.to_string())?;
         }
         crate::memmon::before_embed();
         let r = self.inner.embed(texts);
@@ -501,7 +500,7 @@ pub fn warm_background() {
         return;
     }
     std::thread::spawn(|| {
-        let r = tokio::runtime::Builder::new_current_thread().enable_all().build().ok().map(|rt| rt.block_on(warm_load()));
+        let r = Some(crate::blocking::block_on(warm_load()));
         let _ = r;
         WARMING.store(false, SeqCst);
     });

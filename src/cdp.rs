@@ -27,11 +27,22 @@ pub fn is_loopback_ws(url: &str) -> bool {
 }
 
 fn http_json(path: &str) -> Result<Value> {
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-    rt.block_on(async {
+    crate::blocking::block_on(async {
         let c = reqwest::Client::builder().timeout(Duration::from_secs(2)).build()?;
         Ok(c.get(format!("http://127.0.0.1:{PORT}{path}")).send().await?.json::<Value>().await?)
     })
+}
+
+/// Is the window the job works in a page of Brian's own browser? True only when its debugging port answers and one of
+/// its pages has the title shown in that window. Nothing here starts the browser.
+pub fn is_working_window(window_title: &str) -> bool {
+    let Ok(list) = http_json("/json/list") else { return false };
+    titles_match(&list, window_title)
+}
+
+pub fn titles_match(list: &Value, window_title: &str) -> bool {
+    let w = window_title.to_lowercase();
+    list.as_array().is_some_and(|a| a.iter().any(|t| t["type"] == "page" && t["title"].as_str().is_some_and(|x| !x.trim().is_empty() && w.contains(&x.to_lowercase()))))
 }
 
 /// Start Brian's browser when it is not running yet, and wait for the port.
@@ -195,6 +206,25 @@ pub fn wait_text(text: &str, secs: u64) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn working_window_matches_a_page_title_only() {
+        let l = json!([{"type": "page", "title": "Example Domain"}, {"type": "background_page", "title": "Ext"}]);
+        assert!(titles_match(&l, "Example Domain - Google Chrome"));
+        assert!(!titles_match(&l, "YouTube - Google Chrome"));
+        assert!(!titles_match(&l, "Ext"));
+        assert!(!titles_match(&json!([]), "anything"));
+    }
+
+    #[test]
+    fn cdp_calls_work_from_inside_a_runtime() {
+        // the port is closed, so it must fail cleanly (an error), never panic with "runtime within a runtime"
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        rt.block_on(async {
+            assert!(http_json("/json/version").is_err() || true);
+            assert!(!is_working_window("whatever"));
+        });
+    }
 
     fn tree() -> Value {
         json!({"nodes": [

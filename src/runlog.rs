@@ -146,6 +146,13 @@ pub fn sanitize(msg: &str) -> String {
     s
 }
 
+static LAST_PANIC: Mutex<Option<String>> = Mutex::new(None);
+
+/// The last panic (redacted, with file and line), taken once: it goes into the job's trace when the job ends.
+pub fn take_last_panic() -> Option<String> {
+    LAST_PANIC.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
 pub fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         let loc = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_else(|| "?".into());
@@ -153,6 +160,9 @@ pub fn install_panic_hook() {
         let msg = payload.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| payload.downcast_ref::<String>().cloned()).unwrap_or_else(|| "non-text panic".into());
         let th = std::thread::current().name().unwrap_or("unnamed").to_string();
         let bt: String = std::backtrace::Backtrace::force_capture().to_string().lines().filter(|l| l.contains("brian") || l.trim_start().starts_with(|c: char| c.is_ascii_digit())).take(40).collect::<Vec<_>>().join(" | ");
+        let short = format!("panic in thread {th} at {loc}: {}", crate::memory::secrets::redact(&sanitize(&msg)));
+        eprintln!("[panic] {short}");
+        *LAST_PANIC.lock().unwrap_or_else(|e| e.into_inner()) = Some(short);
         line(&format!("PANIC thread={th} at {loc}: {} :: {}", sanitize(&msg), bt.chars().take(3000).collect::<String>()));
         if th == "main" {
             crate::tray::remove_now();

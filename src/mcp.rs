@@ -493,7 +493,7 @@ pub fn disconnect_all() {
 pub fn test_connection(c: &Connector) -> Result<Vec<ToolInfo>> {
     disconnect(&c.id);
     let cc = c.clone();
-    rt().block_on(async move {
+    crate::blocking::block_on_rt(rt(), async move {
         let cl = client_for(&cc).await?;
         tokio::time::timeout(Duration::from_secs(40), cl.list_tools()).await.map_err(|_| anyhow!("timed out"))?
     })

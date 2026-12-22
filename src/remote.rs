@@ -424,9 +424,8 @@ fn transcribe_wav(wav: &[u8]) -> Result<String, String> {
     if cfg!(test) {
         return Err("no speech service in tests".into());
     }
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
     let s = crate::settings::Settings::load();
-    rt.block_on(crate::stt::transcribe_timed(wav, &s))
+    crate::blocking::block_on(crate::stt::transcribe_timed(wav, &s))
         .map(|(t, _)| t)
         .map_err(|e| format!("Brian could not turn that into text ({}).", crate::memory::secrets::redact(&e.to_string())))
 }

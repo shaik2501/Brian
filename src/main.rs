@@ -1,5 +1,6 @@
 ﻿#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod agent;
+mod blocking;
 mod files;
 mod routines;
 mod uicache;
@@ -191,8 +192,19 @@ fn main() -> anyhow::Result<()> {
                     ModelLatency { step, ms } => println!("[step {step}] model {ms} ms"),
                     ConfirmTimedOut(_) => println!("[confirm] timed out, denied"),
                     NeedsConfirm { id, desc, .. } => {
-                        println!("[confirm] {desc} -> auto-deny in headless mode");
-                        h.control(agent::Control::Confirm(id, false));
+                        if args.iter().any(|a| a == "--confirm-stdin") {
+                            // test option: show the card, read "allow" or "deny" from stdin; anything else (or end of input) denies
+                            println!("[confirm] {desc}");
+                            println!("[confirm] type allow or deny, then Enter (default: deny)");
+                            let mut line = String::new();
+                            let _ = std::io::stdin().read_line(&mut line);
+                            let allow = confirm_answer(&line);
+                            println!("[confirm] {}", if allow { "allowed once" } else { "denied" });
+                            h.control(agent::Control::Confirm(id, allow));
+                        } else {
+                            println!("[confirm] {desc} -> auto-deny in headless mode");
+                            h.control(agent::Control::Confirm(id, false));
+                        }
                     }
                     Done { summary, steps, total_ms } => {
                         println!("[done] {summary} ({steps} steps, {:.1}s)", total_ms as f64 / 1000.0);
@@ -261,3 +273,19 @@ fn install_session_end_logger() {
 
 use settings::Settings;
 
+
+/// "allow" (or "a", "yes", "y") allows this one action; everything else denies.
+fn confirm_answer(line: &str) -> bool {
+    matches!(line.trim().to_lowercase().as_str(), "allow" | "a" | "yes" | "y")
+}
+
+#[cfg(test)]
+mod confirm_stdin_tests {
+    #[test]
+    fn only_an_explicit_allow_allows() {
+        assert!(super::confirm_answer("allow\n") && super::confirm_answer(" Y "));
+        for no in ["", "deny", "maybe", "always", "allow always", "\n"] {
+            assert!(!super::confirm_answer(no), "{no:?}");
+        }
+    }
+}

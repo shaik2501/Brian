@@ -165,7 +165,7 @@ pub async fn list_models(key: &str) -> Result<Vec<String>> {
 
 /// Blocking helper for the GUI (Test key button).
 pub fn list_models_blocking(key: &str) -> Result<Vec<String>> {
-    tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(list_models(key))
+    crate::blocking::block_on(list_models(key))
 }
 
 // ---- client-side rate limiting (per model, sliding 60 s window, shared for the app session) ----

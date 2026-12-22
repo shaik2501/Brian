@@ -202,8 +202,26 @@ fn p(t: &str, d: &str) -> Value {
 }
 
 /// The built-in tools plus the connector tools offered for this job (at most 8, chosen by relevance).
+static PAGE_TOOLS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The page tools (page_read, page_click, page_wait) are offered only while this is set.
+pub fn set_page_tools(on: bool) {
+    PAGE_TOOLS.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn page_tools_on() -> bool {
+    PAGE_TOOLS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+const PAGE_TOOL_NAMES: [&str; 3] = ["page_read", "page_click", "page_wait"];
+
 pub fn declarations() -> Value {
     let mut v = base_declarations();
+    if !page_tools_on() {
+        if let Some(a) = v[0]["functionDeclarations"].as_array_mut() {
+            a.retain(|d| !PAGE_TOOL_NAMES.contains(&d["name"].as_str().unwrap_or("")));
+        }
+    }
     let extra = crate::mcp::offered_decls();
     if !extra.is_empty() {
         if let Some(a) = v[0]["functionDeclarations"].as_array_mut() {
@@ -285,6 +303,16 @@ pub fn base_declarations() -> Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn page_tools_are_offered_only_when_switched_on() {
+        let names = |v: &serde_json::Value| v[0]["functionDeclarations"].as_array().unwrap().iter().map(|d| d["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        super::set_page_tools(false);
+        assert!(!names(&super::declarations()).iter().any(|n| n.starts_with("page_")));
+        super::set_page_tools(true);
+        assert!(names(&super::declarations()).contains(&"page_read".to_string()));
+        super::set_page_tools(false);
+    }
+
     use super::*;
     fn ctx(t: &str, el: &[&str]) -> ExpectCtx {
         ExpectCtx { fg_title: t.into(), elem_names: el.iter().map(|s| s.to_string()).collect() }

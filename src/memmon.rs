@@ -150,8 +150,8 @@ pub fn check_low_ram() {
 
 fn unload(model: &str) {
     // Ollama unloads a model when it is asked to generate nothing with keep_alive 0
-    if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
-        let _ = rt.block_on(async {
+    {
+        let _ = crate::blocking::block_on(async {
             let c = reqwest::Client::builder().timeout(Duration::from_secs(3)).build()?;
             c.post("http://127.0.0.1:11434/api/generate").json(&serde_json::json!({"model": model, "keep_alive": 0})).send().await
         });
@@ -214,6 +214,12 @@ pub fn spill_in_ps(v: &serde_json::Value) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unload_works_from_inside_a_runtime() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        rt.block_on(async { super::unload("brian-test-no-such-model") });
+    }
+
     use super::*;
     #[test]
     fn tasklist_is_summed_per_app() {

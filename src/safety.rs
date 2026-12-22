@@ -568,3 +568,83 @@ mod enter_tests_2 {
         assert!(enter_risk(&c).is_none());
     }
 }
+
+// ---------------------------------------------------------------- profile / account pickers inside apps
+
+#[derive(Debug, PartialEq)]
+pub enum ProfileClick {
+    /// not a profile picker, or not a profile tile
+    No,
+    /// a profile tile, but only one exists or the user named it: fine to click (never saved in a routine)
+    Allowed,
+    /// several profiles and the user did not name one: ask which
+    Ask(Vec<String>),
+}
+
+const PROFILE_MARKERS: [&str; 12] = [
+    "who's watching", "who is watching", "choose profile", "select profile", "choose your profile", "who's using", "manage profiles", "add profile", "edit profiles", "edit profile", "add person", "add user",
+];
+const NOT_TILES: [&str; 16] = ["back", "close", "minimize", "maximize", "restore", "help", "settings", "search", "cancel", "done", "ok", "exit", "skip", "next", "continue", "menu"];
+
+/// Is this screen a "who is using this" picker, and is `clicked` one of its profile tiles?
+/// `elems` = (control type, name) of what the screen offers; `title` = the window title; `command` = what the user said.
+pub fn profile_click(elems: &[(&str, &str)], title: &str, command: &str, clicked: &str) -> ProfileClick {
+    let low = |s: &str| s.to_lowercase();
+    let is_marker = |n: &str| {
+        let n = low(n);
+        PROFILE_MARKERS.iter().any(|m| n.contains(m))
+    };
+    let t = low(title);
+    let picker = PROFILE_MARKERS.iter().any(|m| t.contains(m)) || elems.iter().any(|(_, n)| is_marker(n));
+    if !picker || clicked.trim().is_empty() || is_marker(clicked) {
+        return ProfileClick::No;
+    }
+    let mut tiles: Vec<String> = Vec::new();
+    for (ct, n) in elems {
+        let n = n.trim();
+        if n.is_empty() || n.chars().count() > 25 || is_marker(n) || NOT_TILES.contains(&low(n).as_str()) {
+            continue;
+        }
+        if matches!(*ct, "Button" | "ListItem" | "Hyperlink" | "Image" | "Group" | "Custom") && !tiles.iter().any(|x| x.eq_ignore_ascii_case(n)) {
+            tiles.push(n.to_string());
+        }
+    }
+    if !tiles.iter().any(|x| x.eq_ignore_ascii_case(clicked.trim())) {
+        return ProfileClick::No;
+    }
+    if tiles.len() <= 1 || has_word(&low(command), &low(clicked.trim())) {
+        return ProfileClick::Allowed;
+    }
+    ProfileClick::Ask(tiles)
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+
+    fn picker() -> Vec<(&'static str, &'static str)> {
+        vec![("Button", "ivy"), ("Button", "Nook"), ("Button", "Add Profile"), ("Button", "Back")]
+    }
+
+    #[test]
+    fn several_profiles_ask() {
+        match profile_click(&picker(), "Disney+ Hotstar", "open Disney Hotstar and search Dune", "ivy") {
+            ProfileClick::Ask(v) => assert_eq!(v, vec!["ivy".to_string(), "Nook".to_string()]),
+            o => panic!("{o:?}"),
+        }
+    }
+
+    #[test]
+    fn one_profile_or_a_named_one_is_chosen() {
+        let one = vec![("Button", "ivy"), ("Button", "Add Profile")];
+        assert_eq!(profile_click(&one, "App", "open it", "ivy"), ProfileClick::Allowed);
+        assert_eq!(profile_click(&picker(), "App", "open it as Nook", "Nook"), ProfileClick::Allowed);
+    }
+
+    #[test]
+    fn ordinary_screens_and_markers_are_not_profile_clicks() {
+        assert_eq!(profile_click(&[("Button", "Play"), ("Button", "Pause")], "Player", "x", "Play"), ProfileClick::No);
+        assert_eq!(profile_click(&picker(), "App", "x", "Add Profile"), ProfileClick::No);
+        assert_eq!(profile_click(&picker(), "App", "x", "Search box"), ProfileClick::No);
+    }
+}
