@@ -194,7 +194,11 @@ impl Embedder for HttpEmbedder {
         if texts.is_empty() {
             return Ok(vec![]);
         }
-        let body = serde_json::json!({"model": self.model, "input": texts}).to_string();
+        let mut body = serde_json::json!({"model": self.model, "input": texts});
+        if self.api == Api::Ollama && crate::memmon::embed_on_cpu() {
+            body["options"] = serde_json::json!({"num_gpu": 0}); // not enough graphics memory: run on the CPU
+        }
+        let body = body.to_string();
         let resp = self.post(&body)?;
         let v: serde_json::Value = serde_json::from_slice(&resp).map_err(|_| "embedder sent bad JSON")?;
         let rows: Vec<&serde_json::Value> = match self.api {

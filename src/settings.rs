@@ -56,6 +56,8 @@ pub struct Settings {
     pub vad_end_ms: u32,
     /// write what you said into brian.log (off by default; only its length is logged otherwise)
     pub log_transcripts: bool,
+    /// check free GPU/RAM before loading the local model, embedder and helpers
+    pub memory_guard: bool,
     /// "off", "normal" or "verbose": the technical job trace in logs\
     pub log_level: String,
     pub bubble: bool,
@@ -174,6 +176,7 @@ impl Default for Settings {
             mic_preroll: true,
             vad_end_ms: 500,
             log_transcripts: false,
+            memory_guard: true,
             log_level: "normal".into(),
             bubble: false,
             instant_commands: true,

@@ -90,6 +90,7 @@ impl crate::memory::Embedder for LocalEmbedder {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
             rt.block_on(ensure_running(&self.exe, &self.models_dir)).map_err(|e| e.to_string())?;
         }
+        crate::memmon::before_embed();
         let r = self.inner.embed(texts);
         if r.is_ok() {
             // counts as use, so the idle stop works for an Ollama that only embeds
@@ -455,6 +456,10 @@ pub async fn generate(body: &Value, timeout_s: u64) -> Result<Value> {
     if !has_model(&model).await {
         return Err(anyhow!(plain_error("model not found")));
     }
+    if !READY.load(std::sync::atomic::Ordering::SeqCst) {
+        // first use: the memory guard decides before the model loads
+        crate::memmon::before_holo("embeddinggemma").map_err(|m| anyhow!(m))?;
+    }
     *LAST_USE.lock().unwrap() = Some(Instant::now());
     let mut req = to_chat(body, &model, &opts());
     let size = image_size(body);
@@ -467,6 +472,7 @@ pub async fn generate(body: &Value, timeout_s: u64) -> Result<Value> {
             return Err(anyhow!(plain_error(&v["error"].as_str().map(String::from).or_else(|| v["error"]["message"].as_str().map(String::from)).unwrap_or_else(|| v["error"].to_string()))));
         }
         READY.store(true, std::sync::atomic::Ordering::SeqCst);
+        crate::memmon::spill_check().await;
         crate::usage::record_local();
         match from_chat(&v, &mode, size) {
             Err(e) if attempt == 0 && e.downcast_ref::<Malformed>().is_some() => {

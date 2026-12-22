@@ -792,6 +792,7 @@ pub enum SAct {
     MemEditEpisode(u64, String, String),
     MemEditHowTo(u64, String, Vec<String>),
     MemDelete(crate::memory::Kind, u64),
+    RoutineDelete(String),
     MemDeleteEntity(u64),
     MemDeleteAll(crate::memory::Kind),
     MemRestore(u64),
@@ -1325,6 +1326,24 @@ fn memory_section(ui: &mut Ui, c: &mut SettingsCtx, acts: &mut Vec<SAct>) {
             mem_delete_all(ui, c, Kind::HowTos, acts);
         }
     });
+    ui.add_space(S2);
+
+    // 5. saved routines (steps Brian replays by element name when you repeat a typed command)
+    ui.label(RichText::new("Saved routines").size(15.0).strong());
+    card(RAISED(), Stroke::new(1.0, BORDER())).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let all = crate::routines::load_from(&crate::routines::path());
+        if all.is_empty() {
+            label_muted(ui, "Nothing yet. When a typed command succeeds, Brian keeps its steps and replays them next time.");
+        }
+        for r in &all {
+            ui.label(RichText::new(clip(&r.command, 80)).strong());
+            label_muted(ui, &format!("{} steps. Worked {} times, failed {} times. A routine that fails twice in a row is dropped.", r.steps.len(), r.ok, r.fails));
+            if button(ui, "Delete", Btn::Quiet, None, true, None).clicked() {
+                acts.push(SAct::RoutineDelete(r.key.clone()));
+            }
+        }
+    });
 }
 
 fn voice(ui: &mut Ui, c: &mut SettingsCtx, acts: &mut Vec<SAct>) {
@@ -1569,6 +1588,9 @@ fn advanced(ui: &mut Ui, c: &mut SettingsCtx) {
         ui.end_row();
         ui.label("Hands-free: stop after silence, ms (0 = off)");
         ui.add(egui::DragValue::new(&mut e.vad_end_ms).range(0..=3000).speed(50.0));
+        ui.end_row();
+        ui.label("Check memory before loading models");
+        ui.checkbox(&mut e.memory_guard, "");
         ui.end_row();
         ui.label("Mic pre-roll (restart to apply)");
         ui.checkbox(&mut e.mic_preroll, "");

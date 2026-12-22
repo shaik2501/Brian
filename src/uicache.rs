@@ -46,6 +46,11 @@ impl UiCache {
         self.map.get(&(window.to_string(), sig)).filter(|e| now.saturating_duration_since(e.at) < TTL)
     }
 
+    /// The newest unexpired entry of a window, whatever its layout signature.
+    pub fn last_for(&self, window: &str, now: Instant) -> Option<Vec<String>> {
+        self.map.iter().filter(|((w, _), e)| w == window && now.saturating_duration_since(e.at) < TTL).max_by_key(|(_, e)| e.at).map(|(_, e)| e.names.clone())
+    }
+
     pub fn len(&self) -> usize {
         self.map.len()
     }

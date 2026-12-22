@@ -344,7 +344,31 @@ fn parse_with(text: &str, strict: bool) -> Vec<Candidate> {
 /// Automatic extraction from what the user said: clear statements only (anchored at the start of a clause,
 /// capitalised names, no questions, no hypotheticals, nothing dictated, nothing in quotes, no sensitive categories).
 pub fn extract_auto(text: &str) -> Vec<Candidate> {
+    if let Some(c) = place_name(text) {
+        return vec![c];
+    }
     parse_with(text, true)
+}
+
+/// "my projects folder is D:\Work\Projects": a place name the user said, kept as a fact so the files tool can
+/// resolve "my projects folder" later. Only a full drive path counts; anything else is left to the normal rules.
+pub fn place_name(text: &str) -> Option<Candidate> {
+    let t = text.trim().trim_end_matches(['.', '!']);
+    let low = t.to_lowercase();
+    let rest = low.strip_prefix("my ")?;
+    let (name, _) = rest.split_once(" folder is ").or_else(|| rest.split_once(" folder is at "))?;
+    let name = name.trim();
+    if name.is_empty() || name.split_whitespace().count() > 3 {
+        return None;
+    }
+    let at = low.find(" folder is ")? + " folder is ".len();
+    let path = t[at..].trim().trim_start_matches("at ").trim().trim_matches('"');
+    let b = path.as_bytes();
+    if b.len() < 4 || !b[0].is_ascii_alphabetic() || b[1] != b':' || (b[2] != b'\\' && b[2] != b'/') {
+        return None;
+    }
+    let label = format!("{name} folder");
+    Some(Candidate { subject: None, subject_alias: None, text: sanitize(&format!("Your {label} is {path}"), 240), rel: format!("attr:{label}"), obj: CObj::Lit(path.to_string()) })
 }
 
 /// For an explicit "remember that ...": the same patterns without the strict rules, then a generic fallback.
@@ -733,5 +757,18 @@ mod tests {
         assert!(e.contains("allowed"));
         let d = build_howto("Please open the report", &["Open Reports".into()], None, &[]).unwrap();
         assert_eq!(d.name, "open the report");
+    }
+}
+
+#[cfg(test)]
+mod place_tests {
+    use super::*;
+    #[test]
+    fn a_named_folder_becomes_a_fact_only_with_a_full_path() {
+        let c = extract_auto(r"my projects folder is D:\Work\Projects").into_iter().next().unwrap();
+        assert_eq!(c.rel, "attr:projects folder");
+        assert!(c.text.contains(r"D:\Work\Projects"));
+        assert!(place_name("my projects folder is somewhere").is_none());
+        assert!(place_name("my very long made up name here folder is D:\\x").is_none());
     }
 }

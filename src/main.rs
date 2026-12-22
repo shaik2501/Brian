@@ -4,6 +4,7 @@ mod files;
 mod routines;
 mod uicache;
 mod memguard;
+mod memmon;
 mod cdp;
 mod ocr;
 mod everything;

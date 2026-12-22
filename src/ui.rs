@@ -990,6 +990,10 @@ impl BrianApp {
             return;
         }
         self.alert_at = Some(Instant::now());
+        crate::memmon::check_low_ram();
+        for n in crate::memmon::take_notices() {
+            self.show_text(BoxKind::Progress, &n, false);
+        }
         let (engine, rpd) = {
             let s = self.settings.read().unwrap();
             (s.vision_engine.clone(), s.usage_rpd)
@@ -1011,7 +1015,7 @@ impl BrianApp {
         let now = crate::memory::Now::system();
         let day = crate::usage::day_key(now.unix, now.tz_min);
         let store = crate::usage::snapshot();
-        let v = crate::pages::UsageView { store: &store, month: day[..7].to_string(), today: day, per_minute: crate::usage::per_minute(), rpm, rpd, last_429: store.last_429.map(|t| crate::history::when(t, now.tz_min)), engine: &engine };
+        let v = crate::pages::UsageView { mem: crate::memmon::snapshot(), store: &store, month: day[..7].to_string(), today: day, per_minute: crate::usage::per_minute(), rpm, rpd, last_429: store.last_429.map(|t| crate::history::when(t, now.tz_min)), engine: &engine };
         let mut limits = self.usage_limits;
         let act = crate::pages::usage_page(ui, &v, &mut limits);
         self.usage_limits = limits;
@@ -1519,6 +1523,12 @@ impl BrianApp {
                     if let Err(e) = self.agent.memory().ui_edit_howto(&crate::memory::UiAction::from_memory_page(), id, &n, &steps, &crate::memory::Now::system()) {
                         self.log_now(Kind::Info, e);
                     }
+                }
+                SAct::RoutineDelete(key) => {
+                    let p = crate::routines::path();
+                    let mut v = crate::routines::load_from(&p);
+                    v.retain(|r| r.key != key);
+                    crate::routines::save_to(&p, &v);
                 }
                 SAct::MemDelete(k, id) => self.agent.memory().ui_delete(&crate::memory::UiAction::from_memory_page(), k, id, &crate::memory::Now::system()),
                 SAct::MemDeleteEntity(id) => self.agent.memory().ui_delete_entity(&crate::memory::UiAction::from_memory_page(), id, &crate::memory::Now::system()),
@@ -2334,7 +2344,7 @@ fn preview_pages(dir: &str, outputs: &mut Vec<String>) -> anyhow::Result<()> {
                         pages::activity_page(ui, &hist, &mut st, 0);
                     }
                     Page::Usage => {
-                        let v = pages::UsageView { store: &store, today: "2026-12-22".into(), month: "2026-12".into(), per_minute: 4, rpm: 15, rpd: 500, last_429: Some("2026-12-22 09:30".into()), engine: "gemini" };
+                        let v = pages::UsageView { store: &store, today: "2026-12-22".into(), month: "2026-12".into(), per_minute: 4, rpm: 15, rpd: 500, last_429: Some("2026-12-22 09:30".into()), engine: "gemini", mem: crate::memmon::snapshot() };
                         let mut lim = (15, 500);
                         pages::usage_page(ui, &v, &mut lim);
                     }

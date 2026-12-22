@@ -162,6 +162,7 @@ impl AgentHandle {
                 {
                     let s0 = settings.read().unwrap().clone();
                     crate::local::configure(&s0);
+                    crate::memmon::configure(&s0);
                     if s0.vision_engine == "local" {
                         crate::local::warm_background();
                     } else if s0.warm_up {
@@ -386,6 +387,7 @@ impl AgentHandle {
         if !crate::local::gemini_allowed(&s.vision_engine) {
             // local mode: load the model now instead of contacting Google
             crate::local::configure(&s);
+            crate::memmon::configure(&s);
             crate::local::warm_background();
             return;
         }
@@ -1762,6 +1764,8 @@ fn norm_xy(frame: &screen::Frame, cx: i32, cy: i32) -> (i64, i64) {
     (nx.clamp(0, 1000), ny.clamp(0, 1000))
 }
 
+static UI_CACHE: std::sync::LazyLock<Mutex<crate::uicache::UiCache>> = std::sync::LazyLock::new(|| Mutex::new(crate::uicache::UiCache::default()));
+
 /// Interactive UIA elements of the foreground window on the captured monitor (<=150 ms budget).
 fn gather_elems(s: &Settings, em: &Emitter, frame: &screen::Frame) -> (Vec<uia::Elem>, u128, String) {
     if !s.element_list {
@@ -1776,9 +1780,15 @@ fn gather_elems(s: &Settings, em: &Emitter, frame: &screen::Frame) -> (Vec<uia::
         }
     };
     let ms = t.elapsed().as_millis();
+    let win = apps::foreground_info().0;
+    let names: Vec<String> = elems.iter().map(|e| e.name.clone()).collect();
+    let now = Instant::now();
     if elems.is_empty() {
-        return (elems, ms, String::new());
+        // the window gave nothing this time: the last known list of the same window (at most 10 minutes old) is a hint only
+        let hint = UI_CACHE.lock().unwrap().last_for(&win, now);
+        return (elems, ms, hint.map(|h| format!("\nLast known elements of this window, possibly out of date, not clickable by id: {}", h.join(", "))).unwrap_or_default());
     }
+    UI_CACHE.lock().unwrap().put(&win, crate::uicache::signature(&win, &names), names.into_iter().take(60).collect(), now);
     let mut txt = String::from("\nElements (use click_element(id); ids valid this step only):");
     for e in &elems {
         let (nx, ny) = norm_xy(frame, e.cx, e.cy);
@@ -2045,10 +2055,12 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
         cmd
     };
     crate::local::configure(s);
+    crate::memmon::configure(s);
     crate::local::backup_reset();
     let s_local;
-    let s: &Settings = if crate::local::engine() == "local" && s.screenshot_max_width != s.local_image_width && s.local_image_width >= 320 {
-        s_local = Settings { screenshot_max_width: s.local_image_width, ..s.clone() };
+    let lw = if crate::memmon::small_images() { s.local_image_width.min(768) } else { s.local_image_width };
+    let s: &Settings = if crate::local::engine() == "local" && s.screenshot_max_width != lw && lw >= 320 {
+        s_local = Settings { screenshot_max_width: lw, ..s.clone() };
         &s_local
     } else {
         s

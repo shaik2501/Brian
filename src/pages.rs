@@ -228,6 +228,7 @@ pub struct UsageView<'a> {
     pub rpd: u32,
     pub last_429: Option<String>,
     pub engine: &'a str,
+    pub mem: crate::memmon::Snapshot,
 }
 
 pub enum UsageAct {
@@ -267,6 +268,21 @@ pub fn usage_page(ui: &mut Ui, v: &UsageView, limits: &mut (u32, u32)) -> Option
                 Some(t) => label_muted(ui, &format!("The last \"too many requests\" answer from Google was at {t}.")),
                 None => label_muted(ui, "Google has not turned a request down."),
             }
+        });
+        ui.add_space(S2);
+        card(RAISED(), Stroke::new(1.0, BORDER())).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Memory").size(15.0).strong());
+            if v.mem.gpu_known {
+                bar(ui, v.mem.gpu_used_mb as f32 / v.mem.gpu_total_mb.max(1) as f32, if v.mem.gpu_used_mb * 100 >= v.mem.gpu_total_mb * 90 { WARNING() } else { ACCENT() });
+                label_muted(ui, &format!("Graphics memory: {} of {} MB in use.", v.mem.gpu_used_mb, v.mem.gpu_total_mb));
+            } else {
+                label_muted(ui, "Graphics memory: not readable on this computer.");
+            }
+            let used = v.mem.ram_total_mb.saturating_sub(v.mem.ram_free_mb);
+            bar(ui, used as f32 / v.mem.ram_total_mb.max(1) as f32, if v.mem.ram_free_mb < crate::memguard::LOW_RAM_MB { WARNING() } else { ACCENT() });
+            label_muted(ui, &format!("Memory: {} of {} MB in use, {} MB free.", used, v.mem.ram_total_mb, v.mem.ram_free_mb));
+            label_muted(ui, "Before the local model or a helper loads, Brian checks there is room, frees its own idle parts first, and never closes your apps. Turn this off in Settings > Voice (Check memory before loading models).");
         });
         ui.add_space(S2);
         let month = v.store.month(&v.month);
