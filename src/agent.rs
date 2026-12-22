@@ -1075,6 +1075,32 @@ fn remember_edit() -> Option<String> {
 
 /// Put the keyboard focus back into the field that was clicked last and check that it really is there (by name, or a
 /// text field under the same place). False when there is no remembered field or it would not take the focus.
+/// The working window to the front without any key: quiet activation, else a real click on the remembered field (only
+/// where the working window is on top; the pointer is put back).
+fn bring_working_forward(em: &Emitter, hwnd: isize) -> bool {
+    if !winlist::exists(hwnd) {
+        return false;
+    }
+    if apps::activate_quiet(windows::Win32::Foundation::HWND(hwnd as *mut _)) {
+        return true;
+    }
+    let pt = last_field_point();
+    em.log(&format!("working window not in front after quiet tries; remembered field point {:?}, window there {:#x}, working window {:#x}", pt, pt.map(|p| apps::root_at_point(p.0, p.1)).unwrap_or(0), hwnd));
+    if let Some((cx, cy)) = pt {
+        if apps::root_at_point(cx, cy) == hwnd {
+            let _ = input::with_restore(|| input::click_fast(cx, cy, "left", 1));
+            std::thread::sleep(Duration::from_millis(120));
+            return winlist::root(apps::fg().0 as isize) == hwnd;
+        }
+    }
+    false
+}
+
+fn last_field_point() -> Option<(i32, i32)> {
+    let g = LAST_EDIT.lock().unwrap();
+    g.as_ref().and_then(|SendEl(_, e)| uia::element_center(e))
+}
+
 fn refocus_edit() -> bool {
     let guard = LAST_EDIT.lock().unwrap();
     let Some(SendEl(n, e)) = guard.as_ref() else { return false };
@@ -1102,7 +1128,27 @@ struct FocusState {
 }
 static FOCUS: Mutex<FocusState> = Mutex::new(FocusState { home: 0, checked: None, last_logged: 0 });
 /// An action is running: the late-activation watcher stays out of its way.
-static ACTING: AtomicBool = AtomicBool::new(false);
+static ACTING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Marks an action as running for as long as it lives (nested use counts; reset on drop, also on early return or panic).
+/// Taking the FOCUS lock to count in means the watcher is never half-way between its check and its focus change.
+struct ActingGuard;
+impl ActingGuard {
+    fn new() -> Self {
+        let _f = FOCUS.lock().unwrap_or_else(|e| e.into_inner());
+        ACTING.fetch_add(1, Ordering::SeqCst);
+        ActingGuard
+    }
+}
+impl Drop for ActingGuard {
+    fn drop(&mut self) {
+        let _f = FOCUS.lock().unwrap_or_else(|e| e.into_inner());
+        ACTING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+fn acting() -> bool {
+    ACTING.load(Ordering::SeqCst) > 0
+}
 
 fn focus_begin(home: isize) {
     let mut f = FOCUS.lock().unwrap();
@@ -1119,10 +1165,13 @@ fn focus_set_home(home: isize) {
 /// window took it uninvited, follow the user when they switched windows themselves, leave it when they use the
 /// working window. One short line per change (no titles or contents).
 fn focus_tick(working: isize, from_watch: bool, log: &dyn Fn(&str)) {
-    if from_watch && ACTING.load(Ordering::SeqCst) {
+    if from_watch && acting() {
         return;
     }
     let mut f = FOCUS.lock().unwrap();
+    if from_watch && acting() {
+        return;
+    }
     let fg = winlist::root(apps::fg().0 as isize);
     let claimed = userinput::last_claim().map_or(false, |t| t.elapsed() < Duration::from_secs(8));
     let user_moved = match (userinput::last_any_input(), f.checked) {
@@ -1133,6 +1182,10 @@ fn focus_tick(working: isize, from_watch: bool, log: &dyn Fn(&str)) {
     let fg_ok = fg != 0 && apps::foreground_center().is_some();
     match crate::target::focus_decision(f.home, working, fg, winlist::exists(f.home), claimed, user_moved, fg_ok) {
         crate::target::FocusMove::Return(h) => {
+            // checked once more right before the focus changes (ACTING is only counted in under this same lock)
+            if from_watch && acting() {
+                return;
+            }
             if winlist::restore_focus(h) {
                 f.last_logged = 0;
                 log("Focus returned to your window (the working window took it)");
@@ -1577,7 +1630,8 @@ fn guarded_inner(sh: &Shared, em: &Emitter, action: &Action, frame: &screen::Fra
     let keys = matches!(action, Action::TypeText { .. } | Action::PressKeys { .. });
     if keys && prev != tgt.hwnd {
         // no synthetic key goes to whatever has the focus now (the user's film or document)
-        if !(winlist::exists(tgt.hwnd) && apps::activate_quiet(windows::Win32::Foundation::HWND(tgt.hwnd as *mut _))) {
+        let hw = windows::Win32::Foundation::HWND(tgt.hwnd as *mut _);
+        if !bring_working_forward(em, tgt.hwnd) {
             anyhow::bail!("the working window could not take focus, so nothing was typed or pressed");
         }
         // the field that was clicked lost its keyboard focus with the window: put it back and check it before typing
@@ -1590,6 +1644,15 @@ fn guarded_inner(sh: &Shared, em: &Emitter, action: &Action, frame: &screen::Fra
             // hand the focus back at once; nothing was sent
             let _ = apps::activate_quiet(windows::Win32::Foundation::HWND(prev as *mut _));
             anyhow::bail!("not typed: no text field has the focus. Click the field first, then type.");
+        }
+        // the window may have lost the front again while the field was refocused: bring it back once, check the field again
+        let now = winlist::root(apps::fg().0 as isize);
+        if now != tgt.hwnd {
+            em.log(&format!("front window changed to {:#x} ({}) while the field was refocused; working window {:#x}; trying again", now, apps::exe_of(apps::fg()), tgt.hwnd));
+            if !(apps::activate_quiet(hw) && (!field_keys || refocus_edit()) && winlist::root(apps::fg().0 as isize) == tgt.hwnd) {
+                let _ = apps::activate_quiet(windows::Win32::Foundation::HWND(prev as *mut _));
+                anyhow::bail!("the working window could not keep the focus, so nothing was typed or pressed");
+            }
         }
     }
     send_to_working(action, frame, s, elem, tgt)
@@ -1718,12 +1781,12 @@ impl crate::files::Io for AgentIo<'_> {
 /// Every action: remember who had the focus, run it, and hand the focus back when Brian's action took it (a UIA click
 /// can activate the window too). Works without a separate screen (forced window, named screen).
 fn guarded_execute(sh: &Shared, em: &Emitter, action: &Action, frame: &screen::Frame, s: &Settings, elem: Option<&uia::Elem>, tgt: &TargetCtx) -> anyhow::Result<String> {
-    ACTING.store(true, Ordering::SeqCst);
+    let act = ActingGuard::new();
     if matches!(action, Action::OpenUrl { .. } | Action::LaunchApp { .. } | Action::FocusWindow { .. }) {
         *PRE_SCENE.lock().unwrap() = Some(winlist::scene());
     }
     let r = guarded_inner(sh, em, action, frame, s, elem, tgt);
-    ACTING.store(false, Ordering::SeqCst);
+    drop(act);
     let mut field: Option<String> = None;
     if matches!(action, Action::Click { .. }) && r.is_ok() && tgt.hwnd != 0 {
         if let Some(e) = elem.filter(|e| matches!(e.ctype, "Edit" | "ComboBox")) {
@@ -1888,6 +1951,7 @@ struct RealDesk<'a> {
     elem: Option<&'a uia::Elem>,
     tgt: &'a TargetCtx,
     extras: keyflow::Extras,
+    field_keys: bool,
 }
 
 impl keyflow::Desktop for RealDesk<'_> {
@@ -1895,7 +1959,12 @@ impl keyflow::Desktop for RealDesk<'_> {
         winlist::root(apps::fg().0 as isize)
     }
     fn focus(&mut self, id: isize) -> bool {
-        winlist::restore_focus(id)
+        // no synthetic key ever goes to the window that has the focus now
+        if !bring_working_forward(self.em, id) {
+            return false;
+        }
+        // keys that belong to a text field: the field gets the focus back and it is checked before anything is sent
+        !(id == self.tgt.hwnd && self.field_keys && !refocus_edit())
     }
     fn info(&self, id: isize) -> keyflow::WinInfo {
         let h = windows::Win32::Foundation::HWND(id as *mut _);
@@ -3012,7 +3081,11 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                     let names: Vec<String> = crate::clickguard::read_text_lines(&items);
                     let px = |v: i64, n: u32| (v as f32 / 1000.0 * n as f32) as u32;
                     let ocr = || crate::ocr::crop_png(&frame.jpeg, px(l, frame.width), px(t, frame.height), px(r, frame.width), px(bt, frame.height)).and_then(crate::ocr::recognize);
-                    let (text, how) = if !names.is_empty() && !crate::clickguard::too_little_text(&names) {
+                    let boxes = if tgt.hwnd != 0 { uia::box_contents(windows::Win32::Foundation::HWND(tgt.hwnd as *mut _), (sx(l), sy(t), sx(r), sy(bt))) } else { Vec::new() };
+                    em.log(format!("read_text: window '{}' ({}), region {:?}, {} text box(es) read", apps::title_of(windows::Win32::Foundation::HWND(tgt.hwnd as *mut _)), apps::exe_of(windows::Win32::Foundation::HWND(tgt.hwnd as *mut _)), (sx(l), sy(t), sx(r), sy(bt)), boxes.len()));
+                    let (text, how) = if !boxes.is_empty() {
+                        (boxes.join("\n"), "from the text box")
+                    } else if !names.is_empty() && !crate::clickguard::too_little_text(&names) {
                         (names.into_iter().take(60).collect::<Vec<_>>().join("\n"), "from the page structure")
                     } else if !names.is_empty() {
                         // almost no text from the structure: the picture is read too
@@ -3675,9 +3748,14 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                         send_button: elems.iter().any(|e| e.ctype == "Button" && e.name.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w, "send" | "post" | "reply" | "comment"))),
                         risky_default: elems.iter().filter(|e| e.ctype == "Button").find_map(|e| safety::risky_text(&e.name).filter(|r| matches!(r.category, "pay" | "delete" | "send")).map(|r| safety::Risk { reason: e.name.clone(), ..r })),
                     };
-                    let mut desk = RealDesk { sh, em, frame: &frame, s, elem: direct.map(|i| &elems[i]), tgt: &tgt, extras };
+                    let mut desk = RealDesk { sh, em, frame: &frame, s, elem: direct.map(|i| &elems[i]), tgt: &tgt, extras, field_keys: match &action { Action::TypeText { .. } => true, Action::PressKeys { keys } => crate::clickguard::field_key(keys), _ => false } };
                     let mut rule = |risk: &safety::Risk, place: Option<&str>| perms::decide(cur.mode(), &cur.allowed, risk, place);
-                    match keyflow::run(&mut desk, tgt.hwnd, &action, &mut rule) {
+                    // the focus watcher stays out of the way while the working window is in front for typing
+                    let kf = {
+                        let _act = ActingGuard::new();
+                        keyflow::run(&mut desk, tgt.hwnd, &action, &mut rule)
+                    };
+                    match kf {
                         keyflow::Outcome::Sent(t) => Ok(t),
                         keyflow::Outcome::Refused(m) => Err(anyhow::anyhow!(m)),
                         keyflow::Outcome::Stopped => {
@@ -3737,6 +3815,9 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                 sess.note_action();
                 step_keys.push(short(&desc));
                 let ok = r.is_ok();
+                if let Action::TypeText { text, .. } = &action {
+                    sess.note_type(text, ok);
+                }
                 if let Err(e) = &r {
                     // an app that does not exist: end the job with the plain question, the user answers it next
                     let m = e.to_string();

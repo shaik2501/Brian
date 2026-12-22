@@ -500,6 +500,9 @@ pub struct Session {
     stay_on_page: bool,
     /// plan state at the last refused `done`: a second `done` in the same state is accepted
     done_asked: Option<u64>,
+    /// texts a `type` failed to enter and that were not typed successfully afterwards
+    untyped: Vec<String>,
+    untyped_asked: u8,
     /// the last round did something and the screen changed
     last_ok_changed: bool,
     /// a confirmation text that was not on screen before the last press (or before the task) is there
@@ -665,6 +668,8 @@ impl Session {
             notes: Vec::new(),
             stay_on_page: crate::guard::refers_to_open_page(user_text),
             done_asked: None,
+            untyped: Vec::new(),
+            untyped_asked: 0,
             last_ok_changed: false,
             confirmed: false,
             last_texts: Vec::new(),
@@ -787,6 +792,19 @@ impl Session {
         self.actions_done += 1;
     }
 
+    /// The result of a `type`: a failed text stays missing until the same text is typed successfully.
+    pub fn note_type(&mut self, text: &str, ok: bool) {
+        let t = text.trim().to_string();
+        if t.is_empty() {
+            return;
+        }
+        if ok {
+            self.untyped.retain(|u| *u != t);
+        } else if !self.untyped.contains(&t) {
+            self.untyped.push(t);
+        }
+    }
+
     /// The model's plan call. Returns the "Step n of m: ..." line when there is a new plan or the step moved.
     pub fn on_plan(&mut self, steps: &[(String, String)], done_steps: &[i64], current: Option<i64>) -> Option<String> {
         if !steps.is_empty() {
@@ -818,6 +836,12 @@ impl Session {
     /// `done` with the model's own statement of which steps are finished and what on screen shows it.
     /// Never refused twice in the same plan state, and a refusal never invites repeating actions.
     pub fn on_done_with(&mut self, unfinished_reason: &str, finished: &[i64], evidence: &str) -> DoneVerdict {
+        // a text that was never typed: no "done" for it (two rounds at most; an honest unfinished reason is accepted)
+        if !self.untyped.is_empty() && self.untyped_asked < 2 && clean(unfinished_reason, 200).chars().count() < 8 {
+            self.untyped_asked += 1;
+            let list = self.untyped.iter().map(|t| format!("\"{}\"", t.chars().take(60).collect::<String>())).collect::<Vec<_>>().join(", ");
+            return DoneVerdict::Refuse(format!("not accepted: this text was never typed: {list}. A type for it failed and it was not typed again. Click the field and type it now, or call done again and say plainly that it was not typed. Do not claim it was done"));
+        }
         if let Some(what) = self.missing_commit() {
             if self.commit_asked {
                 return DoneVerdict::Unpressed(format!("I filled in what I could, but I didn't press \"{what}\"."));
@@ -1697,6 +1721,24 @@ mod runaway_tests {
         assert_eq!(s.on_done(""), DoneVerdict::Accept, "same state, second ask");
         // done itself marks the steps finished
         assert_eq!(s.plan.as_ref().unwrap().unfinished(), 0);
+    }
+
+    #[test]
+    fn done_after_text_that_was_never_typed_is_refused_twice_at_most() {
+        let mut s = Session::new("search for Dune");
+        s.note_type("Dune", false);
+        assert!(matches!(s.on_done_with("", &[], ""), DoneVerdict::Refuse(m) if m.contains("\"Dune\"")));
+        assert!(matches!(s.on_done_with("", &[], ""), DoneVerdict::Refuse(_)));
+        assert_eq!(s.on_done_with("", &[], ""), DoneVerdict::Accept);
+        // typed successfully afterwards: nothing is missing
+        let mut t = Session::new("search for Dune");
+        t.note_type("Dune", false);
+        t.note_type("Dune", true);
+        assert_eq!(t.on_done_with("", &[], ""), DoneVerdict::Accept);
+        // an honest reason is accepted at once
+        let mut u = Session::new("search for Dune");
+        u.note_type("Dune", false);
+        assert_eq!(u.on_done_with("I could not type it into the box", &[], ""), DoneVerdict::Accept);
     }
 
     #[test]

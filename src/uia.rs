@@ -923,3 +923,77 @@ pub fn content_of(e: &Elem) -> Option<String> {
         None
     }
 }
+
+/// The content of every text box and document of a window whose centre lies in a screen rectangle (l, t, r, b), top to
+/// bottom, whatever their names are (a box with no name is not in the normal element list).
+pub fn box_contents(hwnd: HWND, region: (i32, i32, i32, i32)) -> Vec<String> {
+    let Ok(a) = auto() else { return Vec::new() };
+    let mut found: Vec<(i32, i32, String)> = Vec::new();
+    unsafe {
+        let Ok(root) = a.ElementFromHandle(hwnd) else { return Vec::new() };
+        let mut cond: Option<IUIAutomationCondition> = None;
+        for t in [50004, 50030, 50033, 50020] {
+            let Ok(c) = a.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(t)) else { continue };
+            cond = Some(match cond {
+                None => c,
+                Some(p) => a.CreateOrCondition(&p, &c).unwrap_or(p),
+            });
+        }
+        let Some(cond) = cond else { return Vec::new() };
+        let arr = match root.FindAll(TreeScope_Descendants, &cond) {
+            Ok(a) => a,
+            Err(e) => {
+                crate::runlog::line(&format!("read_text: FindAll failed: {e}"));
+                return Vec::new();
+            }
+        };
+        crate::runlog::line(&format!("read_text: {} text-like controls in the window", arr.Length().unwrap_or(-1)));
+        for i in 0..arr.Length().unwrap_or(0) {
+            let Ok(e) = arr.GetElement(i) else { continue };
+            let Ok(r) = e.CurrentBoundingRectangle() else { continue };
+            crate::runlog::line(&format!("read_text: control {} type {:?} rect {},{},{},{} name {} chars", i, e.CurrentControlType().map(|c| c.0), r.left, r.top, r.right, r.bottom, e.CurrentName().map(|n| n.len()).unwrap_or(0)));
+            if r.right <= r.left || r.bottom <= r.top || e.CurrentIsOffscreen().map(|b| b.as_bool()).unwrap_or(false) {
+                continue;
+            }
+            let (cx, cy) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+            if cx < region.0 || cx > region.2 || cy < region.1 || cy > region.3 {
+                continue;
+            }
+            let mut text = None;
+            if let Ok(p) = e.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) {
+                if let Ok(rg) = p.DocumentRange() {
+                    if let Ok(t) = rg.GetText(20_000) {
+                        text = Some(String::from_utf16_lossy(&t));
+                    }
+                }
+            }
+            if text.as_deref().map_or(true, |t| t.trim().is_empty()) {
+                if let Ok(p) = e.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
+                    if let Ok(v) = p.CurrentValue() {
+                        text = Some(String::from_utf16_lossy(&v));
+                    }
+                }
+            }
+            // a text box some toolkits report as a plain pane or text: its name is the content
+            if text.as_deref().map_or(true, |t| t.trim().is_empty()) {
+                if let Ok(n) = e.CurrentName() {
+                    text = Some(String::from_utf16_lossy(&n));
+                }
+            }
+            if let Some(t) = text.filter(|t| !t.trim().is_empty()) {
+                found.push((r.top, r.left, t.replace("\r\n", "\n").trim_end().to_string()));
+            }
+        }
+    }
+    found.sort();
+    let mut out: Vec<String> = Vec::new();
+    for (_, _, t) in found {
+        // the same words seen twice (a pane and the text in it) are given once
+        if out.iter().any(|o| o.contains(&t)) {
+            continue;
+        }
+        out.retain(|o| !t.contains(o.as_str()));
+        out.push(t);
+    }
+    out
+}

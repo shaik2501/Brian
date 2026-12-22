@@ -266,3 +266,8 @@ pub fn click_fast(x: i32, y: i32, button: &str, count: u32) -> Result<()> {
     }
     Ok(())
 }
+
+/// One mouse event with no movement and no button: Windows then lets this process change the front window.
+pub fn empty_mouse_event() {
+    let _ = send(&[mouse_input(MOUSE_EVENT_FLAGS(0), 0)]);
+}

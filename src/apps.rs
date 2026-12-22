@@ -1159,16 +1159,52 @@ pub fn activate_quiet(h: HWND) -> bool {
         if fg() == h {
             return true;
         }
-        let cur = GetCurrentThreadId();
-        let fgw = fg();
-        let fg_tid = GetWindowThreadProcessId(fgw, None);
-        let attached = fg_tid != 0 && fg_tid != cur && AttachThreadInput(cur, fg_tid, true).as_bool();
-        let _ = BringWindowToTop(h);
-        let _ = SetForegroundWindow(h);
-        if attached {
-            let _ = AttachThreadInput(cur, fg_tid, false);
+        // one empty mouse event (no movement, no button) lets this process change the front window; retry for ~300 ms
+        let t0 = Instant::now();
+        loop {
+            crate::input::empty_mouse_event();
+            let _ = BringWindowToTop(h);
+            let _ = SetForegroundWindow(h);
+            sleep(Duration::from_millis(30));
+            if fg() == h {
+                return true;
+            }
+            // second way: share the input queue of the window that has the focus for the moment of the call (no key is sent)
+            let cur = GetCurrentThreadId();
+            let fg_tid = GetWindowThreadProcessId(fg(), None);
+            let attached = fg_tid != 0 && fg_tid != cur && AttachThreadInput(cur, fg_tid, true).as_bool();
+            let _ = SetForegroundWindow(h);
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetActiveWindow(h);
+            if attached {
+                let _ = AttachThreadInput(cur, fg_tid, false);
+            }
+            sleep(Duration::from_millis(30));
+            if fg() == h {
+                return true;
+            }
+            SwitchToThisWindow(h, true);
+            sleep(Duration::from_millis(30));
+            if fg() == h {
+                return true;
+            }
+            if t0.elapsed() > Duration::from_millis(300) {
+                return false;
+            }
+            sleep(Duration::from_millis(30));
         }
-        sleep(Duration::from_millis(80));
-        fg() == h
+    }
+}
+
+/// The top-level window under a screen point (0 if none): what a click there would land in.
+pub fn root_at_point(x: i32, y: i32) -> isize {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, WindowFromPoint, GA_ROOT};
+    unsafe {
+        let h = WindowFromPoint(POINT { x, y });
+        if h.is_invalid() {
+            return 0;
+        }
+        let r = GetAncestor(h, GA_ROOT);
+        (if r.is_invalid() { h } else { r }).0 as isize
     }
 }
