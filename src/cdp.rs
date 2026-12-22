@@ -27,6 +27,10 @@ pub fn is_loopback_ws(url: &str) -> bool {
 }
 
 fn http_json(path: &str) -> Result<Value> {
+    // nothing listens while Brian's own browser is not running: do not wait two seconds for the connection to fail
+    if crate::net::nothing_listening(PORT) {
+        return Err(anyhow!("the debugging port is not open"));
+    }
     crate::blocking::block_on(async {
         let c = reqwest::Client::builder().timeout(Duration::from_secs(2)).build()?;
         Ok(c.get(format!("http://127.0.0.1:{PORT}{path}")).send().await?.json::<Value>().await?)

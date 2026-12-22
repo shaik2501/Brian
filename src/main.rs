@@ -21,6 +21,7 @@ mod rules;
 mod memory;
 mod apps;
 mod audio;
+mod net;
 mod bubble;
 mod answer;
 mod iconmake;

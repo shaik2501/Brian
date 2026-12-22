@@ -149,6 +149,9 @@ pub fn check_low_ram() {
 }
 
 fn unload(model: &str) {
+    if crate::net::nothing_listening(11434) {
+        return;
+    }
     // Ollama unloads a model when it is asked to generate nothing with keep_alive 0
     {
         let _ = crate::blocking::block_on(async {
@@ -197,6 +200,9 @@ pub fn before_embed() {
 /// After a local reply: has the model spilled into system RAM (Ollama /api/ps)?
 pub async fn spill_check() {
     if !enabled() {
+        return;
+    }
+    if crate::net::nothing_listening(11434) {
         return;
     }
     let Ok(c) = reqwest::Client::builder().timeout(Duration::from_secs(2)).build() else { return };

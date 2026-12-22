@@ -373,6 +373,9 @@ fn client(secs: u64) -> Result<reqwest::Client> {
 }
 
 async fn is_up() -> bool {
+    if crate::net::nothing_listening(11434) {
+        return false;
+    }
     match client(2) {
         Ok(c) => c.get(format!("http://{HOST}/api/tags")).send().await.map(|r| r.status().is_success()).unwrap_or(false),
         Err(_) => false,
@@ -380,6 +383,9 @@ async fn is_up() -> bool {
 }
 
 async fn has_model(name: &str) -> bool {
+    if crate::net::nothing_listening(11434) {
+        return false;
+    }
     let Ok(c) = client(5) else { return false };
     let Ok(r) = c.get(format!("http://{HOST}/api/tags")).send().await else { return false };
     let v: Value = r.json().await.unwrap_or(Value::Null);

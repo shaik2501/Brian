@@ -141,6 +141,10 @@ impl HttpEmbedder {
         if addrs.is_empty() || addrs.iter().any(|a| !a.ip().is_loopback()) {
             return Err("Refused: the address is not on this computer.".into());
         }
+        // nothing listening on a loopback address: fail at once instead of waiting for the connection to time out
+        if addrs.iter().all(|a| a.ip().is_ipv4() && crate::net::nothing_listening(a.port())) {
+            return Err("embedder unreachable (nothing listens on that port)".into());
+        }
         let mut addrs = addrs;
         addrs.sort_by_key(|a| a.is_ipv6());
         let mut last_err = String::from("embedder unreachable");

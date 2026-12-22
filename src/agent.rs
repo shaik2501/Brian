@@ -2100,11 +2100,16 @@ fn gather_elems(s: &Settings, em: &Emitter, frame: &screen::Frame) -> (Vec<uia::
         let offered: Vec<(&str, &str)> = elems.iter().map(|e| (e.ctype, e.name.as_str())).collect();
         if crate::safety::only_browser_chrome(&offered) {
             drop(offered);
-            std::thread::sleep(Duration::from_millis(500));
-            if let Ok(v) = collect() {
-                if v.len() > elems.len() {
-                    em.log(format!("The page was not in the element list yet; read again ({} -> {} elements)", elems.len(), v.len()));
-                    elems = v;
+            // look again every 70 ms (about 600 ms at most) and go on as soon as page controls appear
+            let waited = Instant::now();
+            while waited.elapsed() < Duration::from_millis(600) {
+                std::thread::sleep(Duration::from_millis(70));
+                if let Ok(v) = collect() {
+                    if v.len() > elems.len() {
+                        em.log(format!("The page was not in the element list yet; read again after {} ms ({} -> {} elements)", waited.elapsed().as_millis(), elems.len(), v.len()));
+                        elems = v;
+                        break;
+                    }
                 }
             }
         }
