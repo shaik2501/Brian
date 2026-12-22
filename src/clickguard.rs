@@ -492,3 +492,40 @@ mod typed_confirmed_tests {
         assert!(!typed_confirmed(&[ev(Some("Dune"), false)], Some("Dune")), "the type itself failed");
     }
 }
+
+/// After a click that worked: is there nothing to look up for a text field? A control that is already known and is not a
+/// text field, or a press made through UIA (Invoke, Toggle, Select, ExpandCollapse), needs no lookup and no wait.
+pub fn skip_field_lookup(known_ctype: Option<&str>, result: &str) -> bool {
+    if known_ctype.map_or(false, |c| !matches!(c, "Edit" | "ComboBox")) {
+        return true;
+    }
+    ["Invoke", "Toggle", "Select", "ExpandCollapse"].iter().any(|p| result.contains(&format!("click via UIA: {p}")))
+}
+
+/// The first element at the clicked point could not be read yet, or is only a document or pane: look again shortly.
+/// A button, link, checkbox, plain text or anything else readable ends the lookup.
+pub fn retry_lookup(first_ctype: Option<i32>) -> bool {
+    matches!(first_ctype, None | Some(50030) | Some(50033) | Some(50026))
+}
+
+#[cfg(test)]
+mod lookup_tests {
+    use super::*;
+    #[test]
+    fn a_known_button_or_a_uia_press_gets_no_lookup() {
+        assert!(skip_field_lookup(Some("Button"), "click via real mouse (restored)"));
+        assert!(skip_field_lookup(None, "click via UIA: Invoke [Button] 'Search'"));
+        assert!(skip_field_lookup(None, "click via UIA: Toggle [CheckBox] 'x'"));
+        assert!(!skip_field_lookup(None, "click via real mouse (restored)"), "a click by position is looked up");
+        assert!(!skip_field_lookup(Some("Edit"), "click via real mouse (restored)"));
+    }
+    #[test]
+    fn only_unreadable_or_pane_results_are_looked_at_again() {
+        assert!(retry_lookup(None));
+        assert!(retry_lookup(Some(50033)));
+        assert!(!retry_lookup(Some(50000)));
+        assert!(!retry_lookup(Some(50005)));
+        assert!(!retry_lookup(Some(50002)));
+        assert!(!retry_lookup(Some(50020)));
+    }
+}

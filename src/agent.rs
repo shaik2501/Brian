@@ -1885,19 +1885,22 @@ fn guarded_execute(sh: &Shared, em: &Emitter, action: &Action, frame: &screen::F
         }
         // a click by position has no element: look up the text field at that point in the working window, whichever
         // window is in front (the focus may not have arrived yet, so look again a few times)
-        if field.is_none() {
+        if field.is_none() && !crate::clickguard::skip_field_lookup(elem.map(|e| e.ctype), r.as_deref().unwrap_or("")) {
             if let Action::Click { x, y, .. } = action {
                 let (px, py) = input::to_px(*x, *y, frame.screen_x, frame.screen_y, frame.screen_w, frame.screen_h);
-                for attempt in 0..4 {
-                    if apps::root_at_point(px, py) == tgt.hwnd {
-                        if let Some((n, e)) = uia::edit_at_point(px, py) {
+                if apps::root_at_point(px, py) == tgt.hwnd {
+                    for attempt in 0..3 {
+                        let (found, first) = uia::edit_at_point(px, py);
+                        if let Some((n, e)) = found {
                             *LAST_EDIT.lock().unwrap() = Some(SendEl(n.clone(), e));
                             field = Some(n);
                             break;
                         }
-                    }
-                    if attempt < 3 {
-                        std::thread::sleep(Duration::from_millis(80));
+                        if attempt < 2 && crate::clickguard::retry_lookup(first) {
+                            std::thread::sleep(Duration::from_millis(80));
+                        } else {
+                            break;
+                        }
                     }
                 }
             }
