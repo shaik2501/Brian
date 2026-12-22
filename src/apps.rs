@@ -456,6 +456,59 @@ fn launch_store_app(n: &str) -> Result<Option<String>> {
     Ok(Some(if fuzzy { format!("Opening {name}; {r}") } else { r }))
 }
 
+#[derive(Debug, PartialEq)]
+enum StartHit {
+    App,
+    Web,
+    Other,
+}
+
+/// What a Start-menu search result is, from its accessible name. Only an installed-app entry may be opened.
+fn start_hit_kind(name: &str) -> StartHit {
+    let l = name.to_lowercase();
+    if l.contains("web") || l.contains("bing") || l.contains("search for") || l.contains("see more") || l.starts_with("http") {
+        return StartHit::Web;
+    }
+    let words: Vec<&str> = l.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    if words.last() == Some(&"app") || words.contains(&"apps") {
+        StartHit::App
+    } else {
+        StartHit::Other
+    }
+}
+
+/// The literal Start search runs only when neither the Start-apps list nor the alias table knew the name.
+fn start_search_allowed(store_hit: bool, alias_hit: bool) -> bool {
+    !store_hit && !alias_hit
+}
+
+/// Last resort: Win key, type the name, open the top result only if it is an installed app (never a web search).
+fn start_search_launch(n: &str) -> Result<Option<String>> {
+    let before: HashMap<isize, String> = windows_list().into_iter().map(|(h, t)| (h.0 as isize, t)).collect();
+    crate::input::press_keys("win")?;
+    sleep(Duration::from_millis(700));
+    crate::input::type_text(n, 15)?;
+    sleep(Duration::from_millis(1300));
+    let wanted = tokens(n);
+    let top = crate::uia::collect_in(fg(), (-32000, -32000, 64000, 64000), 40, Duration::from_millis(600)).unwrap_or_default();
+    let first = top.iter().find(|e| e.ctype == "ListItem" && !e.name.trim().is_empty());
+    let ok = first.is_some_and(|e| start_hit_kind(&e.name) == StartHit::App && tokens(&e.name).iter().any(|t| wanted.contains(t)));
+    if !ok {
+        crate::input::press_keys("escape")?;
+        return Ok(None);
+    }
+    let found = first.map(|e| e.name.clone()).unwrap_or_default();
+    crate::input::press_keys("enter")?;
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(6) {
+        sleep(Duration::from_millis(200));
+        if windows_list().into_iter().any(|(h, t)| before.get(&(h.0 as isize)).map_or(true, |o| *o != t)) {
+            return Ok(Some(format!("Opening {found} (found by searching Start)")));
+        }
+    }
+    Err(anyhow!("{found} was opened from Start but no window appeared"))
+}
+
 pub fn launch_app(name: &str) -> Result<String> {
     let n = name.trim();
     if n.is_empty() {
@@ -474,6 +527,7 @@ pub fn launch_app(name: &str) -> Result<String> {
     } else {
         return match launch_store_app(n)? {
             Some(r) => Ok(r),
+            None if start_search_allowed(false, false) && start_search_launch(n)?.is_some() => Ok(format!("Opening {n} (found by searching Start)")),
             None => Err(anyhow!("I can't find an app called {n}. Open it in the browser instead? (ask the user; do not guess another app)")),
         };
     };
@@ -962,5 +1016,29 @@ mod store_tests {
         // netflix and prime video are aliases, but neither is installed here
         assert!(match_app("netflix", &a).is_none());
         assert!(match_app("prime video", &a).is_none());
+    }
+}
+
+/// Full path of a browser exe from the App Paths registry (for Brian's own CDP browser).
+pub fn app_path_of(exe: &str) -> Option<String> {
+    app_paths(&exe.to_lowercase())
+}
+
+#[cfg(test)]
+mod start_search_tests {
+    use super::*;
+    #[test]
+    fn only_an_app_entry_may_be_opened() {
+        assert_eq!(start_hit_kind("Disney+ App"), StartHit::App);
+        assert_eq!(start_hit_kind("Disney+, Apps"), StartHit::App);
+        assert_eq!(start_hit_kind("Search the web for disney hotstar"), StartHit::Web);
+        assert_eq!(start_hit_kind("disney hotstar - See web results"), StartHit::Web);
+        assert_eq!(start_hit_kind("Disney hotstar.docx Document"), StartHit::Other);
+    }
+    #[test]
+    fn the_search_runs_only_after_the_direct_routes_miss() {
+        assert!(start_search_allowed(false, false));
+        assert!(!start_search_allowed(true, false));
+        assert!(!start_search_allowed(false, true));
     }
 }

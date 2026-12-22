@@ -2,6 +2,7 @@
 mod agent;
 mod files;
 mod routines;
+mod cdp;
 mod ocr;
 mod everything;
 mod vad;
