@@ -621,6 +621,8 @@ impl BrianApp {
                 self.log_now(Kind::Error, format!("Failed: {e}"));
                 if answering {
                     self.perm_note = Some(retry_line(&self.talk_key()));
+                } else if e.to_string().starts_with("The microphone stopped") {
+                    self.show_text(BoxKind::Error, "The microphone stopped. Please try again.", false);
                 } else {
                     self.show_text(BoxKind::Error, "I didn't catch that. Hold the key while you speak.", false);
                 }

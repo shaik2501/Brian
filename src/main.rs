@@ -172,6 +172,31 @@ fn main() -> anyhow::Result<()> {
         }
         return Ok(());
     }
+    // developer check of the microphone: records through the talk key's Recorder, keeps no audio, prints the facts
+    if let Some(i) = args.iter().position(|a| a == "--mic-check") {
+        attach_console();
+        let secs: f32 = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(5.0);
+        let dev = settings.mic_device.clone();
+        let rec = match audio::Recorder::start(&dev) {
+            Ok(r) => r,
+            Err(e) => {
+                println!("mic-check: could not open the microphone: {e}");
+                return Ok(());
+            }
+        };
+        let end = std::time::Instant::now() + std::time::Duration::from_secs_f32(secs.clamp(0.5, 60.0));
+        let mut cur = 0usize;
+        while std::time::Instant::now() < end {
+            let _ = rec.new_audio_16k(&mut cur);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let (res, st) = rec.stop_with_stats();
+        println!("{}", st.line());
+        if let Err(e) = res {
+            println!("mic-check result: {e}");
+        }
+        return Ok(());
+    }
     if let Some(i) = args.iter().position(|a| a == "--text") {
         attach_console();
         // headless runs write brian.log and last-job.log too
