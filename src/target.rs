@@ -437,7 +437,10 @@ fn fills_monitor(scene: &Scene, w: &Win) -> bool {
     let Some(m) = scene.monitor_of(w) else { return false };
     let r = scene.mons[m];
     // a maximised window is the user's ordinary window, not a full-screen video: it may be covered when it is not protected
-    w.real() && !w.maximized && w.rect.0 <= r.0 + 2 && w.rect.1 <= r.1 + 2 && w.rect.2 >= r.2 - 2 && w.rect.3 >= r.3 - 2
+    // a window flagged maximised that covers the whole monitor, taskbar included, is full-screen (a film in F11 mode is
+    // both); with the taskbar hidden the work area is the whole monitor and "maximised" stays an ordinary window
+    let taskbar_visible = scene.work.get(m).map_or(false, |wa| wa.3 - wa.1 < r.3 - r.1 || wa.2 - wa.0 < r.2 - r.0);
+    w.real() && (!w.maximized || taskbar_visible) && w.rect.0 <= r.0 + 2 && w.rect.1 <= r.1 + 2 && w.rect.2 >= r.2 - 2 && w.rect.3 >= r.3 - 2
 }
 
 /// Monitors in the order "Any screen" tries them: the main one (holding the origin) first, then the rest.
@@ -1906,5 +1909,23 @@ mod lookup_phrase_tests {
         println!("NOT-FOUND PHRASES: {still:?}");
         assert!(bad.is_empty(), "everyday phrases called missing: {bad:?}");
         assert!(missing("zorbtastic"));
+    }
+}
+
+#[cfg(test)]
+mod fullscreen_behind_popup_tests {
+    use super::*;
+    #[test]
+    fn a_full_screen_film_stays_protected_with_a_small_window_in_front() {
+        let mk = |id: isize, title: &str, rect: Rect, maximized: bool, z: usize| Win { id, title: title.into(), exe: "C:\\Apps\\msedge.exe".into(), rect, brian: false, overlay: false, shell: false, minimized: false, maximized, z, last_used: 100 - z as u64 };
+        let film = mk(2, "PRACTICE film", (0, 0, 1920, 1080), true, 1);
+        let popup = mk(1, "Pop-up", (698, 20, 1222, 384), false, 0);
+        let s = Scene { mons: vec![(0, 0, 1920, 1080)], work: vec![(0, 0, 1920, 1040)], scales: vec![100], installed: vec![], playing: vec![], hosted: vec![], cursor: (900, 500), focus: Some(1), wins: vec![popup, film] };
+        assert!(protected(&s).contains(&2));
+        assert_eq!(free_monitor(&s), None, "nothing may be opened over the film");
+        // a maximised ordinary window (taskbar visible) is still not full-screen
+        let ord = mk(3, "Doc", (0, 0, 1920, 1040), true, 1);
+        let s2 = Scene { wins: vec![mk(1, "Pop-up", (698, 20, 1222, 384), false, 0), ord], ..s };
+        assert!(!protected(&s2).contains(&3));
     }
 }

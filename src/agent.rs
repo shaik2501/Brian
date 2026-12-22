@@ -1786,6 +1786,10 @@ fn readback(text: &str, replace: bool) -> anyhow::Result<()> {
         if f.password {
             return Ok(());
         }
+        // a date is shown in the field's own format: only an empty field is a problem
+        if fields::parse_date(text).is_some() && !f.value.trim().is_empty() {
+            return Ok(());
+        }
         match fields::check_typed(text, replace, &f.value) {
             Ok(()) => return Ok(()),
             Err(m) if attempt == 1 => return Err(anyhow::anyhow!(m)),
@@ -2063,6 +2067,21 @@ fn norm_xy(frame: &screen::Frame, cx: i32, cy: i32) -> (i64, i64) {
 static UI_CACHE: std::sync::LazyLock<Mutex<crate::uicache::UiCache>> = std::sync::LazyLock::new(|| Mutex::new(crate::uicache::UiCache::default()));
 
 /// Interactive UIA elements of the foreground window on the captured monitor (<=150 ms budget).
+/// The user chose a profile and its tile is in the element list: press it directly (never a browser button of the same name).
+/// None when the tile is not listed (the model presses it; the guard still allows only that tile).
+fn press_chosen_tile(elems: &[uia::Elem], chosen: &str) -> Option<String> {
+    let offered: Vec<(&str, &str)> = elems.iter().map(|e| (e.ctype, e.name.as_str())).collect();
+    let tiles = safety::page_tiles(&offered);
+    if !tiles.iter().any(|t| t.eq_ignore_ascii_case(chosen)) {
+        return None;
+    }
+    let e = elems.iter().find(|e| e.name.trim().eq_ignore_ascii_case(chosen.trim()))?;
+    match uia::click_element(e) {
+        Ok(d) => Some(format!("Pressed the profile tile '{}' ({d}). Carry on with the original request from the new screen.", e.name)),
+        Err(_) => None,
+    }
+}
+
 fn gather_elems(s: &Settings, em: &Emitter, frame: &screen::Frame) -> (Vec<uia::Elem>, u128, String) {
     if !s.element_list {
         return (Vec::new(), 0, String::new());
@@ -2662,7 +2681,9 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                             let offered: Vec<(&str, &str)> = elems.iter().map(|e| (e.ctype, e.name.as_str())).collect();
                             let wtitle = if tgt.hwnd != 0 { apps::title_of(windows::Win32::Foundation::HWND(tgt.hwnd as *mut _)) } else { String::new() };
                             let cmdtext = sh.last_cmd.lock().unwrap().clone();
-                            match safety::profile_click(&offered, &wtitle, &cmdtext, &elems[i].name) {
+                            // once the user has answered, the same question is never asked again in this job
+                            let verdict = if chosen_profile.is_some() { safety::ProfileClick::No } else { safety::profile_click(&offered, &wtitle, &cmdtext, &elems[i].name) };
+                            match verdict {
                                 safety::ProfileClick::No => {}
                                 safety::ProfileClick::Allowed => sh.rec.lock().unwrap().bad = true,
                                 safety::ProfileClick::Ask(names) => {
@@ -2673,7 +2694,8 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                                         Asked::Chosen(k) => {
                                             chosen_profile = Some(names[k].clone());
                                             em.send(AgentEvent::Action { step, desc: format!("{}You chose {}", plain::PLAIN_MARK, names[k]), ok: true, ms: 0 });
-                                            responses.push(fr(name, &format!("The user chose the profile '{}'. Press only that tile now (click_element on it), then carry on with the original request.", names[k]), None));
+                                            let msg = press_chosen_tile(&elems, &names[k]).unwrap_or_else(|| format!("The user chose the profile '{}'. Press only that tile now (click_element on it), then carry on with the original request.", names[k]));
+                                            responses.push(fr(name, &msg, None));
                                             abort_rest = true;
                                             continue;
                                         }
@@ -2757,7 +2779,8 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                                     Asked::Chosen(k) => {
                                         chosen_profile = Some(names[k].clone());
                                         em.send(AgentEvent::Action { step, desc: format!("{}You chose {}", plain::PLAIN_MARK, names[k]), ok: true, ms: 0 });
-                                        responses.push(fr(name, &format!("The user chose the profile '{}'. Press only that tile now, then carry on with the original request.", names[k]), None));
+                                        let msg = press_chosen_tile(&elems, &names[k]).unwrap_or_else(|| format!("The user chose the profile '{}'. Press only that tile now, then carry on with the original request.", names[k]));
+                                        responses.push(fr(name, &msg, None));
                                         abort_rest = true;
                                         continue;
                                     }
@@ -2966,6 +2989,12 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                             stopped_done(em, steps, t0);
                             return Ok(());
                         }
+                        // a no on a file card ends the job with a plain sentence; the model never asks for the same thing again
+                        if ok && text.starts_with("The user said no") {
+                            let what = if text.contains("renamed") { "rename it" } else { "do it" };
+                            denied_done(em, steps, t0, &format!("Okay, I didn't {what}."));
+                            return Ok(());
+                        }
                         responses.push(fr(name, &text, None));
                         if !ok {
                             step_problem = true;
@@ -3120,6 +3149,10 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                     Action::AskUser { question, choices } => {
                         // the job stays alive: ask, wait for the answer, give it back as this call's result and look again
                         sh.rec.lock().unwrap().bad = true;
+                        if let (Some(p), true) = (&chosen_profile, brain::asks_which_profile(question)) {
+                            responses.push(fr(name, &format!("The user already chose the profile '{p}' in this job. Do not ask again; press that tile and carry on."), None));
+                            continue;
+                        }
                         let asked = wait_for_reply(sh, em, question, choices, QUESTION_WAIT, Duration::from_millis(50));
                         match asked {
                             Asked::Chosen(i) => {
@@ -3589,13 +3622,10 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                                 || listed_nm.as_deref().map_or(false, crate::clickguard::press_once_only)
                                 || under_nm.as_deref().map_or(false, crate::clickguard::press_once_only)
                                 || matches!(&action, Action::Click { target, .. } if crate::clickguard::press_once_only(target));
-                            if same && !once && apps::foreground_info().0 == title0 {
-                                em.log("UIA had no effect; retried with real click");
-                                r = input::with_restore(|| input::click_fast(px, py, "left", 1)).map(|_| "click via real mouse (restored) after UIA had no effect".to_string());
-                            } else {
-                                em.log("UIA click result unclear; not retrying");
-                                r = Ok(format!("{res}; UIA click result unclear; not retrying"));
-                            }
+                            // UIA accepted the press: it is never pressed again automatically (a real click is only the fallback when UIA returned an error)
+                            let _ = (same, once);
+                            em.log("UIA accepted the press but nothing on the screen changed yet; not pressing again");
+                            r = Ok(format!("{res}; the press was accepted but nothing has changed on the screen yet. It was NOT pressed again. Look at the screen and decide: wait, or press it again only if it clearly did not work"));
                         }
                     }
                 }
@@ -3627,7 +3657,12 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                             Action::Click { x, y, button, count, .. } if button == "left" && *count == 1 => {
                                 let sx = frame.screen_x + (*x as f32 / 1000.0 * frame.screen_w as f32) as i32;
                                 let sy = frame.screen_y + (*y as f32 / 1000.0 * frame.screen_h as f32) as i32;
-                                nearest_named(&elems.iter().map(|e| (e.rect, e.name.as_str())).collect::<Vec<_>>(), sx, sy)
+                                let named: Vec<(crate::clickguard::Rect, &str)> = elems.iter().map(|e| (e.rect, e.name.as_str())).collect();
+                                // the control under the point first; else the one the click's own label names (control words ignored)
+                                nearest_named(&named, sx, sy).or_else(|| match &action {
+                                    Action::Click { target, .. } => crate::clickguard::label_match(&named.iter().map(|n| n.1).collect::<Vec<_>>(), target),
+                                    _ => None,
+                                })
                             }
                             _ => None,
                         });

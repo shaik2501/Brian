@@ -74,7 +74,7 @@ pub fn done_after_unchanged_press(pressed: Option<&str>, rounds_used: u32) -> Op
 }
 
 /// Control types (UIA ids) that never take typed text.
-const NOT_TEXT: &[i32] = &[50000, 50002, 50005, 50006, 50007, 50011, 50012, 50013, 50014, 50015, 50018, 50019, 50024];
+const NOT_TEXT: &[i32] = &[50000, 50002, 50005, 50006, 50011, 50012, 50013, 50014, 50015, 50018, 50019, 50024];
 
 /// May text be typed with the focus here? `ctype` = the focused control's type, `browser` = the window is a browser,
 /// `writable` = its value pattern says it can be written (None = unknown). When nothing can be said, typing goes on.
@@ -157,5 +157,33 @@ mod tests {
         assert!(!can_type_into(50004, false, Some(false)), "a read-only box");
         assert!(can_type_into(50033, false, None), "unknown kinds are not blocked");
         assert!(typing_problem("Button", "Search").contains("Click the field first"));
+    }
+}
+
+/// The listed control a click's own label names ("Archive later button" -> "Archive later"): the control words
+/// (button, link, tab ...) are ignored; only an exact name match counts, and only when exactly one control has it.
+pub fn label_match(names: &[&str], label: &str) -> Option<usize> {
+    let core = |s: &str| -> String {
+        s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty() && !matches!(*w, "button" | "link" | "tab" | "item" | "icon" | "menu" | "checkbox" | "the" | "a")).collect::<Vec<_>>().join(" ")
+    };
+    let want = core(label);
+    if want.is_empty() {
+        return None;
+    }
+    let hits: Vec<usize> = names.iter().enumerate().filter(|(_, n)| core(n) == want).map(|(i, _)| i).collect();
+    if hits.len() == 1 { Some(hits[0]) } else { None }
+}
+
+#[cfg(test)]
+mod label_tests {
+    use super::label_match;
+    #[test]
+    fn the_label_names_the_control_without_its_kind_word() {
+        let n = ["Archive", "Archive all", "Archive later", "Archive copy"];
+        assert_eq!(label_match(&n, "Archive later button"), Some(2));
+        assert_eq!(label_match(&n, "archive"), Some(0));
+        assert_eq!(label_match(&n, "Archive button"), Some(0));
+        assert_eq!(label_match(&n, "Delete button"), None);
+        assert_eq!(label_match(&["Save", "Save"], "Save button"), None, "two with the same name: not guessed");
     }
 }

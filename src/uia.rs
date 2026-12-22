@@ -825,8 +825,15 @@ pub fn toggle_of(e: &Elem) -> Option<bool> {
 /// Something other than a listed element (or its child or parent) is on top at the element's centre: what covers
 /// it, as the text for the model. UIA Invoke works even under a pop-up, so this runs before every press.
 pub fn cover_of(e: &Elem) -> Option<String> {
+    // items of a closed dropdown or menu have no real place on the screen: nothing can be "on top" of them
+    if matches!(e.ctype, "ListItem" | "MenuItem" | "DataItem" | "TreeItem" | "ComboBox") {
+        return None;
+    }
     let a = auto().ok()?;
     unsafe {
+        if e.el.CurrentIsOffscreen().map(|b| b.as_bool()).unwrap_or(false) {
+            return None;
+        }
         let top = a.ElementFromPoint(POINT { x: e.cx, y: e.cy }).ok()?;
         let same = |x: &IUIAutomationElement, y: &IUIAutomationElement| a.CompareElements(x, y).map(|b| b.as_bool()).unwrap_or(false);
         if same(&top, &e.el) {

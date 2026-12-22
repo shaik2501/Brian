@@ -586,6 +586,30 @@ const PROFILE_MARKERS: [&str; 12] = [
 ];
 const NOT_TILES: [&str; 16] = ["back", "close", "minimize", "maximize", "restore", "help", "settings", "search", "cancel", "done", "ok", "exit", "skip", "next", "continue", "menu"];
 
+/// Names that belong to the browser or app chrome, never to a profile picker's tiles.
+const CHROME_UI: [&str; 22] = ["forward", "reload", "refresh", "view site information", "bookmark this tab", "you", "chrome", "tab search", "new tab", "close tab", "address and search bar", "side panel", "extensions", "home", "search tabs", "minimize", "maximize", "restore", "close", "microsoft edge", "profile 1", "customize and control google chrome"];
+
+/// The tiles of a picker, from the page itself: no browser buttons or tabs, no "Add" / "New" / "Manage" tiles.
+/// `elems` = (control type, name); an empty list means the tiles could not be read (ask without a list).
+pub fn page_tiles(elems: &[(&str, &str)]) -> Vec<String> {
+    let mut tiles: Vec<String> = Vec::new();
+    for (ct, n) in elems {
+        let n = n.trim();
+        let l = n.to_lowercase();
+        let words: Vec<&str> = l.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+        if n.is_empty() || n.chars().count() > 25 || NOT_TILES.contains(&l.as_str()) || CHROME_UI.contains(&l.as_str()) {
+            continue;
+        }
+        if words.iter().any(|w| matches!(*w, "tab" | "tabs" | "add" | "new" | "create" | "manage" | "edit" | "bookmark" | "address")) || PROFILE_MARKERS.iter().any(|m| l.contains(m)) {
+            continue;
+        }
+        if matches!(*ct, "Button" | "ListItem" | "Hyperlink" | "Image" | "Group" | "Custom") && !tiles.iter().any(|x| x.eq_ignore_ascii_case(n)) {
+            tiles.push(n.to_string());
+        }
+    }
+    tiles
+}
+
 /// Is this screen a "who is using this" picker, and is `clicked` one of its profile tiles?
 /// `elems` = (control type, name) of what the screen offers; `title` = the window title; `command` = what the user said.
 pub fn profile_click(elems: &[(&str, &str)], title: &str, command: &str, clicked: &str) -> ProfileClick {
@@ -599,16 +623,7 @@ pub fn profile_click(elems: &[(&str, &str)], title: &str, command: &str, clicked
     if !picker || clicked.trim().is_empty() || is_marker(clicked) {
         return ProfileClick::No;
     }
-    let mut tiles: Vec<String> = Vec::new();
-    for (ct, n) in elems {
-        let n = n.trim();
-        if n.is_empty() || n.chars().count() > 25 || is_marker(n) || NOT_TILES.contains(&low(n).as_str()) {
-            continue;
-        }
-        if matches!(*ct, "Button" | "ListItem" | "Hyperlink" | "Image" | "Group" | "Custom") && !tiles.iter().any(|x| x.eq_ignore_ascii_case(n)) {
-            tiles.push(n.to_string());
-        }
-    }
+    let tiles = page_tiles(elems);
     if !tiles.iter().any(|x| x.eq_ignore_ascii_case(clicked.trim())) {
         return ProfileClick::No;
     }
@@ -736,16 +751,7 @@ pub fn profile_ask_needed(elems: &[((i32, i32, i32, i32), &str, &str)], title: &
     if name.is_empty() || NOT_TILES.contains(&low(&name).as_str()) {
         return None;
     }
-    let mut tiles: Vec<String> = Vec::new();
-    for (_, ct, n) in elems {
-        let n = n.trim();
-        if n.is_empty() || n.chars().count() > 25 || is_marker(n) || NOT_TILES.contains(&low(n).as_str()) {
-            continue;
-        }
-        if screen_says && matches!(*ct, "Button" | "ListItem" | "Hyperlink" | "Image" | "Group" | "Custom") && !tiles.iter().any(|x| x.eq_ignore_ascii_case(n)) {
-            tiles.push(n.to_string());
-        }
-    }
+    let tiles: Vec<String> = if screen_says { page_tiles(&elems.iter().map(|(_, ct, n)| (*ct, *n)).collect::<Vec<_>>()) } else { Vec::new() };
     let cmd = low(command);
     // the command names the tile (or the label's name): nothing to ask
     let bare = lab.replace("profile", "").replace("account", "").replace("button", "");
@@ -802,5 +808,16 @@ mod hide_tests {
         for k in ["win", "win+r", "ctrl+c", "alt+tab", "win+e", "enter"] {
             assert!(!hides_windows(k), "{k}");
         }
+    }
+}
+
+#[cfg(test)]
+mod page_tile_tests {
+    use super::*;
+    #[test]
+    fn browser_buttons_tabs_and_add_are_not_offered() {
+        let all: Vec<(&str, &str)> = ["Forward", "Reload", "View site information", "Bookmark this tab", "You", "Chrome", "Ivy", "Ivan", "Nook", "Add", "Tab search", "New Tab"].iter().map(|n| ("Button", *n)).collect();
+        assert_eq!(page_tiles(&all), vec!["Ivy".to_string(), "Ivan".to_string(), "Nook".to_string()]);
+        assert!(page_tiles(&[("Button", "Back")]).is_empty());
     }
 }
