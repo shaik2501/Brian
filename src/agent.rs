@@ -108,7 +108,13 @@ impl Emitter {
         (self.repaint)();
     }
     fn log(&self, s: impl Into<String>) {
-        self.send(AgentEvent::Log(s.into()));
+        let s: String = s.into();
+        // decisions (rules, permissions, memory, fallbacks, timings) go to the job trace; what the model said about the
+        // screen does not
+        if !s.starts_with("Model:") {
+            crate::runlog::line(&s.chars().take(400).collect::<String>());
+        }
+        self.send(AgentEvent::Log(s));
     }
 }
 
@@ -335,7 +341,9 @@ impl AgentHandle {
                             let clean = self.shared.replay_clean.swap(false, Ordering::SeqCst);
                             let p = crate::routines::path();
                             let mut all = crate::routines::load_from(&p);
+                            let on = self.shared.live.read().map(|l| l.routines_on).unwrap_or(true);
                             match outcome {
+                                _ if !on => {}
                                 Outcome::Done => crate::routines::record_success(&mut all, &cmd, &rec, used && clean, crate::memory::Now::system().unix),
                                 Outcome::Failed if used => crate::routines::record_failure(&mut all, &cmd),
                                 _ => {}
@@ -2080,6 +2088,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
     log_monitor(em, &mut last_mon, sel, &frame);
     em.log(format!("Screenshot {}x{} (screen {}x{}), {} KB, {} ms", frame.width, frame.height, frame.screen_w, frame.screen_h, frame.jpeg.len() / 1024, cap_ms));
     let (mut elems, mut elem_ms, elem_text) = gather_elems(s, em, &frame);
+    crate::runlog::line(&format!("look: window='{}' screen={}x{} capture={} KB uia_elements={} ({} ms)", apps::foreground_info().0.chars().take(60).collect::<String>(), frame.screen_w, frame.screen_h, frame.jpeg.len() / 1024, elems.len(), elem_ms));
 
     let mut first_parts: Vec<Value> = Vec::new();
     let text = match &cmd {
@@ -2123,7 +2132,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
 
     let mut steps = 0u32;
     let mut replay: Option<(Vec<crate::routines::Step>, usize)> = None;
-    if let Command::Text(t) = &cmd {
+    if let (true, Command::Text(t)) = (s.routines_on, &cmd) {
         if let Some(r) = crate::routines::lookup(&crate::routines::load_from(&crate::routines::path()), t) {
             replay = Some((r.steps.clone(), 0));
             sh.replay_used.store(true, Ordering::SeqCst);

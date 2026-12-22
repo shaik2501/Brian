@@ -164,6 +164,42 @@ pub fn notify(text: &str) {
     }
 }
 
+/// The tray tooltip for the current state: "Brian: idle", "Brian: listening", "Brian: working", "Brian: error".
+pub fn status_tip(listening: bool, busy: bool, error: bool) -> &'static str {
+    if error {
+        "Brian: error"
+    } else if listening {
+        "Brian: listening"
+    } else if busy {
+        "Brian: working"
+    } else {
+        "Brian: idle"
+    }
+}
+
+static LAST_TIP: Mutex<&'static str> = Mutex::new("");
+
+/// Update the tooltip only when the state changed (no focus is taken; the icon stays the same).
+pub fn set_status(tip: &'static str) {
+    let h = HWND_V.load(Ordering::SeqCst);
+    if h == 0 || !OK.load(Ordering::SeqCst) {
+        return;
+    }
+    {
+        let mut l = LAST_TIP.lock().unwrap_or_else(|e| e.into_inner());
+        if *l == tip {
+            return;
+        }
+        *l = tip;
+    }
+    unsafe {
+        let mut nid = base_nid(HWND(h as *mut _));
+        nid.uFlags = NIF_TIP;
+        nid.szTip = wstr::<128>(tip);
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
+
 /// Take the icon away (every exit path calls this; it is harmless to call twice).
 pub fn remove_now() {
     let h = HWND_V.load(Ordering::SeqCst);
@@ -421,6 +457,14 @@ mod tests {
         assert!(!note_due(true, true));
         assert!(!note_due(false, false), "no tray icon, no notification");
         assert!(NOTE_TEXT.contains("Right-click the star near the clock"));
+    }
+
+    #[test]
+    fn status_tips_follow_the_state() {
+        assert_eq!(status_tip(false, false, false), "Brian: idle");
+        assert_eq!(status_tip(true, true, false), "Brian: listening");
+        assert_eq!(status_tip(false, true, false), "Brian: working");
+        assert_eq!(status_tip(true, true, true), "Brian: error");
     }
 
     #[test]

@@ -345,6 +345,7 @@ pub struct HistUi {
     pub outcome: String,
     pub confirm_all: bool,
     pub msg: Option<String>,
+    pub details: bool,
 }
 
 pub enum HistAct {
@@ -392,6 +393,27 @@ pub fn activity_page(ui: &mut Ui, all: &[Entry], st: &mut HistUi, tz_min: i32) -
             st.confirm_all = true;
         }
     });
+    ui.horizontal_wrapped(|ui| {
+        if button(ui, "Open logs folder", Btn::Quiet, None, true, None).clicked() {
+            let _ = std::process::Command::new("explorer.exe").arg(crate::runlog::log_dir()).spawn();
+        }
+        if button(ui, "Copy last job log", Btn::Quiet, None, true, None).clicked() {
+            ui.ctx().copy_text(crate::runlog::last_job_text());
+        }
+        if ui.selectable_label(st.details, "Details of the last job").clicked() {
+            st.details = !st.details;
+        }
+    });
+    if st.details {
+        let t = crate::runlog::last_job_text();
+        card(RAISED(), Stroke::new(1.0, BORDER())).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            label_muted(ui, "Technical trace of the most recent job (stays on this computer, secrets removed).");
+            egui::ScrollArea::vertical().max_height(220.0).id_salt("trace").show(ui, |ui| {
+                ui.label(RichText::new(if t.is_empty() { "No job has run yet." } else { t.as_str() }).monospace().size(11.5));
+            });
+        });
+    }
     if let Some(m) = &st.msg {
         label_muted(ui, m);
     }

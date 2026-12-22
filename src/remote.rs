@@ -757,3 +757,14 @@ mod wired_tests {
         assert!(include_str!("pages.rs").contains("Page::Remote"));
     }
 }
+
+#[cfg(test)]
+mod l_wired_tests {
+    #[test]
+    fn polish_items_are_wired() {
+        assert!(include_str!("ui.rs").contains("tray::set_status") && include_str!("ui.rs").contains("onboarding_screen"));
+        assert!(include_str!("agent.rs").contains("s.routines_on") && include_str!("agent.rs").contains("look: window="));
+        assert!(include_str!("view.rs").contains("Forget all routines") && include_str!("view.rs").contains("Copy last job log"));
+        assert!(include_str!("pages.rs").contains("Details of the last job"));
+    }
+}

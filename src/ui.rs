@@ -188,6 +188,8 @@ struct BrianApp {
     hist_ui: crate::pages::HistUi,
     usage_limits: (u32, u32),
     alert_at: Option<Instant>,
+    onb_key: String,
+    onb_msg: Option<String>,
     vad: Option<crate::vad::EndDetector>,
     vad_cursor: usize,
     hands_free: bool,
@@ -292,6 +294,8 @@ impl BrianApp {
             hist_ui: crate::pages::HistUi::default(),
             usage_limits: (0, 0),
             alert_at: None,
+            onb_key: String::new(),
+            onb_msg: None,
             vad: None,
             vad_cursor: 0,
             hands_free: false,
@@ -691,6 +695,8 @@ impl BrianApp {
             BubbleState::Idle
         };
         self.bubble.set_state(st);
+        let err_now = matches!(self.flash, Some((Face::Error, t)) if t.elapsed() < Duration::from_secs(4));
+        crate::tray::set_status(crate::tray::status_tip(self.recorder.is_some(), self.busy, err_now));
         self.bubble.set_level(self.level);
         for ev in self.bubble.poll() {
             match ev {
@@ -985,6 +991,98 @@ impl BrianApp {
     }
 
     /// At 80 % of the daily limit: one notice and one short spoken line, once a day.
+    /// First run: engine, microphone, voice and the optional Firecrawl key. Skippable; Settings can show it again.
+    fn onboarding_screen(&mut self, ui: &mut egui::Ui) {
+        let mut finish: Option<bool> = None;
+        let have_key = self.settings.read().unwrap().resolve_api_key().is_some();
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(egui::RichText::new("Welcome to Brian").size(22.0).strong());
+            view::label_muted(ui, "A few choices to start. You can skip this and change everything later in Settings.");
+            ui.add_space(view::S2);
+            view::card(view::pal::RAISED(), egui::Stroke::new(1.0, view::pal::BORDER())).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(egui::RichText::new("How Brian thinks").strong());
+                for (v, t) in [("gemini", "Gemini (online, needs a key)"), ("local", "Local model (nothing leaves this computer)"), ("gemini_then_local", "Gemini, with the local model as backup")] {
+                    ui.radio_value(&mut self.edit.vision_engine, v.to_string(), t);
+                }
+                if have_key {
+                    view::label_muted(ui, "A Gemini key is already set.");
+                } else {
+                    view::label_muted(ui, "No Gemini key yet. Add it in Settings > General when you have it.");
+                }
+            });
+            ui.add_space(view::S2);
+            view::card(view::pal::RAISED(), egui::Stroke::new(1.0, view::pal::BORDER())).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(egui::RichText::new("Talking").strong());
+                view::label_muted(ui, &format!("Hold {} to talk. Change the key in Settings > Voice.", self.talk_key()));
+                let cur = if self.edit.mic_device.is_empty() { "Default microphone".to_string() } else { self.edit.mic_device.clone() };
+                egui::ComboBox::from_id_salt("onb_mic").selected_text(cur).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.edit.mic_device, String::new(), "Default microphone");
+                    for m in &self.mics {
+                        ui.selectable_value(&mut self.edit.mic_device, m.clone(), m);
+                    }
+                });
+                ui.checkbox(&mut self.edit.voice_on, "Brian speaks (choose the voice in Settings > Voice)");
+            });
+            ui.add_space(view::S2);
+            view::card(view::pal::RAISED(), egui::Stroke::new(1.0, view::pal::BORDER())).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(egui::RichText::new("Web reading (optional)").strong());
+                view::label_muted(ui, "A Firecrawl key lets Brian read web pages through the Firecrawl connector. It is kept encrypted for this Windows user only.");
+                ui.add(egui::TextEdit::singleline(&mut self.onb_key).password(true).hint_text("Firecrawl key (optional)").desired_width(f32::INFINITY));
+            });
+            if let Some(m) = &self.onb_msg {
+                ui.add_space(view::S1);
+                ui.label(egui::RichText::new(m).color(view::pal::ERROR()));
+            }
+            ui.add_space(view::S2);
+            ui.horizontal(|ui| {
+                if view::button(ui, "Finish", view::Btn::Primary, None, true, None).clicked() {
+                    finish = Some(true);
+                }
+                if view::button(ui, "Skip for now", view::Btn::Secondary, None, true, None).clicked() {
+                    finish = Some(false);
+                }
+            });
+        });
+        if let Some(apply) = finish {
+            let mut new = self.settings.read().unwrap().clone();
+            if apply {
+                new.vision_engine = self.edit.vision_engine.clone();
+                new.mic_device = self.edit.mic_device.clone();
+                new.voice_on = self.edit.voice_on;
+                let k = self.onb_key.trim().to_string();
+                if !k.is_empty() {
+                    let mut store = crate::mcp::load_store();
+                    if !store.connectors.iter().any(|c| c.id == "firecrawl") {
+                        let mut c = crate::mcp::preset_firecrawl();
+                        if crate::mcp::vault::set(&c.id, &k).is_ok() {
+                            c.has_key = true;
+                            store.connectors.push(c);
+                            if let Err(e) = crate::mcp::save_store(&store) {
+                                self.onb_msg = Some(format!("Could not save the connector: {e}"));
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            new.onboarded = true;
+            self.onb_key.clear();
+            match new.save() {
+                Ok(()) => {
+                    self.agent.apply_settings(&new);
+                    *self.settings.write().unwrap() = new.clone();
+                    self.edit = new;
+                    self.onb_msg = None;
+                }
+                Err(e) => self.onb_msg = Some(format!("Could not save: {e}")),
+            }
+        }
+    }
+
     /// The Remote control page and the phone link: what the page shows, what the phone asked for.
     fn remote_view(&self) -> crate::pages::RemoteView {
         let now = Instant::now();
@@ -1928,6 +2026,7 @@ impl eframe::App for BrianApp {
             Page::Activity => self.activity_screen(ui),
             Page::Usage => self.usage_screen(ui),
             Page::Remote => self.remote_screen(ui),
+            Page::Home if !self.settings.read().unwrap().onboarded => self.onboarding_screen(ui),
             Page::Home => self.main_screen(ui, now),
         });
     }

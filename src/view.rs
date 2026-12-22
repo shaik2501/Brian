@@ -1554,6 +1554,32 @@ fn advanced(ui: &mut Ui, c: &mut SettingsCtx) {
     field(ui, "Stop key");
     ui.add(egui::TextEdit::singleline(&mut e.stop_key).desired_width(160.0).margin(Vec2::new(S3, 8.0)));
     ui.add_space(S1);
+    field(ui, "Log (technical trace for troubleshooting, stays on this computer)");
+    egui::ComboBox::from_id_salt("loglevel").selected_text(e.log_level.clone()).show_ui(ui, |ui| {
+        for o in ["off", "normal", "verbose"] {
+            ui.selectable_value(&mut e.log_level, o.to_string(), o);
+        }
+    });
+    ui.checkbox(&mut e.log_transcripts, "Write what I say into the log (off by default)");
+    ui.horizontal(|ui| {
+        if button(ui, "Open logs folder", Btn::Secondary, None, true, None).clicked() {
+            let _ = std::process::Command::new("explorer.exe").arg(crate::runlog::log_dir()).spawn();
+        }
+        if button(ui, "Copy last job log", Btn::Secondary, None, true, None).clicked() {
+            ui.ctx().copy_text(crate::runlog::last_job_text());
+        }
+    });
+    ui.add_space(S1);
+    if !e.onboarded {
+        label_muted(ui, "The welcome setup will show on Home after you press Save.");
+    } else if button(ui, "Show the welcome setup again", Btn::Quiet, None, true, None).clicked() {
+        e.onboarded = false;
+    }
+    ui.checkbox(&mut e.routines_on, "Replay saved routines when I repeat a typed command");
+    if button(ui, "Forget all routines", Btn::Quiet, None, true, None).clicked() {
+        crate::routines::save_to(&crate::routines::path(), &[]);
+    }
+    ui.add_space(S1);
     egui::Grid::new("adv").num_columns(2).spacing([S3, S2]).show(ui, |ui| {
         let mut num = |ui: &mut Ui, l: &str, w: egui::DragValue| {
             ui.label(l);

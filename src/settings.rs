@@ -56,6 +56,10 @@ pub struct Settings {
     pub vad_end_ms: u32,
     /// write what you said into brian.log (off by default; only its length is logged otherwise)
     pub log_transcripts: bool,
+    /// replay saved routines for a repeated typed command, and keep new ones
+    pub routines_on: bool,
+    /// the first-run setup screen has been shown (or skipped)
+    pub onboarded: bool,
     /// the phone remote's port (Settings > Advanced); the remote itself is always off at start
     pub remote_port: u16,
     /// check free GPU/RAM before loading the local model, embedder and helpers
@@ -178,6 +182,8 @@ impl Default for Settings {
             mic_preroll: true,
             vad_end_ms: 500,
             log_transcripts: false,
+            routines_on: true,
+            onboarded: false,
             remote_port: 8443,
             memory_guard: true,
             log_level: "normal".into(),
