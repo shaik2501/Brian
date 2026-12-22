@@ -2347,6 +2347,22 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                     }
                     continue;
                 }
+                if let Action::OpenItem { path, settings } = &action {
+                    let roots = crate::files::Roots::system(&s.file_roots);
+                    let checked = if settings.trim().is_empty() { Some(roots.check(path.trim())) } else { None };
+                    let res = match checked {
+                        Some(Err(e)) => Err(anyhow::anyhow!("{e}")),
+                        Some(Ok(p)) => apps::open_item(Some(p), None),
+                        None => apps::open_item(None, Some(settings.trim())),
+                    };
+                    let ok = res.is_ok();
+                    em.send(AgentEvent::Action { step, desc: action.describe(), ok, ms: 0 });
+                    responses.push(fr(name, &match res { Ok(t) => t, Err(e) => format!("error: {e}") }, None));
+                    if !ok {
+                        step_problem = true;
+                    }
+                    continue;
+                }
                 if let Action::ReadText { x1, y1, x2, y2 } = &action {
                     // exact text from a region: the page structure first, the picture only when that has none
                     let (a, b, c, d) = (x1.unwrap_or(0).clamp(0, 1000), y1.unwrap_or(0).clamp(0, 1000), x2.unwrap_or(1000).clamp(0, 1000), y2.unwrap_or(1000).clamp(0, 1000));

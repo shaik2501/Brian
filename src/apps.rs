@@ -203,7 +203,7 @@ pub fn focus_window(title_contains: &str) -> Result<String> {
     }
 }
 
-fn shell_open(target: &str) -> Result<()> {
+pub fn shell_open(target: &str) -> Result<()> {
     let t = wide(target);
     let r = unsafe { ShellExecuteW(None, windows::core::w!("open"), PCWSTR(t.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
     if r.0 as isize <= 32 {
@@ -751,5 +751,71 @@ mod url_tests {
         assert!(existing_page("https://www.youtube.com/watch?v=1", Some("https://mail.google.com"), &tabs).is_none());
         let two = vec!["A - YouTube".to_string(), "B - YouTube".to_string()];
         assert!(existing_page("https://www.youtube.com/", None, &two).is_none());
+    }
+}
+
+// ---------------------------------------------------------------- direct controls (typed, allow-listed)
+
+/// Settings pages Brian may open by name (never an arbitrary ms-settings: address).
+pub fn settings_page_uri(name: &str) -> Option<&'static str> {
+    let n = name.trim().to_lowercase();
+    Some(match n.as_str() {
+        "display" | "screen" => "ms-settings:display",
+        "sound" | "audio" | "volume" => "ms-settings:sound",
+        "bluetooth" | "devices" => "ms-settings:bluetooth",
+        "wifi" | "wi-fi" | "wireless" => "ms-settings:network-wifi",
+        "network" | "internet" => "ms-settings:network-status",
+        "apps" | "installed apps" => "ms-settings:appsfeatures",
+        "default apps" => "ms-settings:defaultapps",
+        "privacy" => "ms-settings:privacy",
+        "update" | "windows update" => "ms-settings:windowsupdate",
+        "personalization" | "background" | "themes" => "ms-settings:personalization",
+        "notifications" => "ms-settings:notifications",
+        "battery" | "power" => "ms-settings:batterysaver",
+        "storage" => "ms-settings:storagesense",
+        "about" => "ms-settings:about",
+        "mouse" => "ms-settings:mousetouchpad",
+        "keyboard" => "ms-settings:easeofaccess-keyboard",
+        "language" | "region" => "ms-settings:regionlanguage",
+        "date" | "time" | "date and time" => "ms-settings:dateandtime",
+        "accounts" | "your info" => "ms-settings:yourinfo",
+        _ => return None,
+    })
+}
+
+/// Files that would run a program when opened: never opened by this tool.
+pub fn is_runnable(path: &std::path::Path) -> bool {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    matches!(ext.as_str(), "exe" | "bat" | "cmd" | "ps1" | "psm1" | "msi" | "msix" | "lnk" | "vbs" | "vbe" | "js" | "jse" | "wsf" | "jar" | "scr" | "com" | "hta" | "reg" | "cpl" | "dll" | "appx" | "url" | "application" | "gadget" | "pif")
+}
+
+/// Open a folder or a document with its normal app, or a Settings page by name. `path_ok` is the files tool's check.
+pub fn open_item(path: Option<std::path::PathBuf>, settings: Option<&str>) -> Result<String> {
+    if let Some(s) = settings {
+        let uri = settings_page_uri(s).ok_or_else(|| anyhow!("I only open these Settings pages: display, sound, bluetooth, wifi, network, apps, default apps, privacy, update, personalization, notifications, battery, storage, about, mouse, keyboard, language, date and time, accounts"))?;
+        shell_open(uri)?;
+        return Ok(format!("opened the {s} settings"));
+    }
+    let p = path.ok_or_else(|| anyhow!("say which folder, file or settings page"))?;
+    if !p.exists() {
+        return Err(anyhow!("it does not exist"));
+    }
+    if p.is_file() && is_runnable(&p) {
+        return Err(anyhow!("I do not open programs or scripts from here"));
+    }
+    shell_open(&p.to_string_lossy())?;
+    Ok(format!("opened {}", p.display()))
+}
+
+#[cfg(test)]
+mod direct_tests {
+    use super::*;
+    #[test]
+    fn only_named_settings_pages_and_never_programs() {
+        assert_eq!(settings_page_uri("Wi-Fi"), Some("ms-settings:network-wifi"));
+        assert_eq!(settings_page_uri("ms-settings:privacy-location; calc"), None);
+        assert!(is_runnable(std::path::Path::new(r"D:\x\setup.EXE")) && is_runnable(std::path::Path::new("a.ps1")) && !is_runnable(std::path::Path::new("report.pdf")));
+        assert!(open_item(Some(std::path::PathBuf::from(r"D:\definitely\missing")), None).is_err());
+        assert!(open_item(None, Some("hack")).is_err());
     }
 }
