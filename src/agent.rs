@@ -284,6 +284,7 @@ impl AgentHandle {
                     let home = winlist::root(apps::fg().0 as isize);
                     let home_is_brian = apps::exe_of(apps::fg()).eq_ignore_ascii_case("brian.exe");
                     with_field_guard(|g| g.clear());
+                    uia::forget_dropdown();
                     focus_begin(if home_is_brian { 0 } else { home });
                     sh.fixed_mon.store(false, Ordering::SeqCst);
                     sh.confirms.lock().unwrap().clear();
@@ -1133,7 +1134,7 @@ fn refocus_edit() -> bool {
         return true;
     }
     // it would not take the focus by name: click it where it is (the working window is in front at this point)
-    if let Some((cx, cy)) = uia::element_center(e) {
+    if let Some((cx, cy)) = { uia::scroll_into_view(e); uia::element_center(e) } {
         let _ = input::click_fast(cx, cy, "left", 1);
         std::thread::sleep(Duration::from_millis(80));
         return uia::focused_probe().is_some_and(|p| ok(&p));
@@ -1618,6 +1619,23 @@ fn adopt_new_window(tgt: &mut TargetCtx, sh: &Shared, em: &Emitter, hint: &str) 
 /// Real mouse and keyboard input in the working window: wait for a typing gap, give the window focus only for the
 /// moment of the action, check focus before every chunk of text, and hand the focus back afterwards.
 fn guarded_inner(sh: &Shared, em: &Emitter, action: &Action, frame: &screen::Frame, s: &Settings, elem: Option<&uia::Elem>, tgt: &TargetCtx) -> anyhow::Result<String> {
+    // an option of a dropdown that closed when the focus went back: one action opens it again, selects the option and checks the value
+    if let (Action::Click { .. }, Some(e)) = (action, elem) {
+        if e.synthetic && tgt.hwnd != 0 {
+            wait_for_gap(sh, em);
+            if stopped(sh) {
+                anyhow::bail!("stopped");
+            }
+            if !bring_working_forward(em, tgt.hwnd) {
+                anyhow::bail!("the working window could not take focus, so the option was not chosen");
+            }
+            let r = uia::choose_option(&e.el, windows::Win32::Foundation::HWND(tgt.hwnd as *mut _), &e.name);
+            if r.is_ok() {
+                uia::forget_dropdown();
+            }
+            return r;
+        }
+    }
     let needs_real = match action {
         Action::TypeText { .. } | Action::PressKeys { .. } | Action::Drag { .. } | Action::Scroll { .. } => true,
         Action::Click { .. } => s.cursor_mode == "real",
@@ -1807,13 +1825,53 @@ fn guarded_execute(sh: &Shared, em: &Emitter, action: &Action, frame: &screen::F
     if matches!(action, Action::OpenUrl { .. } | Action::LaunchApp { .. } | Action::FocusWindow { .. }) {
         *PRE_SCENE.lock().unwrap() = Some(winlist::scene());
     }
+    // a control below (or above) what the window shows is scrolled to before it is pressed
+    let mut moved: Option<(Action, uia::Elem)> = None;
+    if let (Action::Click { button, count, .. }, Some(e), true) = (action, elem, tgt.hwnd != 0) {
+        if button == "left" && *count == 1 && !e.synthetic && !matches!(e.ctype, "ListItem" | "MenuItem" | "TreeItem") {
+            if let Some(cur) = uia::element_center(&e.el) {
+                let hit_ok = apps::root_at_point(cur.0, cur.1) == tgt.hwnd;
+                let wr = winlist::rect_of(tgt.hwnd);
+                if crate::clickguard::needs_scroll(cur, wr, hit_ok) {
+                    let scrolled = uia::scroll_into_view(&e.el);
+                    std::thread::sleep(Duration::from_millis(150));
+                    let now = uia::element_center(&e.el).unwrap_or(cur);
+                    let hit_now = apps::root_at_point(now.0, now.1) == tgt.hwnd;
+                    if crate::clickguard::needs_scroll(now, wr, hit_now) {
+                        drop(act);
+                        return Err(anyhow::anyhow!("not pressed: '{}' is further {} the page than the window shows{}. Scroll the page to it first, then press it again", e.name, if cur.1 > wr.3 { "down" } else { "up" }, if scrolled { " and could not be brought into view" } else { " (it cannot be scrolled to automatically)" }));
+                    }
+                    em.log(&format!("'{}' was outside the visible part of the window; scrolled it into view", e.name));
+                    let (nx, ny) = norm_xy(frame, now.0, now.1);
+                    let r = uia::element_rect(&e.el).unwrap_or(e.rect);
+                    let ne = uia::Elem { id: e.id, ctype: e.ctype, name: e.name.clone(), cx: now.0, cy: now.1, rect: r, el: e.el.clone(), dialog: e.dialog, synthetic: false };
+                    if let Action::Click { button, count, target, .. } = action {
+                        moved = Some((Action::Click { x: nx, y: ny, button: button.clone(), count: *count, target: target.clone() }, ne));
+                    }
+                }
+            }
+        }
+    }
+    let (action, elem) = match &moved {
+        Some((a, e)) => (a, Some(e)),
+        None => (action, elem),
+    };
     let r = guarded_inner(sh, em, action, frame, s, elem, tgt);
     drop(act);
     let mut field: Option<String> = None;
+    let mut options_note = String::new();
     if matches!(action, Action::Click { .. }) && r.is_ok() && tgt.hwnd != 0 {
-        if let Some(e) = elem.filter(|e| matches!(e.ctype, "Edit" | "ComboBox")) {
+        if let Some(e) = elem.filter(|e| matches!(e.ctype, "Edit" | "ComboBox") && !e.synthetic) {
             *LAST_EDIT.lock().unwrap() = Some(SendEl(e.name.clone(), e.el.clone()));
-            field = Some(e.name.clone());
+            if e.ctype == "Edit" {
+                field = Some(e.name.clone());
+            } else {
+                // a dropdown: read its options now, while it is open (it closes when the focus goes back)
+                let names = uia::remember_dropdown(e, windows::Win32::Foundation::HWND(tgt.hwnd as *mut _));
+                if !names.is_empty() {
+                    options_note = format!("; dropdown '{}' options: {}. Choose one with click_element on the option", e.name, names.join(", "));
+                }
+            }
         } else if winlist::root(apps::fg().0 as isize) == tgt.hwnd {
             field = remember_edit();
         }
@@ -1828,6 +1886,9 @@ fn guarded_execute(sh: &Shared, em: &Emitter, action: &Action, frame: &screen::F
             let n = if name.is_empty() { "text field".to_string() } else { name.clone() };
             return Ok(format!("{res}; field '{n}' is selected; type now, Brian will put the text there"));
         }
+    }
+    if !options_note.is_empty() {
+        return r.map(|res| format!("{res}{options_note}"));
     }
     r
 }
@@ -2644,7 +2705,21 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
               }
             }
             // fully hidden behind the user's window or a film: the screenshot would show that window, not the work
-            if Some(tgt.hwnd) != tgt.user_win && !cover_asked && crate::target::hidden_behind_protected(&sc, tgt.hwnd) {
+            // a window that only flashes up on top is no reason to ask: look again over half a second
+            let mut hidden = Some(tgt.hwnd) != tgt.user_win && !cover_asked && crate::target::hidden_behind_protected(&sc, tgt.hwnd);
+            if hidden {
+                for _ in 0..5 {
+                    std::thread::sleep(Duration::from_millis(100));
+                    if !crate::target::hidden_behind_protected(&winlist::scene(), tgt.hwnd) {
+                        hidden = false;
+                        em.log("The working window was covered only for a moment; going on");
+                        break;
+                    }
+                }
+            }
+            if hidden {
+                let top_app = winlist::scene().top_app_over(tgt.hwnd).unwrap_or_default();
+                em.log(&format!("Hidden behind a window of {top_app} that must not be covered"));
                 cover_asked = true;
                 em.log("The working window is hidden behind a window that must not be covered; asking first");
                 match ask_yes_no(sh, em, crate::target::COVER_QUESTION) {
@@ -3681,7 +3756,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                         }
                     }
                 }
-                let key = action_key(&action);
+                let key = if direct.map_or(false, |i| elems[i].synthetic) { None } else { action_key(&action) };
                 last_target = match &action { Action::Click { target, .. } if !target.is_empty() => target.clone(), _ => desc.clone() };
                 if let Some(k) = &key {
                     if hist.iter().any(|h| same_action(h, k)) {
@@ -3767,6 +3842,12 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                 // text and field keys are held back after a refused click on a text field (they would go into the old field)
                 if matches!(&action, Action::TypeText { .. }) || matches!(&action, Action::PressKeys { keys } if crate::clickguard::field_key(keys)) {
                     let in_front = tgt.hwnd == 0 || winlist::root(apps::fg().0 as isize) == tgt.hwnd;
+                    if !in_front && LAST_EDIT.lock().unwrap().is_none() {
+                        em.send(AgentEvent::Action { step, desc: format!("{desc}: not sent (no text field is selected)"), ok: false, ms: 0 });
+                        responses.push(fr(name, "not typed: no text field is selected. Click the field first.", None));
+                        step_problem = true;
+                        continue;
+                    }
                     let field = if in_front { uia::focused_probe().map(|p| p.1).unwrap_or_default() } else { last_edit_name() };
                     if let Some(msg) = with_field_guard(|g| g.check(&field)) {
                         em.log("Not typed: the click on the text field did not go through");

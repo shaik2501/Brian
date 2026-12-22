@@ -308,6 +308,8 @@ pub struct Elem {
     pub el: IUIAutomationElement,
     /// inside an open dialog or pop-up (listed first)
     pub dialog: bool,
+    /// an option of a dropdown that closed when the focus went back: `el` is the dropdown itself
+    pub synthetic: bool,
 }
 
 /// Put the elements of an open dialog first and number them again from 1.
@@ -465,7 +467,7 @@ fn collect_inner(hwnd: HWND, mon: (i32, i32, u32, u32), max: usize) -> Result<Ve
                 clip_name(&name, 120)
             };
             let dialog = dialogs.iter().any(|d| cx >= d.0 && cx <= d.2 && cy >= d.1 && cy <= d.3);
-            out.push(Elem { id: out.len() + 1, ctype: label, name, cx, cy, rect: (r.left, r.top, r.right, r.bottom), el: e, dialog });
+            out.push(Elem { id: out.len() + 1, ctype: label, name, cx, cy, rect: (r.left, r.top, r.right, r.bottom), el: e, dialog, synthetic: false });
             if out.len() >= max {
                 break;
             }
@@ -496,8 +498,155 @@ pub fn collect_in(hwnd: HWND, mon: (i32, i32, u32, u32), max: usize, budget: std
         let _ = tx.send(r);
     });
     match rx.recv_timeout(budget) {
-        Ok(r) => r.map(|b| b.0),
+        Ok(r) => r.map(|b| add_dropdown_options(b.0)),
         Err(_) => Err(anyhow!("element scan over {} ms budget", budget.as_millis())),
+    }
+}
+
+/// The options of the dropdown Brian opened last, read while it was open.
+struct DropDown {
+    name: String,
+    combo: IUIAutomationElement,
+    options: Vec<String>,
+}
+unsafe impl Send for DropDown {}
+static DROPDOWN: std::sync::Mutex<Option<DropDown>> = std::sync::Mutex::new(None);
+
+pub fn forget_dropdown() {
+    *DROPDOWN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Read the options of an open dropdown right away and remember them with it. Returns their names.
+pub fn remember_dropdown(combo: &Elem, hwnd: HWND) -> Vec<String> {
+    let names = dropdown_options(&combo.el, hwnd);
+    if names.is_empty() {
+        forget_dropdown();
+    } else {
+        *DROPDOWN.lock().unwrap_or_else(|e| e.into_inner()) = Some(DropDown { name: combo.name.clone(), combo: combo.el.clone(), options: names.clone() });
+    }
+    names
+}
+
+/// Options missing from the element list (the list closed when the focus went back) are added as ListItem entries of
+/// their dropdown; when the real ones are there, the memory is dropped.
+fn add_dropdown_options(mut v: Vec<Elem>) -> Vec<Elem> {
+    let mut g = DROPDOWN.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(d) = g.as_ref() else { return v };
+    if v.iter().any(|e| e.ctype == "ListItem" && !e.synthetic && d.options.iter().any(|o| o.eq_ignore_ascii_case(&e.name))) {
+        *g = None;
+        return v;
+    }
+    let Ok(r) = (unsafe { d.combo.CurrentBoundingRectangle() }) else { return v };
+    if r.right <= r.left || r.bottom <= r.top {
+        return v;
+    }
+    let (cx, cy) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+    // only while the dropdown itself is still in the list
+    if !v.iter().any(|e| e.ctype == "ComboBox" && e.name == d.name) {
+        return v;
+    }
+    for o in &d.options {
+        let id = v.len() + 1;
+        v.push(Elem { id, ctype: "ListItem", name: o.clone(), cx, cy, rect: (r.left, r.top, r.right, r.bottom), el: d.combo.clone(), dialog: false, synthetic: true });
+    }
+    v
+}
+
+/// Names of the list items shown under (or at) an open dropdown.
+fn dropdown_options(combo: &IUIAutomationElement, hwnd: HWND) -> Vec<String> {
+    let Ok(a) = auto() else { return Vec::new() };
+    let mut out: Vec<String> = Vec::new();
+    unsafe {
+        let Ok(cr) = combo.CurrentBoundingRectangle() else { return out };
+        let Ok(root) = a.ElementFromHandle(hwnd) else { return out };
+        let Ok(cond) = a.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(50007)) else { return out };
+        let Ok(arr) = root.FindAll(TreeScope_Descendants, &cond) else { return out };
+        for i in 0..arr.Length().unwrap_or(0) {
+            let Ok(e) = arr.GetElement(i) else { continue };
+            let Ok(r) = e.CurrentBoundingRectangle() else { continue };
+            if r.right <= r.left || r.bottom <= r.top || e.CurrentIsOffscreen().map(|b| b.as_bool()).unwrap_or(false) {
+                continue;
+            }
+            if r.left < cr.left - 80 || r.left > cr.right + 80 || r.top < cr.top - 5 || r.top > cr.bottom + 700 {
+                continue;
+            }
+            let n = e.CurrentName().map(|b| String::from_utf16_lossy(&b)).unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
+            if !n.is_empty() && !out.contains(&n) {
+                out.push(n);
+            }
+            if out.len() >= 30 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Choose an option of a dropdown in one action: open it, select the option by name, check the dropdown's new value.
+/// The working window has to be in front already.
+pub fn choose_option(combo: &IUIAutomationElement, hwnd: HWND, option: &str) -> Result<String> {
+    let a = auto()?;
+    unsafe {
+        let cname = name_of(combo);
+        let expanded = |c: &IUIAutomationElement| c.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId).ok().and_then(|p| p.CurrentExpandCollapseState().ok()).map(|s| s == ExpandCollapseState_Expanded);
+        if expanded(combo) != Some(true) {
+            match combo.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId) {
+                Ok(p) => {
+                    let _ = p.Expand();
+                }
+                Err(_) => {
+                    let _ = combo.SetFocus();
+                    let r = combo.CurrentBoundingRectangle().map_err(|e| anyhow!("{e}"))?;
+                    crate::input::with_restore(|| crate::input::click_fast((r.left + r.right) / 2, (r.top + r.bottom) / 2, "left", 1))?;
+                }
+            }
+        }
+        let root = a.ElementFromHandle(hwnd).map_err(|e| anyhow!("{e}"))?;
+        let cond = a.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(50007)).map_err(|e| anyhow!("{e}"))?;
+        let mut item: Option<IUIAutomationElement> = None;
+        for _ in 0..8 {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            if let Ok(arr) = root.FindAll(TreeScope_Descendants, &cond) {
+                for i in 0..arr.Length().unwrap_or(0) {
+                    if let Ok(e) = arr.GetElement(i) {
+                        if name_of(&e).split_whitespace().collect::<Vec<_>>().join(" ").eq_ignore_ascii_case(option) {
+                            item = Some(e);
+                            break;
+                        }
+                    }
+                }
+            }
+            if item.is_some() {
+                break;
+            }
+        }
+        let Some(item) = item else { return Err(anyhow!("the dropdown '{cname}' did not show the option '{option}'")) };
+        let mut done = false;
+        if let Ok(p) = item.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId) {
+            done = p.Select().is_ok();
+        }
+        if !done {
+            if let Ok(p) = item.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
+                done = p.Invoke().is_ok();
+            }
+        }
+        if !done {
+            let r = item.CurrentBoundingRectangle().map_err(|e| anyhow!("{e}"))?;
+            crate::input::with_restore(|| crate::input::click_fast((r.left + r.right) / 2, (r.top + r.bottom) / 2, "left", 1))?;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let value = combo.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).ok().and_then(|p| p.CurrentValue().ok()).map(|v| String::from_utf16_lossy(&v)).unwrap_or_default();
+        let shown = if value.trim().is_empty() { name_of(combo) } else { value };
+        if expanded(combo) == Some(true) {
+            if let Ok(p) = combo.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId) {
+                let _ = p.Collapse();
+            }
+        }
+        if shown.to_lowercase().contains(&option.to_lowercase()) {
+            Ok(format!("chose '{option}' in '{cname}'; the dropdown now shows '{shown}'"))
+        } else {
+            Err(anyhow!("selected '{option}' in '{cname}', but the dropdown shows '{shown}' instead"))
+        }
     }
 }
 
@@ -996,4 +1145,19 @@ pub fn box_contents(hwnd: HWND, region: (i32, i32, i32, i32)) -> Vec<String> {
         out.push(t);
     }
     out
+}
+
+/// Scroll an element into view (ScrollItemPattern). True when the pattern worked.
+pub fn scroll_into_view(e: &IUIAutomationElement) -> bool {
+    unsafe {
+        match e.GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId) {
+            Ok(p) => p.ScrollIntoView().is_ok(),
+            Err(_) => false,
+        }
+    }
+}
+
+/// The current rectangle of an element: left, top, right, bottom.
+pub fn element_rect(e: &IUIAutomationElement) -> Option<(i32, i32, i32, i32)> {
+    unsafe { e.CurrentBoundingRectangle().ok().map(|r| (r.left, r.top, r.right, r.bottom)) }
 }

@@ -242,7 +242,10 @@ impl Watch {
         }
         // going back and forth between two states: A B A B
         let n = self.recent.len();
-        if n >= 3 {
+        // a typing step has a confirmed effect (the text is read back from the field): the few characters often do not
+        // show in the coarse picture, so it never counts towards this alarm
+        let typed = |k: &String| k.starts_with("type \"") || k.starts_with("type_text");
+        if n >= 3 && !o.keys.iter().any(typed) && !self.recent[n - 3..].iter().any(|r| r.keys.iter().any(typed)) {
             let (a, b, c) = (self.recent[n - 3].sig, self.recent[n - 2].sig, self.recent[n - 1].sig);
             if a == c && b == o.sig && a != b && o.sig != c {
                 return Some("the screen is going back and forth between two states".into());
@@ -1217,6 +1220,16 @@ pub(crate) mod tests {
         // the model was told exactly what happened and what was tried
         assert!(r.m.requests[1].contains("PROBLEM") && r.m.requests[1].contains("Already tried") && r.m.requests[1].contains("different approach"), "{}", r.m.requests[1]);
         assert!(r.m.requests[2].contains("repeated") || r.m.requests[2].contains("no effect"));
+    }
+
+    #[test]
+    fn typing_steps_do_not_count_as_back_and_forth() {
+        let mut w = Watch::new();
+        let o = |sig: u64, k: &str| Obs { keys: vec![k.to_string()], changed: true, sig, title: "x".into(), cover: None };
+        assert_eq!(w.observe(o(1, "click a"), "s"), Advice::None);
+        assert_eq!(w.observe(o(2, "type \"1987\""), "s"), Advice::None);
+        assert_eq!(w.observe(o(1, "click b"), "s"), Advice::None);
+        assert_eq!(w.observe(o(2, "type \"x\""), "s"), Advice::None);
     }
 
     #[test]

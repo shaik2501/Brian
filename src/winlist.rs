@@ -301,3 +301,13 @@ pub fn browser_new_window(browser_window: isize, url: &str) -> bool {
 pub fn is_browser_exe(exe: &str) -> bool {
     ["chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe"].iter().any(|b| exe.eq_ignore_ascii_case(b))
 }
+
+/// A window's rectangle: left, top, right, bottom (zeros if it is gone).
+pub fn rect_of(id: isize) -> (i32, i32, i32, i32) {
+    use windows::Win32::Foundation::RECT;
+    let mut r = RECT::default();
+    unsafe {
+        let _ = GetWindowRect(hw(id), &mut r);
+    }
+    (r.left, r.top, r.right, r.bottom)
+}

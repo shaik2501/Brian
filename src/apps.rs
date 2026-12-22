@@ -151,32 +151,9 @@ pub fn windows_list() -> Vec<(HWND, String)> {
     hs.into_iter().filter(|h| is_normal_window(*h)).map(|h| (h, title_of(h))).collect()
 }
 
+/// Bring a window to the front. Never sends a key: a synthetic key would land in whichever window has the focus.
 pub fn force_foreground(h: HWND) -> bool {
-    unsafe {
-        if IsIconic(h).as_bool() {
-            let _ = ShowWindow(h, SW_RESTORE);
-        }
-        if fg() == h {
-            return true;
-        }
-        let cur = GetCurrentThreadId();
-        let fgw = fg();
-        let fg_tid = GetWindowThreadProcessId(fgw, None);
-        let attached = fg_tid != 0 && fg_tid != cur && AttachThreadInput(cur, fg_tid, true).as_bool();
-        let _ = BringWindowToTop(h);
-        let _ = SetForegroundWindow(h);
-        if attached {
-            let _ = AttachThreadInput(cur, fg_tid, false);
-        }
-        if fg() != h {
-            // synthetic Alt tap unlocks SetForegroundWindow
-            let _ = crate::input::press_keys("alt");
-            let _ = SetForegroundWindow(h);
-            let _ = BringWindowToTop(h);
-        }
-        sleep(Duration::from_millis(60));
-        fg() == h
-    }
+    activate_quiet(h)
 }
 
 pub fn focus_window(title_contains: &str) -> Result<String> {

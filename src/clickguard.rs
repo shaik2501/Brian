@@ -351,3 +351,23 @@ mod field_guard_tests {
         assert_eq!(h.check("Shelf code"), None); // and it stays cleared
     }
 }
+
+/// Should a control be scrolled into view before it is pressed? When its centre is outside the visible window, or the
+/// window found there is not the working window (the desktop below a page that is longer than its window).
+pub fn needs_scroll(centre: (i32, i32), window: (i32, i32, i32, i32), hit_is_working_window: bool) -> bool {
+    let inside = centre.0 >= window.0 && centre.0 < window.2 && centre.1 >= window.1 && centre.1 < window.3;
+    !inside || !hit_is_working_window
+}
+
+#[cfg(test)]
+mod scroll_tests {
+    use super::needs_scroll;
+    #[test]
+    fn controls_below_the_window_are_scrolled_to() {
+        let win = (-2520, 28, -1120, 1428);
+        assert!(!needs_scroll((-2161, 1300), win, true));
+        assert!(needs_scroll((-2161, 1431), win, false), "below the bottom edge");
+        assert!(needs_scroll((-2161, 1431), win, true));
+        assert!(needs_scroll((-2161, 600), win, false), "something else on top: scroll first");
+    }
+}

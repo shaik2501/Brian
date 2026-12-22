@@ -456,6 +456,11 @@ fn primary_first(scene: &Scene) -> Vec<usize> {
 
 /// A screen a new window can open on without covering the user's window, the window under the cursor, or a
 /// full-screen window.
+/// A screen with no visible window on it (Brian's own, the overlay, the shell and `except` do not count).
+pub fn empty_monitor(scene: &Scene, except: isize) -> Option<usize> {
+    primary_first(scene).into_iter().find(|m| !scene.wins.iter().any(|w| w.id != except && !w.minimized && !w.brian && !w.overlay && !w.shell && scene.monitor_of(w) == Some(*m)))
+}
+
 pub fn free_monitor(scene: &Scene) -> Option<usize> {
     primary_first(scene).into_iter().find(|m| free_monitor_ok(scene, *m))
 }
@@ -1125,7 +1130,8 @@ pub fn hidden_behind_protected(scene: &Scene, id: isize) -> bool {
     if top.id == id || top.shell || top.brian || top.overlay {
         return false;
     }
-    protected(scene).iter().filter_map(|p| scene.find(*p)).any(|p| p.id != id && overlaps(p.rect, w.rect))
+    // hidden only when the window on top there is itself one that must not be covered (a flashing console window is not)
+    protected(scene).iter().filter_map(|p| scene.find(*p)).any(|p| p.id != id && p.id == top.id && overlaps(p.rect, w.rect))
 }
 
 /// A window's size after moving between monitors of different scale, kept inside the work area.
@@ -1405,7 +1411,14 @@ pub fn late_place_mode(scene: &Scene, new_id: isize, user_id: isize, other_scree
             // the window just appeared: it stays if it covers nothing that must stay visible, else it goes to a free screen
             let prot: Vec<Rect> = protected(&sc).iter().filter_map(|id| sc.find(*id)).map(|x| x.rect).collect();
             let covers = prot.iter().any(|r| overlaps(*r, w.rect)) || sc.wins.iter().any(|o| o.id != w.id && fills_monitor(&sc, o) && overlaps(o.rect, w.rect));
-            if !covers {
+            // a new window that would cover any visible window of the user goes to a screen with no windows, if there is one
+            let covers_any = sc.wins.iter().any(|o| o.id != w.id && !o.minimized && !o.brian && !o.overlay && !o.shell && overlaps(o.rect, w.rect));
+            if !covers && covers_any {
+                match empty_monitor(&sc, w.id) {
+                    Some(m) if sc.monitor_of(&w) != Some(m) => Place::MoveTo { id: new_id, mon: m, keep_maximized: w.maximized },
+                    _ => Place::UseWhereItIs(new_id),
+                }
+            } else if !covers {
                 Place::UseWhereItIs(new_id)
             } else {
                 match free_monitor(&sc) {
@@ -1980,5 +1993,41 @@ mod hidden_work_window_tests {
         let tiny = mk(9, "Tiny", (1700, 1000, 1800, 1030), 2);
         let s2 = Scene { focus: Some(9), wins: vec![other, work, tiny], ..s };
         assert!(!hidden_behind_protected(&s2, 2));
+    }
+
+    #[test]
+    fn a_flashing_window_on_top_is_not_the_users_window() {
+        let mk = |id: isize, title: &str, rect: Rect, z: usize| Win { id, title: title.into(), exe: "C:\\Apps\\app.exe".into(), rect, brian: false, overlay: false, shell: false, minimized: false, maximized: false, z, last_used: 100 - z as u64 };
+        let user = mk(1, "Claude", (0, 0, 1920, 1040), 5);
+        let work = mk(2, "PRACTICE page", (300, 200, 1000, 700), 1);
+        let flash = mk(7, "cmd", (400, 300, 700, 500), 0);
+        let s = Scene { mons: vec![(0, 0, 1920, 1080)], work: vec![(0, 0, 1920, 1040)], scales: vec![100], installed: vec![], playing: vec![], hosted: vec![], cursor: (900, 500), focus: Some(1), wins: vec![user, work, flash] };
+        assert!(!hidden_behind_protected(&s, 2), "a console window that flashes up on top is not a reason to ask");
+    }
+
+    #[test]
+    fn a_new_window_over_the_users_window_goes_to_an_empty_screen() {
+        let mk = |id: isize, title: &str, rect: Rect, z: usize| Win { id, title: title.into(), exe: "C:\\Apps\\app.exe".into(), rect, brian: false, overlay: false, shell: false, minimized: false, maximized: false, z, last_used: 100 - z as u64 };
+        let user = mk(1, "Notes", (100, 100, 1500, 900), 1);
+        let new = mk(2, "Hotstar", (300, 200, 1200, 800), 0);
+        let mut s = Scene { mons: vec![(0, 0, 1920, 1080), (-2560, 0, 0, 1440)], work: vec![(0, 0, 1920, 1040), (-2560, 0, 0, 1440)], scales: vec![100, 100], installed: vec![], playing: vec![], hosted: vec![], cursor: (900, 500), focus: Some(2), wins: vec![new.clone(), user.clone()] };
+        let p = late_place_mode(&s, 2, 1, true, true, None, false);
+        assert!(matches!(p.cover, None), "no question");
+        assert_eq!(p.sep_mon, Some(1), "{p:?}");
+        // the left screen is not empty: the window stays where it is
+        let other = mk(5, "Mail", (-2000, 100, -500, 900), 2);
+        s.wins.push(other);
+        assert_eq!(empty_monitor(&s, 2), None);
+        s.wins.pop();
+        assert_eq!(empty_monitor(&s, 2), Some(1));
+    }
+}
+
+impl Scene {
+    /// The program of the window on top at the centre of window `id` (never its title).
+    pub fn top_app_over(&self, id: isize) -> Option<String> {
+        let w = self.find(id)?;
+        let c = ((w.rect.0 + w.rect.2) / 2, (w.rect.1 + w.rect.3) / 2);
+        self.top_at(c).map(|t| t.app())
     }
 }

@@ -1061,7 +1061,7 @@ mod tests {
         let r = roots_for(&base);
         let link = base.join("link");
         // a directory junction (no admin rights needed)
-        let ok = std::process::Command::new("cmd").args(["/C", "mklink", "/J", &link.display().to_string(), &outside.display().to_string()]).output().map(|o| o.status.success()).unwrap_or(false);
+        let ok = { use std::os::windows::process::CommandExt; std::process::Command::new("cmd").creation_flags(0x0800_0000).args(["/C", "mklink", "/J", &link.display().to_string(), &outside.display().to_string()]) }.output().map(|o| o.status.success()).unwrap_or(false);
         if !ok {
             return; // junctions not available here
         }
