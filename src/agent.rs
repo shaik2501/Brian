@@ -413,7 +413,7 @@ const SYSTEM: &str = "You are Brian, an agent controlling a real Windows PC thro
 ALWAYS act by calling functions; never just describe or promise an action in text. \
 Coordinates are integers x,y in 0-1000 normalized to the screenshot (0,0 = top-left, 1000,1000 = bottom-right). Use precise coordinates read from the screenshot; never guess the position of things you cannot see. \
 OPENING THINGS: prefer open_url(url) for websites, launch_app(name) for programs and focus_window(title_contains) for windows that are already open, over the Win key and typing. After open_url or launch_app, do nothing else in that reply: wait to see the result in the next screenshot. \
-MONITORS: the screenshot shows ONE monitor (see the Screen line); it normally follows the foreground window. If the window or app you need is on another monitor, call switch_monitor(index) and look at the next screenshot. \
+MONITORS: the screenshot shows ONE monitor (see the Screen line); it normally follows the foreground window. Brian may work on any screen: an app that is already open is used where it is, and a newly opened app goes to a screen with room. If the window or app you need is on another monitor, call switch_monitor(index) and look at the next screenshot. Never cover or move the window the user is using, never cover a full-screen video or app, and never take the keyboard focus: if a step cannot be done without that, say so and ask. \
 SEARCHING: for a search on a known site, open its search URL directly with open_url (e.g. https://www.youtube.com/results?search_query=lofi+hip+hop+music or https://www.google.com/search?q=...) instead of clicking through the site: one step instead of five. On YouTube results, click the video THUMBNAIL (the most reliable way to open a video). Never click ads or results marked Sponsored/Ad unless asked; pick the first organic result. Do not use wait unless a page is visibly loading. \
 NEVER invent URLs, IDs or coordinates; only use URLs the user gave, well-known site home/search URLs, or links visible on screen. If a page looks dimmed or unresponsive after clicks, reload it once with F5 or re-open the URL. open_url navigates the current browser tab by default (new_tab=true only when you need a second tab). \
 TABS: to switch browser tabs use select_tab(title_contains) instead of clicking; if no tab matches it returns the list of tab names. CURSOR: clicks may run through UI Automation without moving the user's mouse, so do not expect the cursor to be where you clicked. For replacing the whole content of a text field you may use type_text with replace=true. \
@@ -884,6 +884,7 @@ struct TargetCtx {
     named_mon: Option<usize>,
     /// the "work on the other screen" setting
     other_on: bool,
+    any_on: bool,
     /// the user already said yes to covering their window
     cover_ok: bool,
     /// a forced window (test hook): never moved by the late placement
@@ -996,7 +997,7 @@ fn decide_target(s: &Settings, sh: &Shared, em: &Emitter, cmd: &str) -> Result<T
     use crate::target::{self, PlanIn};
     let scene = winlist::scene();
     let prev = Some(sh.last_target.load(Ordering::SeqCst)).filter(|p| *p != 0 && winlist::exists(*p));
-    let mut inp = PlanIn { cmd: cmd.to_string(), prev, forced: std::env::var("BRIAN_TARGET_WINDOW").ok(), other_screen: s.work_on_other_screen, cover_ok: false };
+    let mut inp = PlanIn { cmd: cmd.to_string(), prev, forced: std::env::var("BRIAN_TARGET_WINDOW").ok(), other_screen: true, any_screen: s.where_brian_works != "other", cover_ok: false };
     let mut plan = target::plan_target(&scene, &inp);
     if let Some(q) = plan.cover.clone() {
         // the normal question card; yes continues this same task, no ends it
@@ -1019,7 +1020,8 @@ fn decide_target(s: &Settings, sh: &Shared, em: &Emitter, cmd: &str) -> Result<T
         sep_span: plan.sep_span,
         new_window: plan.new_window,
         named_mon: target::named_screen_index(cmd, &scene),
-        other_on: s.work_on_other_screen,
+        other_on: true,
+        any_on: s.where_brian_works != "other",
         cover_ok: inp.cover_ok,
         no_late: inp.forced.is_some(),
         ..Default::default()
@@ -1183,7 +1185,7 @@ fn adopt_new_window(tgt: &mut TargetCtx, sh: &Shared, em: &Emitter, hint: &str) 
         if let Some(u) = tgt.user_win {
             // planned as working in the user's window, but a different window came: place it with the same rules now
             loop {
-                let lp = target::late_place(&scene, nf, u, tgt.other_on, tgt.named_mon, tgt.cover_ok);
+                let lp = target::late_place_mode(&scene, nf, u, tgt.other_on, tgt.any_on, tgt.named_mon, tgt.cover_ok);
                 if let Some(q) = lp.cover.clone() {
                     match ask_yes_no(sh, em, &q) {
                         Some(true) => {
@@ -3780,7 +3782,7 @@ pub fn focus_selftest(base: &Settings) -> i32 {
         }
     };
     let mut s = base.clone();
-    s.work_on_other_screen = true;
+    s.where_brian_works = "other".into();
     s.cursor_mode = "own".into();
     let mons = screen::monitors().unwrap_or_default();
     if mons.len() < 2 {

@@ -951,7 +951,12 @@ fn general(ui: &mut Ui, c: &mut SettingsCtx, acts: &mut Vec<SAct>) {
     ui.checkbox(&mut e.instant_commands, "Run simple commands instantly (open, switch, scroll)");
     ui.checkbox(&mut e.local_verify, "Verify results on this computer before asking Gemini again");
     ui.checkbox(&mut e.pause_on_input, "Pause when I use the window Brian is working in");
-    ui.checkbox(&mut e.work_on_other_screen, "Work on the other screen");
+    field(ui, "Where Brian works");
+    egui::ComboBox::from_id_salt("where_works").selected_text(if e.where_brian_works == "other" { "Always the other screen" } else { "Any screen" }).show_ui(ui, |ui| {
+        ui.selectable_value(&mut e.where_brian_works, "any".to_string(), "Any screen");
+        ui.selectable_value(&mut e.where_brian_works, "other".to_string(), "Always the other screen");
+    });
+    label_muted(ui, "Any screen: Brian uses the screen where an app is already open, or one with room. It never covers your window or a full-screen video, and never takes your keyboard.");
     ui.add_space(S1);
     field(ui, "Which brain looks at the screen");
     let (engine_name, engine_note) = match e.vision_engine.as_str() {

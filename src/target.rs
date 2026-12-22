@@ -412,12 +412,81 @@ pub fn place_job(scene: &Scene, job: Job, target_app: &str, existing: Option<&Wi
     }
 }
 
+/// A real window that fills a whole monitor (a full-screen video or app): never covered, on any screen.
+fn fills_monitor(scene: &Scene, w: &Win) -> bool {
+    let Some(m) = scene.monitor_of(w) else { return false };
+    let r = scene.mons[m];
+    w.real() && w.rect.0 <= r.0 + 2 && w.rect.1 <= r.1 + 2 && w.rect.2 >= r.2 - 2 && w.rect.3 >= r.3 - 2
+}
+
+/// Monitors in the order "Any screen" tries them: the main one (holding the origin) first, then the rest.
+fn primary_first(scene: &Scene) -> Vec<usize> {
+    let p = scene.monitor_at((0, 0)).unwrap_or(0);
+    std::iter::once(p).chain((0..scene.mons.len()).filter(|i| *i != p)).filter(|i| *i < scene.mons.len()).collect()
+}
+
+/// A screen a new window can open on without covering the user's window, the window under the cursor, or a
+/// full-screen window.
+pub fn free_monitor(scene: &Scene) -> Option<usize> {
+    let prot: Vec<Rect> = protected(scene).iter().filter_map(|id| scene.find(*id)).map(|w| w.rect).collect();
+    primary_first(scene).into_iter().find(|m| {
+        let area = scene.area(*m);
+        !prot.iter().any(|r| overlaps(*r, area)) && !scene.wins.iter().any(|w| fills_monitor(scene, w) && scene.monitor_of(w) == Some(*m))
+    })
+}
+
+/// "Any screen": where a separate job happens when Brian may use any screen.
+/// Order: an app that is already open is used where it is; a new app goes to a screen with room (the main one counts
+/// like any other); else beside the user's window; else ask. Never covers the user's window or a full-screen window.
+pub fn place_job_any(scene: &Scene, job: Job, target_app: &str, existing: Option<&Win>, tab_in_user_browser: bool) -> Place {
+    let Some(user) = user_window(scene) else { return Place::Default };
+    if job == Job::Front {
+        return Place::InUserWindow(user.id);
+    }
+    let prot: Vec<Rect> = protected(scene).iter().filter_map(|id| scene.find(*id)).map(|w| w.rect).collect();
+    if let Some(e) = existing {
+        let hidden_by_user = prot.iter().any(|r| overlaps(*r, e.rect) && scene.monitor_of(e) == scene.monitor_of(user));
+        if !hidden_by_user && !tab_in_user_browser {
+            return Place::UseWhereItIs(e.id);
+        }
+        return match free_monitor(scene) {
+            Some(m) => Place::MoveTo { id: e.id, mon: m, keep_maximized: e.maximized },
+            None => Place::AskCover(COVER_QUESTION.into()),
+        };
+    }
+    if let Some(m) = free_monitor(scene) {
+        return if tab_in_user_browser { Place::NewBrowserWindowOn { mon: m } } else { Place::OpenOn { app: target_app.to_string(), mon: m } };
+    }
+    // no free screen: beside the user's window if the screen has room, and nothing full-screen is in the way
+    if let Some(mr) = scene.monitor_of(user).map(|i| scene.mons[i]) {
+        if !fills_monitor(scene, user) {
+            if mr.2 - user.rect.2 >= MIN_ROOM {
+                return Place::Beside { app: target_app.to_string(), left: user.rect.2, right: mr.2 };
+            }
+            if user.rect.0 - mr.0 >= MIN_ROOM {
+                return Place::Beside { app: target_app.to_string(), left: mr.0, right: user.rect.0 };
+            }
+        }
+    }
+    Place::AskCover(COVER_QUESTION.into())
+}
+
+/// The setting picks the rule; with one monitor both behave as before.
+pub fn place_job_mode(scene: &Scene, job: Job, target_app: &str, existing: Option<&Win>, tab_in_user_browser: bool, any_screen: bool) -> Place {
+    if any_screen && scene.mons.len() >= 2 {
+        place_job_any(scene, job, target_app, existing, tab_in_user_browser)
+    } else {
+        place_job(scene, job, target_app, existing, tab_in_user_browser, true)
+    }
+}
+
 /// "Working in WhatsApp on your left screen".
 pub fn working_line(app: &str, scene: &Scene, mon: usize) -> String {
     let user_x = user_window(scene).and_then(|u| scene.monitor_of(u)).map(|m| scene.mons[m].0);
     let side = match user_x {
         Some(ux) if scene.mons[mon].0 < ux => "your left screen",
         Some(ux) if scene.mons[mon].0 > ux => "your right screen",
+        Some(ux) if scene.mons[mon].0 == ux && scene.mons.len() > 1 => "this screen, beside your window",
         _ => "the other screen",
     };
     format!("Working in {app} on {side}")
@@ -666,6 +735,64 @@ mod placement_tests {
         let mut s = base();
         s.wins.extend(extra);
         s
+    }
+
+    // ---- "Any screen" ----
+    #[test]
+    fn any_screen_an_app_already_open_on_the_main_screen_stays_there() {
+        let mut s = base();
+        s.focus = Some(1);
+        s.wins[0].rect = (-2400, 100, -100, 1300); // the user works on the left screen
+        let wa = win(2, "whatsapp", (200, 100, 1000, 800), 1, 40); // open on the main screen
+        s.wins.push(wa.clone());
+        assert_eq!(place_job_mode(&s, Job::Separate, "whatsapp", Some(&wa), false, true), Place::UseWhereItIs(2));
+    }
+
+    #[test]
+    fn any_screen_a_new_app_goes_to_the_main_screen_when_it_has_room() {
+        let mut s = base();
+        s.wins[0].rect = (-2400, 100, -100, 1300);
+        s.cursor = (-1000, 600);
+        assert_eq!(place_job_mode(&s, Job::Separate, "whatsapp", None, false, true), Place::OpenOn { app: "whatsapp".into(), mon: 0 });
+    }
+
+    #[test]
+    fn any_screen_never_covers_a_full_screen_video_on_either_screen() {
+        // the user's mail is on the main screen, a full-screen video plays on the left screen
+        let mut s = mail_scene(vec![win(9, "vlc", (-2560, 0, 0, 1440), 2, 50)]);
+        s.wins[0].rect = (100, 100, 900, 1000); // room on the right of the mail
+        match place_job_mode(&s, Job::Separate, "whatsapp", None, false, true) {
+            Place::OpenOn { mon, .. } => panic!("opened over the video on screen {mon}"),
+            Place::Beside { left, .. } => assert_eq!(left, 900),
+            p => panic!("{p:?}"),
+        }
+        // no room beside the mail either: ask, never cover
+        let mut t = mail_scene(vec![win(9, "vlc", (-2560, 0, 0, 1440), 2, 50)]);
+        t.wins[0].rect = (0, 0, 1900, 1080);
+        assert!(matches!(place_job_mode(&t, Job::Separate, "whatsapp", None, false, true), Place::AskCover(_)));
+        // a full-screen video on the main screen while the user works on the left one
+        let mut u = base();
+        u.wins[0].rect = (-2400, 100, -100, 1300);
+        u.wins.push(win(9, "vlc", (0, 0, 1920, 1080), 2, 50));
+        u.cursor = (-1000, 600);
+        assert!(!matches!(place_job_mode(&u, Job::Separate, "whatsapp", None, false, true), Place::OpenOn { mon: 0, .. }));
+    }
+
+    #[test]
+    fn the_mail_and_whatsapp_case_passes_in_both_modes() {
+        let s = mail_scene(vec![]);
+        for any in [true, false] {
+            assert_eq!(place_job_mode(&s, Job::Separate, "whatsapp", None, false, any), Place::OpenOn { app: "whatsapp".into(), mon: 1 });
+            assert_eq!(protected(&s), vec![1]);
+        }
+    }
+
+    #[test]
+    fn with_one_monitor_any_screen_behaves_as_before() {
+        let mut s = base();
+        s.mons = vec![(0, 0, 1920, 1080)];
+        s.wins[0].rect = (0, 0, 900, 1000);
+        assert_eq!(place_job_mode(&s, Job::Separate, "whatsapp", None, false, true), place_job(&s, Job::Separate, "whatsapp", None, false, true));
     }
 
     #[test]
@@ -976,6 +1103,8 @@ pub struct PlanIn {
     /// `--window` / forced title
     pub forced: Option<String>,
     pub other_screen: bool,
+    /// "Where Brian works: Any screen" (false = always the other screen)
+    pub any_screen: bool,
     /// the user said yes to covering their window
     pub cover_ok: bool,
 }
@@ -1024,7 +1153,7 @@ pub fn plan_target(scene: &Scene, i: &PlanIn) -> TargetPlan {
         None => None,
     });
     let tab_in_user_browser = is_browser(&user) && existing.is_none() && !matches!(named, Some(Named::App(ref a)) if a != &user.app()) && !matches!(named, Some(Named::Installed(_)));
-    let mut place = place_job(scene, job, &app.clone().unwrap_or_default(), existing.as_ref(), tab_in_user_browser, true);
+    let mut place = place_job_mode(scene, job, &app.clone().unwrap_or_default(), existing.as_ref(), tab_in_user_browser, i.any_screen);
     if let Place::AskCover(q) = &place {
         if !i.cover_ok {
             p.cover = Some(q.clone());
@@ -1097,6 +1226,10 @@ fn place_into_plan(scene: &Scene, user: &Win, place: Place, existing: Option<&Wi
 /// user's window: decide its place now with the same rules, and give the focus back to the user's window.
 /// `named_mon` is a screen the user named.
 pub fn late_place(scene: &Scene, new_id: isize, user_id: isize, other_screen_on: bool, named_mon: Option<usize>, cover_ok: bool) -> TargetPlan {
+    late_place_mode(scene, new_id, user_id, other_screen_on, false, named_mon, cover_ok)
+}
+
+pub fn late_place_mode(scene: &Scene, new_id: isize, user_id: isize, other_screen_on: bool, any_screen: bool, named_mon: Option<usize>, cover_ok: bool) -> TargetPlan {
     let mut p = TargetPlan { user_win: Some(user_id), chosen: Some(new_id), ..Default::default() };
     if new_id == user_id || (!other_screen_on && named_mon.is_none()) {
         return p;
@@ -1112,6 +1245,19 @@ pub fn late_place(scene: &Scene, new_id: isize, user_id: isize, other_screen_on:
     let mut place = match named_mon {
         Some(m) if m < sc.mons.len() => {
             if sc.monitor_of(&w) == Some(m) { Place::UseWhereItIs(new_id) } else { Place::MoveTo { id: new_id, mon: m, keep_maximized: w.maximized } }
+        }
+        _ if any_screen && sc.mons.len() >= 2 => {
+            // the window just appeared: it stays if it covers nothing that must stay visible, else it goes to a free screen
+            let prot: Vec<Rect> = protected(&sc).iter().filter_map(|id| sc.find(*id)).map(|x| x.rect).collect();
+            let covers = prot.iter().any(|r| overlaps(*r, w.rect)) || sc.wins.iter().any(|o| o.id != w.id && fills_monitor(&sc, o) && overlaps(o.rect, w.rect));
+            if !covers {
+                Place::UseWhereItIs(new_id)
+            } else {
+                match free_monitor(&sc) {
+                    Some(m) => Place::MoveTo { id: new_id, mon: m, keep_maximized: w.maximized },
+                    None => Place::AskCover(COVER_QUESTION.into()),
+                }
+            }
         }
         _ => place_job(&sc, Job::Separate, &w.app(), Some(&w), false, true),
     };

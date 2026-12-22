@@ -22,6 +22,9 @@ pub struct Settings {
     pub smart_when_stuck: bool,
     /// a separate job (another app, site or chat) runs on the other screen, away from the user's window
     pub work_on_other_screen: bool,
+    /// "any" = any screen (the default); "other" = always the other screen. Replaces the checkbox above, which is
+    /// only read so older files still load.
+    pub where_brian_works: String,
     pub screenshot_max_width: u32,
     pub jpeg_quality: u8,
     pub settle_ms: u64,
@@ -128,6 +131,7 @@ impl Default for Settings {
             pause_on_input: true,
             smart_when_stuck: true,
             work_on_other_screen: true,
+            where_brian_works: "any".into(),
             screenshot_max_width: 1280,
             jpeg_quality: 70,
             settle_ms: 250,
@@ -330,5 +334,20 @@ mod tests {
         let b = Settings::from_toml(&t).unwrap();
         assert_eq!(b.allowed, s.allowed);
         assert_eq!(b.permission_mode, "ask");
+    }
+}
+
+#[cfg(test)]
+mod where_works_tests {
+    use super::*;
+    #[test]
+    fn an_old_settings_file_moves_to_any_screen_and_still_loads() {
+        let s: Settings = toml::from_str("work_on_other_screen = true\n").unwrap();
+        assert_eq!(s.where_brian_works, "any");
+        let off: Settings = toml::from_str("work_on_other_screen = false\n").unwrap();
+        assert_eq!(off.where_brian_works, "any");
+        let kept: Settings = toml::from_str("where_brian_works = \"other\"\n").unwrap();
+        assert_eq!(kept.where_brian_works, "other");
+        assert_eq!(Settings::default().where_brian_works, "any");
     }
 }
