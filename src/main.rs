@@ -2,6 +2,8 @@
 mod agent;
 mod files;
 mod routines;
+mod uicache;
+mod memguard;
 mod cdp;
 mod ocr;
 mod everything;

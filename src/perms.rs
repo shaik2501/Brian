@@ -524,3 +524,15 @@ mod always_tests {
         assert_eq!(decide(PermMode::Remember, &[k], &risk("pay"), Some("shop.example.com")), Decision::Ask { remember: None }, "an old entry never skips the question for money");
     }
 }
+
+#[cfg(test)]
+mod memory_never_grants_tests {
+    use super::*;
+    #[test]
+    fn what_memory_says_changes_no_permission() {
+        // permission decisions take no memory input at all; a recalled "always allow deleting" changes nothing
+        for cat in ["delete", "pay", "permanent_delete", "files_delete", "uninstall", "format"] {
+            assert!(!always_allowed(cat), "{cat}");
+        }
+    }
+}
