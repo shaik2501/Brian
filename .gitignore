@@ -50,3 +50,4 @@ logs/
 connectors.toml
 connector_keys.dat
 skills/
+/bench/ui-preview*/
