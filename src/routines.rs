@@ -1,0 +1,262 @@
+//! Routines: when a job succeeds, its steps are kept (by element identity, never by screen coordinates) and linked to
+//! the exact command. The next time the same command is said, Brian replays the steps itself, checking at each one that
+//! the element it needs is really there. At the first difference it hands over to the model from that step. Steps that
+//! commit (send, buy, delete) still go through the same permission, rule and commit-guard checks as any other action.
+//! A routine that fails twice in a row is retired.
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+
+pub const MAX_ROUTINES: usize = 50;
+pub const MAX_STEPS: usize = 40;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Ident {
+    pub name: String,
+    pub ctype: String,
+    #[serde(default)]
+    pub aid: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Step {
+    pub tool: String,
+    pub args: Value,
+    /// for click_element: which element it was (the id changes every step)
+    #[serde(default)]
+    pub ident: Option<Ident>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Routine {
+    pub key: String,
+    pub command: String,
+    pub steps: Vec<Step>,
+    pub ok: u32,
+    pub fails: u32,
+    /// failures in a row
+    pub streak: u32,
+    pub saved_at: i64,
+    pub last_used: i64,
+}
+
+/// The same command in different case or spacing is the same command.
+pub fn key_of(command: &str) -> String {
+    command.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+/// Tools that a routine may contain. Anything else (a click by coordinates, a connector, files, notes) makes the job
+/// not saveable as a routine.
+pub fn replayable(tool: &str) -> bool {
+    matches!(tool, "click_element" | "type_text" | "press_keys" | "open_url" | "launch_app" | "select_tab" | "focus_window" | "scroll" | "wait")
+}
+
+/// Collects the steps of the running job.
+#[derive(Default, Debug)]
+pub struct Recorder {
+    pub steps: Vec<Step>,
+    pub bad: bool,
+}
+
+impl Recorder {
+    pub fn add(&mut self, tool: &str, args: &Value, ident: Option<Ident>) {
+        if self.bad {
+            return;
+        }
+        if matches!(tool, "done" | "plan" | "remember" | "heard" | "wait_for_reply") {
+            return; // bookkeeping, not an action
+        }
+        if !replayable(tool) || self.steps.len() >= MAX_STEPS {
+            self.bad = true;
+            return;
+        }
+        if tool == "click_element" && ident.is_none() {
+            self.bad = true;
+            return;
+        }
+        // never keep what was typed if it looks like a secret
+        if tool == "type_text" && crate::memory::secrets::find_secret(args["text"].as_str().unwrap_or("")).is_some() {
+            self.bad = true;
+            return;
+        }
+        let mut a = args.clone();
+        if tool == "click_element" {
+            a = json!({}); // the id is looked up again at replay
+        }
+        self.steps.push(Step { tool: tool.to_string(), args: a, ident });
+    }
+}
+
+/// What the screen offers right now: (id, control type, name, automation id).
+pub type Offer = (usize, String, String, String);
+
+#[derive(Debug, PartialEq)]
+pub enum Next {
+    /// call this tool with these arguments
+    Call(String, Value),
+    /// the screen differs from the recording: the model takes over from here
+    Differs(String),
+    Finished,
+}
+
+pub fn plan(steps: &[Step], idx: usize, offers: &[Offer]) -> Next {
+    let Some(st) = steps.get(idx) else { return Next::Finished };
+    if st.tool != "click_element" {
+        return Next::Call(st.tool.clone(), st.args.clone());
+    }
+    let Some(w) = &st.ident else { return Next::Differs("no recorded element".into()) };
+    let same = |o: &&Offer| o.1.eq_ignore_ascii_case(&w.ctype) && o.2.trim().eq_ignore_ascii_case(w.name.trim());
+    let mut hits: Vec<&Offer> = offers.iter().filter(same).collect();
+    if hits.len() > 1 && !w.aid.is_empty() {
+        hits.retain(|o| o.3 == w.aid);
+    } else if hits.len() == 1 && !w.aid.is_empty() && !hits[0].3.is_empty() && hits[0].3 != w.aid {
+        return Next::Differs(format!("\"{}\" is a different control now", w.name));
+    }
+    match hits.len() {
+        1 => Next::Call("click_element".into(), json!({"id": hits[0].0})),
+        0 => Next::Differs(format!("\"{}\" is not on the screen", w.name)),
+        _ => Next::Differs(format!("more than one \"{}\"", w.name)),
+    }
+}
+
+// ---------------------------------------------------------------- store
+
+pub fn path() -> PathBuf {
+    let mut p = crate::settings::Settings::path();
+    p.set_file_name("routines.json");
+    p
+}
+
+pub fn load_from(p: &std::path::Path) -> Vec<Routine> {
+    std::fs::read_to_string(p).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+pub fn save_to(p: &std::path::Path, v: &[Routine]) {
+    let _ = std::fs::write(p, serde_json::to_string(v).unwrap_or_default());
+}
+
+/// A job succeeded: keep its steps (a replayed one counts as a success of the routine it used).
+pub fn record_success(v: &mut Vec<Routine>, command: &str, rec: &Recorder, replayed: bool, now: i64) {
+    let key = key_of(command);
+    if key.is_empty() {
+        return;
+    }
+    if let Some(r) = v.iter_mut().find(|r| r.key == key) {
+        if replayed {
+            r.ok += 1;
+            r.streak = 0;
+            r.last_used = now;
+            return;
+        }
+    }
+    if rec.bad || rec.steps.is_empty() {
+        return;
+    }
+    v.retain(|r| r.key != key);
+    v.push(Routine { key, command: command.chars().take(200).collect(), steps: rec.steps.clone(), ok: 1, fails: 0, streak: 0, saved_at: now, last_used: now });
+    if v.len() > MAX_ROUTINES {
+        v.sort_by_key(|r| r.last_used);
+        v.remove(0);
+    }
+}
+
+/// A replay differed or the job failed: count it; two in a row retire the routine.
+pub fn record_failure(v: &mut Vec<Routine>, command: &str) {
+    let key = key_of(command);
+    if let Some(r) = v.iter_mut().find(|r| r.key == key) {
+        r.fails += 1;
+        r.streak += 1;
+    }
+    v.retain(|r| r.streak < 2);
+}
+
+pub fn lookup<'a>(v: &'a [Routine], command: &str) -> Option<&'a Routine> {
+    let key = key_of(command);
+    v.iter().find(|r| r.key == key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn off(id: usize, ctype: &str, name: &str, aid: &str) -> Offer {
+        (id, ctype.into(), name.into(), aid.into())
+    }
+    fn ident(name: &str) -> Ident {
+        Ident { name: name.into(), ctype: "Button".into(), aid: String::new() }
+    }
+
+    #[test]
+    fn the_same_command_in_other_words_case_matches() {
+        assert_eq!(key_of("  Play LOFI,  on YouTube! "), key_of("play lofi on youtube"));
+        assert_ne!(key_of("play lofi"), key_of("play jazz"));
+    }
+
+    #[test]
+    fn recording_keeps_identities_and_no_coordinates() {
+        let mut r = Recorder::default();
+        r.add("launch_app", &json!({"name": "chrome"}), None);
+        r.add("click_element", &json!({"id": 7}), Some(ident("Search")));
+        r.add("type_text", &json!({"text": "lofi"}), None);
+        r.add("done", &json!({}), None);
+        assert!(!r.bad && r.steps.len() == 3);
+        assert_eq!(r.steps[1].args, json!({}), "an element id is never kept");
+        let mut c = Recorder::default();
+        c.add("click", &json!({"x": 10, "y": 20}), None);
+        assert!(c.bad, "a click by coordinates cannot be a routine");
+        let mut s = Recorder::default();
+        s.add("type_text", &json!({"text": "my card 4111 1111 1111 1111"}), None);
+        assert!(s.bad, "secrets are never kept");
+    }
+
+    #[test]
+    fn replay_finds_the_element_and_hands_over_when_it_differs() {
+        let steps = vec![Step { tool: "click_element".into(), args: json!({}), ident: Some(ident("Search")) }, Step { tool: "type_text".into(), args: json!({"text": "lofi"}), ident: None }];
+        let here = vec![off(3, "Button", "Home", ""), off(9, "Button", "search", "")];
+        assert_eq!(plan(&steps, 0, &here), Next::Call("click_element".into(), json!({"id": 9})));
+        assert_eq!(plan(&steps, 1, &here), Next::Call("type_text".into(), json!({"text": "lofi"})));
+        assert_eq!(plan(&steps, 2, &here), Next::Finished);
+        assert!(matches!(plan(&steps, 0, &[off(3, "Button", "Home", "")]), Next::Differs(_)));
+        let two = vec![off(1, "Button", "Search", ""), off(2, "Button", "Search", "")];
+        assert!(matches!(plan(&steps, 0, &two), Next::Differs(m) if m.contains("more than one")));
+        let mut with_aid = steps.clone();
+        with_aid[0].ident.as_mut().unwrap().aid = "searchBtn".into();
+        let two_aid = vec![off(1, "Button", "Search", "x"), off(2, "Button", "Search", "searchBtn")];
+        assert_eq!(plan(&with_aid, 0, &two_aid), Next::Call("click_element".into(), json!({"id": 2})));
+        assert!(matches!(plan(&with_aid, 0, &[off(1, "Button", "Search", "other")]), Next::Differs(_)));
+    }
+
+    #[test]
+    fn two_failures_in_a_row_retire_a_routine() {
+        let mut v = Vec::new();
+        let mut r = Recorder::default();
+        r.add("launch_app", &json!({"name": "chrome"}), None);
+        record_success(&mut v, "open chrome", &r, false, 100);
+        assert_eq!(v.len(), 1);
+        record_failure(&mut v, "Open Chrome");
+        assert_eq!(v.len(), 1);
+        record_success(&mut v, "open chrome", &Recorder::default(), true, 200);
+        assert_eq!(v[0].streak, 0, "a success clears the streak");
+        record_failure(&mut v, "open chrome");
+        record_failure(&mut v, "open chrome");
+        assert!(v.is_empty(), "retired");
+        // a bad recording is never saved
+        let mut bad = Recorder::default();
+        bad.add("click", &json!({}), None);
+        record_success(&mut v, "x y", &bad, false, 1);
+        assert!(v.is_empty());
+    }
+
+    #[test]
+    fn the_store_round_trips() {
+        let p = std::env::temp_dir().join(format!("brian_routines_{}.json", std::process::id()));
+        let mut v = Vec::new();
+        let mut r = Recorder::default();
+        r.add("open_url", &json!({"url": "https://example.com"}), None);
+        record_success(&mut v, "go to example", &r, false, 5);
+        save_to(&p, &v);
+        assert_eq!(load_from(&p), v);
+        assert!(lookup(&v, "GO to example").is_some());
+        let _ = std::fs::remove_file(&p);
+    }
+}

@@ -76,6 +76,9 @@ struct Shared {
     busy: AtomicBool,
     confirms: Mutex<Vec<(u64, bool)>>,
     always: Mutex<Vec<u64>>,
+    rec: Mutex<crate::routines::Recorder>,
+    replay_used: AtomicBool,
+    replay_clean: AtomicBool,
     next_id: AtomicU64,
     no_thinking: AtomicBool,
     no_stream: AtomicBool,
@@ -118,6 +121,9 @@ impl AgentHandle {
             busy: AtomicBool::new(false),
             confirms: Mutex::new(Vec::new()),
             always: Mutex::new(Vec::new()),
+            rec: Mutex::new(Default::default()),
+            replay_used: AtomicBool::new(false),
+            replay_clean: AtomicBool::new(false),
             corrections: Mutex::new(Vec::new()),
             cont: AtomicBool::new(false),
             last_target: AtomicIsize::new(0),
@@ -316,6 +322,20 @@ impl AgentHandle {
                         } else {
                             Outcome::Done
                         };
+                        {
+                            // routines: keep the steps of a success; a used routine that failed counts against it
+                            let rec = std::mem::take(&mut *self.shared.rec.lock().unwrap());
+                            let used = self.shared.replay_used.swap(false, Ordering::SeqCst);
+                            let clean = self.shared.replay_clean.swap(false, Ordering::SeqCst);
+                            let p = crate::routines::path();
+                            let mut all = crate::routines::load_from(&p);
+                            match outcome {
+                                Outcome::Done => crate::routines::record_success(&mut all, &cmd, &rec, used && clean, crate::memory::Now::system().unix),
+                                Outcome::Failed if used => crate::routines::record_failure(&mut all, &cmd),
+                                _ => {}
+                            }
+                            crate::routines::save_to(&p, &all);
+                        }
                         let (win, place) = apps::foreground_info();
                         let live = self.shared.live.read().unwrap().clone();
                         let eng = match live.vision_engine.as_str() {
@@ -1917,6 +1937,9 @@ static JOB_TOKENS0: AtomicU64 = AtomicU64::new(0);
 async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyhow::Result<()> {
     let t0 = Instant::now();
     JOB_TOKENS0.store(crate::usage::tokens_today(), Ordering::SeqCst);
+    *sh.rec.lock().unwrap() = crate::routines::Recorder::default();
+    sh.replay_used.store(false, Ordering::SeqCst);
+    sh.replay_clean.store(false, Ordering::SeqCst);
     sh.waited_ms.store(0, Ordering::SeqCst);
     let cmd = match cmd {
         Command::Voice { wav } if s.stt == "whisper" => {
@@ -2076,6 +2099,15 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
     let mut contents: Vec<Value> = vec![json!({"role": "user", "parts": first_parts})];
 
     let mut steps = 0u32;
+    let mut replay: Option<(Vec<crate::routines::Step>, usize)> = None;
+    if let Command::Text(t) = &cmd {
+        if let Some(r) = crate::routines::lookup(&crate::routines::load_from(&crate::routines::path()), t) {
+            replay = Some((r.steps.clone(), 0));
+            sh.replay_used.store(true, Ordering::SeqCst);
+            sh.replay_clean.store(true, Ordering::SeqCst);
+            em.send(AgentEvent::Notice("Using saved routine. Press Stop to take over.".into()));
+        }
+    }
     let mut total_actions = 0u32;
     let mut prev_step_changed = false;
     let mut done_rejected = false;
@@ -2996,6 +3028,17 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                 if !ok {
                     step_problem = true;
                 }
+                {
+                    // for a routine: the step and which element it used (never coordinates)
+                    let mut rc = sh.rec.lock().unwrap();
+                    if ok {
+                        let ident = direct.and_then(|i| elems.get(i)).map(|e| crate::routines::Ident { name: e.name.clone(), ctype: e.ctype.to_string(), aid: aid_of(e) });
+                        let tool = if direct.is_some() { "click_element" } else { name };
+                        rc.add(tool, args, ident);
+                    } else {
+                        rc.bad = true;
+                    }
+                }
                 // grounding: did the screen change because of this action?
                 let after = if ok && enter_win {
                     let (sm, t) = settle(sh, sel, prev_thumb.clone(), fg0, s.settle_ms, 2000);
@@ -3067,9 +3110,38 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
             }};
         }
 
-        // ---- model call: streaming first (execute calls as they arrive), non-streaming as fallback ----
+        // ---- a saved routine: the next step comes from the saved list, checked against what is on the screen ----
         let mut streamed = false;
-        if s.streaming && !sh.no_stream.load(Ordering::SeqCst) && crate::local::engine() == "gemini" {
+        let mut replay_call: Option<(String, Value)> = None;
+        if let Some((rsteps, ridx)) = replay.as_mut() {
+            let offers: Vec<crate::routines::Offer> = elems.iter().map(|e| (e.id, e.ctype.to_string(), e.name.clone(), aid_of(e))).collect();
+            match crate::routines::plan(rsteps, *ridx, &offers) {
+                crate::routines::Next::Call(cn, ca) => {
+                    *ridx += 1;
+                    replay_call = Some((cn, ca));
+                }
+                crate::routines::Next::Differs(why) => {
+                    em.log(format!("Saved routine differs at step {}: {why}. The model takes over.", *ridx + 1));
+                    sh.replay_clean.store(false, Ordering::SeqCst);
+                    replay = None;
+                }
+                crate::routines::Next::Finished => {
+                    replay = None; // the model looks at the screen and says whether it is done
+                }
+            }
+        }
+        if let Some((cn, ca)) = replay_call.take() {
+            streamed = true;
+            calls_n += 1;
+            first_call_ms = Some(0);
+            all_parts = vec![json!({"functionCall": {"name": cn, "args": ca}, "thoughtSignature": "skip_thought_signature_validator"})];
+            for _ in 0..1 {
+                handle_call!(&cn, &ca);
+            }
+        }
+
+        // ---- model call: streaming first (execute calls as they arrive), non-streaming as fallback ----
+        if !streamed && s.streaming && !sh.no_stream.load(Ordering::SeqCst) && crate::local::engine() == "gemini" {
             if let Some(model) = pick_stream_model(s, sh) {
                 let body = build_body(s, &contents, !sh.no_thinking.load(Ordering::SeqCst), &level);
                 let mut failure: Option<anyhow::Error> = None;
@@ -3501,6 +3573,9 @@ mod model_tests {
             busy: AtomicBool::new(false),
             confirms: Mutex::new(Vec::new()),
             always: Mutex::new(Vec::new()),
+            rec: Mutex::new(Default::default()),
+            replay_used: AtomicBool::new(false),
+            replay_clean: AtomicBool::new(false),
             next_id: AtomicU64::new(1),
             no_thinking: AtomicBool::new(false),
             no_stream: AtomicBool::new(false),
@@ -3681,6 +3756,9 @@ pub fn focus_selftest(base: &Settings) -> i32 {
         busy: AtomicBool::new(false),
         confirms: Mutex::new(Vec::new()),
         always: Mutex::new(Vec::new()),
+        rec: Mutex::new(Default::default()),
+        replay_used: AtomicBool::new(false),
+        replay_clean: AtomicBool::new(false),
         next_id: AtomicU64::new(1),
         no_thinking: AtomicBool::new(false),
         no_stream: AtomicBool::new(false),
@@ -3851,4 +3929,9 @@ pub fn focus_selftest(base: &Settings) -> i32 {
     userinput::set_target(0);
     println!("{}", if fails == 0 { "focus selftest: all checks passed" } else { "focus selftest: FAILED" });
     if fails == 0 { 0 } else { 1 }
+}
+
+/// The UIA AutomationId of an element (empty when it has none); part of a routine's element identity.
+fn aid_of(e: &uia::Elem) -> String {
+    unsafe { e.el.CurrentAutomationId().map(|b| String::from_utf16_lossy(&b)).unwrap_or_default() }
 }

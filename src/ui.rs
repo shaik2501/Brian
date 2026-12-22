@@ -190,6 +190,7 @@ struct BrianApp {
     alert_at: Option<Instant>,
     vad: Option<crate::vad::EndDetector>,
     vad_cursor: usize,
+    hands_free: bool,
     section: Section,
     mem_ui: view::MemUi,
     rules_ui: view::RulesUi,
@@ -293,6 +294,7 @@ impl BrianApp {
             alert_at: None,
             vad: None,
             vad_cursor: 0,
+            hands_free: false,
             section: Section::General,
             mem_ui: view::MemUi::default(),
             rules_ui: view::RulesUi::default(),
@@ -453,7 +455,7 @@ impl BrianApp {
             Ok(r) => {
                 self.recorder = Some(r);
                 self.vad_cursor = 0;
-                self.vad = if self.settings.read().unwrap().vad_end_ms > 0 { crate::vad::EndDetector::new().ok() } else { None };
+                self.vad = if vad_applies(self.hands_free, self.settings.read().unwrap().vad_end_ms) { crate::vad::EndDetector::new().ok() } else { None };
                 self.status = "Listening".into();
                 self.show_text(BoxKind::Listening, "Listening\u{2026}", false);
             }
@@ -470,7 +472,7 @@ impl BrianApp {
     fn vad_tick(&mut self) {
         let ms = self.settings.read().unwrap().vad_end_ms;
         let (Some(r), Some(d)) = (self.recorder.as_ref(), self.vad.as_mut()) else { return };
-        if ms == 0 {
+        if !vad_applies(self.hands_free, ms) {
             return;
         }
         let new = r.new_audio_16k(&mut self.vad_cursor);
@@ -483,6 +485,7 @@ impl BrianApp {
 
     fn stop_recording(&mut self) {
         self.vad = None;
+        self.hands_free = false;
         let Some(r) = self.recorder.take() else { return };
         if matches!(self.item.as_ref().map(|i| &i.content), Some(Content::Text { kind: BoxKind::Listening, .. })) {
             self.item = None;
@@ -693,7 +696,12 @@ impl BrianApp {
                     if self.recorder.is_some() {
                         self.end_talk();
                     } else {
+                        // a double-click starts hands-free talking: the speech-end detector may stop it
+                        self.hands_free = true;
                         self.begin_talk();
+                        if self.recorder.is_none() {
+                            self.hands_free = false;
+                        }
                     }
                 }
                 BubbleEvent::Hide => self.set_bubble(false, None),
@@ -2230,6 +2238,22 @@ mod layout_tests {
                 }
             }
         }
+    }
+}
+
+/// The speech-end detector ends a recording only in hands-free mode; holding the key ends it on release.
+pub fn vad_applies(hands_free: bool, vad_end_ms: u32) -> bool {
+    hands_free && vad_end_ms > 0
+}
+
+#[cfg(test)]
+mod vad_mode_tests {
+    use super::vad_applies;
+    #[test]
+    fn hold_to_talk_never_auto_stops() {
+        assert!(!vad_applies(false, 500), "holding the key: release ends it");
+        assert!(vad_applies(true, 500));
+        assert!(!vad_applies(true, 0), "0 turns it off");
     }
 }
 

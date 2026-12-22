@@ -1,6 +1,7 @@
 ﻿#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod agent;
 mod files;
+mod routines;
 mod ocr;
 mod everything;
 mod vad;
