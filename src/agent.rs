@@ -2485,6 +2485,8 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
     let mut commit_rounds = 0u32;
     // the profile the user chose when asked: only that tile may be pressed on a picker screen
     let mut chosen_profile: Option<String> = sh.late_profile.lock().unwrap().take();
+    // what the user answered to questions about which profile, in this job only (never an answer to anything else)
+    let mut profile_answers: Vec<String> = Vec::new();
     let mut pin_asked = false;
     let mut state_pending: Option<String> = None;
     let mut screen_err = false;
@@ -2720,6 +2722,17 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                             match verdict {
                                 safety::ProfileClick::No => {}
                                 safety::ProfileClick::Allowed => sh.rec.lock().unwrap().mark_bad("a profile tile was chosen".into()),
+                                safety::ProfileClick::Ask(names) if crate::choice::profile_from_answers(&profile_answers, &names).is_some() => {
+                                    // the user already named it in this job: take it, never ask twice
+                                    let k = crate::choice::profile_from_answers(&profile_answers, &names).unwrap_or(0);
+                                    sh.rec.lock().unwrap().mark_bad("a profile tile was chosen".into());
+                                    chosen_profile = Some(names[k].clone());
+                                    em.log(format!("Profile picker: the user already chose {}; not asking again", names[k]));
+                                    let msg = press_chosen_tile(&elems, &names[k]).unwrap_or_else(|| format!("The user chose the profile '{}'. Press only that tile now, then carry on with the original request.", names[k]));
+                                    responses.push(fr(name, &msg, None));
+                                    abort_rest = true;
+                                    continue;
+                                }
                                 safety::ProfileClick::Ask(names) => {
                                     sh.rec.lock().unwrap().mark_bad("a question or profile choice was asked of the user".into());
                                     em.log(format!("Profile picker: asking which of {} to use", names.len()));
@@ -2805,7 +2818,11 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                             let wtitle = if tgt.hwnd != 0 { apps::title_of(windows::Win32::Foundation::HWND(tgt.hwnd as *mut _)) } else { String::new() };
                             let cmdtext = sh.last_cmd.lock().unwrap().clone();
                             let cmdtext = if cmdtext.trim().is_empty() { user_text.clone() } else { cmdtext };
-                            if let Some(names) = safety::profile_ask_needed(&list, &wtitle, &cmdtext, target, (px, py)) {
+                            let needed = safety::profile_ask_needed(&list, &wtitle, &cmdtext, target, (px, py));
+                            if let Some(k) = needed.as_ref().and_then(|names| crate::choice::profile_from_answers(&profile_answers, names)) {
+                                chosen_profile = needed.as_ref().map(|n| n[k].clone());
+                                em.log("Profile choice: the user already named it in this job; not asking again");
+                            } else if let Some(names) = needed {
                                 sh.rec.lock().unwrap().mark_bad("a question or profile choice was asked of the user".into());
                                 em.log("Profile choice: asking which one to use");
                                 let q = if names.is_empty() { "Which profile should I use?".to_string() } else { format!("Which profile should I use: {}?", names.join(", ")) };
@@ -3188,6 +3205,13 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                             continue;
                         }
                         let asked = wait_for_reply(sh, em, question, choices, QUESTION_WAIT, Duration::from_millis(50));
+                        if brain::asks_which_profile(question) {
+                            match &asked {
+                                Asked::Chosen(i) => profile_answers.push(choices[*i].clone()),
+                                Asked::Text(t) => profile_answers.push(t.clone()),
+                                _ => {}
+                            }
+                        }
                         match asked {
                             Asked::Chosen(i) => {
                                 let pick = choices[i].clone();

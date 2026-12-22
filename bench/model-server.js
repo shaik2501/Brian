@@ -32,7 +32,7 @@ function look(list, f) {
 }
 function resolve(call, list) {
   const a = Object.assign({}, call.args || {});
-  for (const k of ['x', 'y', 'button', 'count', 'target', 'text', 'replace', 'summary', 'keys', 'question', 'title_contains', 'name', 'ms']) if (call[k] !== undefined && k !== 'name') a[k] = call[k];
+  for (const k of ['x', 'y', 'button', 'count', 'target', 'text', 'replace', 'summary', 'keys', 'question', 'title_contains', 'name', 'ms','choices']) if (call[k] !== undefined && k !== 'name') a[k] = call[k];
   if (call.find) { const e = look(list, call.find); if (!e) { log('  !! control not in the list: ' + JSON.stringify(call.find)); a.id = 9999; } else a.id = e.id; }
   if (call.at) { const e = look(list, call.at); if (e) { a.x = e.x; a.y = e.y; } else log('  !! control not in the list: ' + JSON.stringify(call.at)); }
   return { name: call.name, args: a };

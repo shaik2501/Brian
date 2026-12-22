@@ -192,3 +192,40 @@ mod tests {
         assert!(!asks_for_secret(&["Pinterest", "Spinning wheel", "Search"]));
     }
 }
+
+/// The profile the user already named in this job: every answer they gave to a profile question is compared with the
+/// names the picker would offer, with the same matching as for a choice. Exactly one distinct name must fit; none or
+/// more than one means the picker asks as usual.
+pub fn profile_from_answers(answers: &[String], names: &[String]) -> Option<usize> {
+    let mut hit: Option<usize> = None;
+    for a in answers {
+        if let Reply::Choice(i) = classify(a, names) {
+            match hit {
+                None => hit = Some(i),
+                Some(j) if j == i => {}
+                Some(_) => return None,
+            }
+        }
+    }
+    hit
+}
+
+#[cfg(test)]
+mod profile_answer_tests {
+    use super::*;
+    fn n() -> Vec<String> {
+        vec!["Ivy".into(), "Ivan".into(), "Nook".into()]
+    }
+    #[test]
+    fn a_typed_answer_to_an_open_question_picks_the_one_name_it_fits() {
+        assert_eq!(profile_from_answers(&["choose Ivy".to_string()], &n()), Some(0));
+        assert_eq!(profile_from_answers(&["the third one".to_string()], &n()), Some(2));
+    }
+    #[test]
+    fn nothing_or_two_different_names_means_ask() {
+        assert_eq!(profile_from_answers(&[], &n()), None);
+        assert_eq!(profile_from_answers(&["whatever you like".to_string()], &n()), None);
+        assert_eq!(profile_from_answers(&["Ivy".to_string(), "Nook".to_string()], &n()), None);
+        assert_eq!(profile_from_answers(&["Ivy".to_string(), "choose Ivy".to_string()], &n()), Some(0));
+    }
+}

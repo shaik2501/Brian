@@ -22,6 +22,7 @@ param(
     [switch]$UseWindowArg,
     # play bench\modelscripts\<task>.json through a local pretend model instead of Gemini (needs Node, no requests are made)
     [switch]$ModelScripts,
+    [string]$ScriptSuffix = "",
     [string]$MemorySeed,
     # which brain looks at the screen; written into the test's own settings.toml only
     [ValidateSet('gemini','local','gemini_then_local')][string]$Engine = 'gemini',
@@ -227,7 +228,7 @@ function Invoke-BenchTask {
             $brianArgs = '--text "' + $Task.Command + '"'; if ($Task.ContainsKey('Answers')) { foreach ($a in $Task.Answers) { $brianArgs += ' --answer "' + $a + '"' } }
             if ($UseWindowArg) { $brianArgs += ' --window "' + $Task.Window + '"' }
             if ($ModelScripts) {
-                $scriptFile = Join-Path $PSScriptRoot ('modelscripts\' + $Task.Name + '.json')
+                $scriptFile = Join-Path $PSScriptRoot ('modelscripts\' + $Task.Name + $ScriptSuffix + '.json')
                 if (-not (Test-Path -LiteralPath $scriptFile)) { throw "no model script for $($Task.Name): $scriptFile" }
                 $mport = Get-Random -Minimum 20000 -Maximum 40000
                 $script:modelLog = Join-Path $rawDir ('{0}-{1}.model.txt' -f $Task.Name, $Rep)
