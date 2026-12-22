@@ -120,6 +120,11 @@ impl Roots {
         Roots { allow, deny, c_user, system_drive: 'c', known }
     }
 
+    /// The folders the user allowed (for the file index).
+    pub fn allowed_folders(&self) -> Vec<PathBuf> {
+        self.allow.iter().map(PathBuf::from).collect()
+    }
+
     /// For tests: explicit places.
     pub fn custom(allow: &[&Path], deny: &[&Path], c_user: &[&Path], system_drive: char, known: &[(&str, &Path)]) -> Roots {
         let r = |p: &Path| norm(&resolve_real(p).unwrap_or_else(|_| p.to_path_buf()));
@@ -209,8 +214,13 @@ fn mtime(m: &std::fs::Metadata) -> u64 {
     m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-/// Entries of a folder that match, newest first. Names are only ever compared, never obeyed.
+/// Entries of a folder that match, newest first: from the Everything index when it can answer, else by walking.
 pub fn find(folder: &Path, f: &Filter) -> Vec<Entry> {
+    crate::everything::search(folder, f).unwrap_or_else(|| find_walk(folder, f))
+}
+
+/// Entries of a folder that match, newest first. Names are only ever compared, never obeyed.
+pub fn find_walk(folder: &Path, f: &Filter) -> Vec<Entry> {
     let exts = f.kind.as_deref().map(exts_of);
     let name = f.name.as_deref().map(|n| n.to_lowercase());
     let mut out = Vec::new();
@@ -759,6 +769,7 @@ fn str_of<'a>(a: &'a Value, k: &str) -> &'a str {
 /// One call of the `files` tool. Ok(text) is the answer for the model (also for refusals: it must tell the user).
 pub fn run(args: &Value, roots: &Roots, log: &mut OpLog, io: &mut dyn Io, cancel: &dyn Fn() -> bool) -> Result<String, String> {
     let op = str_of(args, "op").to_lowercase();
+    crate::everything::set_roots(roots, roots.allowed_folders());
     match op.as_str() {
         "list" | "find" => {
             let folder = roots.check(str_of(args, "folder"))?;

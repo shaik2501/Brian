@@ -1642,6 +1642,7 @@ impl BrianApp {
         self.agent.forget_recent();
         self.agent.memory().flush();
         crate::mcp::disconnect_all();
+        crate::everything::stop();
         crate::usage::flush();
         if self.busy {
             // stop the task first so no action is left half done: the agent checks between actions
