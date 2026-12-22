@@ -1567,6 +1567,9 @@ fn advanced(ui: &mut Ui, c: &mut SettingsCtx) {
         ui.label("Whisper language (en/auto)");
         ui.add(egui::TextEdit::singleline(&mut e.whisper_language).desired_width(80.0));
         ui.end_row();
+        ui.label("Stop listening after silence, ms (0 = off)");
+        ui.add(egui::DragValue::new(&mut e.vad_end_ms).range(0..=3000).speed(50.0));
+        ui.end_row();
         ui.label("Mic pre-roll (restart to apply)");
         ui.checkbox(&mut e.mic_preroll, "");
         ui.end_row();

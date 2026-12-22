@@ -194,6 +194,19 @@ impl Recorder {
         Ok(Recorder { shared, start_abs, keep_open: keep_cfg })
     }
 
+    /// Audio recorded since the last call, at 16 kHz (for the speech-end detector). `cursor` counts device samples.
+    pub fn new_audio_16k(&self, cursor: &mut usize) -> Vec<f32> {
+        let b = self.shared.buf.lock().unwrap();
+        let from = (self.start_abs.saturating_sub(b.base)) as usize + *cursor;
+        if from >= b.samples.len() {
+            return Vec::new();
+        }
+        let part = b.samples[from..].to_vec();
+        *cursor += part.len();
+        drop(b);
+        resample(&part, self.shared.rate, TARGET_RATE)
+    }
+
     /// Current RMS level (0..1, typically <0.5), updated per audio callback.
     pub fn level(&self) -> f32 {
         f32::from_bits(self.shared.level.load(Ordering::Relaxed))

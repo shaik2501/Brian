@@ -52,6 +52,8 @@ pub struct Settings {
     pub whisper_model: String,
     pub whisper_language: String,
     pub mic_preroll: bool,
+    /// stop listening this many ms after you stop speaking (Silero VAD); 0 = only the key or the second click ends it
+    pub vad_end_ms: u32,
     pub bubble: bool,
     pub instant_commands: bool,
     pub local_verify: bool,
@@ -166,6 +168,7 @@ impl Default for Settings {
             whisper_model: "ggml-large-v3-turbo-q5_0.bin".into(),
             whisper_language: "en".into(),
             mic_preroll: true,
+            vad_end_ms: 500,
             bubble: false,
             instant_commands: true,
             local_verify: true,

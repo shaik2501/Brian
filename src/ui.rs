@@ -188,6 +188,8 @@ struct BrianApp {
     hist_ui: crate::pages::HistUi,
     usage_limits: (u32, u32),
     alert_at: Option<Instant>,
+    vad: Option<crate::vad::EndDetector>,
+    vad_cursor: usize,
     section: Section,
     mem_ui: view::MemUi,
     rules_ui: view::RulesUi,
@@ -289,6 +291,8 @@ impl BrianApp {
             hist_ui: crate::pages::HistUi::default(),
             usage_limits: (0, 0),
             alert_at: None,
+            vad: None,
+            vad_cursor: 0,
             section: Section::General,
             mem_ui: view::MemUi::default(),
             rules_ui: view::RulesUi::default(),
@@ -448,6 +452,8 @@ impl BrianApp {
         match Recorder::start(&dev) {
             Ok(r) => {
                 self.recorder = Some(r);
+                self.vad_cursor = 0;
+                self.vad = if self.settings.read().unwrap().vad_end_ms > 0 { crate::vad::EndDetector::new().ok() } else { None };
                 self.status = "Listening".into();
                 self.show_text(BoxKind::Listening, "Listening\u{2026}", false);
             }
@@ -460,7 +466,23 @@ impl BrianApp {
         }
     }
 
+    /// The speaker has been quiet long enough after speaking: end the recording as if the key went up.
+    fn vad_tick(&mut self) {
+        let ms = self.settings.read().unwrap().vad_end_ms;
+        let (Some(r), Some(d)) = (self.recorder.as_ref(), self.vad.as_mut()) else { return };
+        if ms == 0 {
+            return;
+        }
+        let new = r.new_audio_16k(&mut self.vad_cursor);
+        d.push(&new);
+        if d.ended(ms) {
+            crate::runlog::line("recording ended by the speech-end detector");
+            self.stop_recording();
+        }
+    }
+
     fn stop_recording(&mut self) {
+        self.vad = None;
         let Some(r) = self.recorder.take() else { return };
         if matches!(self.item.as_ref().map(|i| &i.content), Some(Content::Text { kind: BoxKind::Listening, .. })) {
             self.item = None;
@@ -1731,6 +1753,7 @@ impl eframe::App for BrianApp {
         }
         self.tick_meter();
         self.usage_alert_tick();
+        self.vad_tick();
 
         if self.busy || self.recorder.is_some() || self.level > 0.0 || self.item.is_some() || self.confirm.is_some() || matches!(self.pick, Pick::Capturing(_)) {
             ctx.request_repaint_after(Duration::from_millis(16));
