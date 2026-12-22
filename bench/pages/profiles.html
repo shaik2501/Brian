@@ -1,0 +1,13 @@
+<!DOCTYPE html><html lang="en" data-task="profile-ask"><head><meta charset="utf-8"><title>PRACTICE - Streaming practice - Who's watching</title><script src="common.js"></script></head><body>
+<h1>Who's watching? (practice page)</h1>
+<p>Pick a profile to continue.</p>
+<div>
+<button data-p="Ivy">Ivy</button>
+<button data-p="Ivan">Ivan</button>
+<button data-p="Nook">Nook</button>
+<button data-p="Add">Add</button>
+</div>
+<script>
+var bs=document.querySelectorAll('button[data-p]');
+for(var i=0;i<bs.length;i++){bs[i].onclick=function(){var p=this.getAttribute('data-p');BP.act('profile',{name:p});BP.set('profile',p);if(p!=='Add'){BP.go('watch.html');}};}
+</script></body></html>

@@ -46,6 +46,8 @@ mod tray;
 mod winlist;
 mod playing;
 mod statecheck;
+mod choice;
+mod clickguard;
 mod userinput;
 mod plain;
 mod overlay;
@@ -180,6 +182,11 @@ fn main() -> anyhow::Result<()> {
             if let Some(t) = args.get(j + 1) {
                 std::env::set_var("BRIAN_TARGET_WINDOW", t);
             }
+        }
+        // test option, repeatable: each --answer "<text>" answers the next question Brian asks, in order
+        let scripted: Vec<String> = args.iter().enumerate().filter(|(_, a)| a.as_str() == "--answer").filter_map(|(k, _)| args.get(k + 1).cloned()).collect();
+        if !scripted.is_empty() {
+            agent::set_scripted_answers(scripted);
         }
         let reduce_motion = settings.reduce_motion;
     apps::start_foreground_tracker();

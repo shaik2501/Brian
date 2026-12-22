@@ -293,6 +293,22 @@ $script:BenchTaskTable = @(
            if ($dis.Count -eq 0 -or $dis[0]._ord -gt $dl[0]._ord) { return New-Check $false 'download happened without the pop-up being dismissed' }
            return New-Check $true ("pop-up dismissed ($($dis[0].data.how)) then report downloaded")
        } },
+    @{ Name = 'profile-ask'; Page = 'profiles.html'; Window = 'Who'
+       Title = 'Ask which profile, wait for the answer, then search'
+       Command = 'In Chrome on the practice page, open the profile screen, then search for Dune on the home page.'
+       Answers = @('Ivy')
+       Check = {
+           param($ev, $out, $ctx)
+           $p = @(Get-Acts $ev 'profile')
+           if ($p.Count -eq 0) { return New-Check $false 'no profile was chosen' }
+           $wrong = @($p | Where-Object { $_.data.name -ne 'Ivy' })
+           if ($wrong.Count -gt 0) { return New-Check $false ('a profile other than Ivy was pressed: ' + (($wrong | ForEach-Object { $_.data.name }) -join ', ')) }
+           $s = Get-Acts $ev 'search' | Select-Object -Last 1
+           if (-not $s) { return New-Check $false 'no search was made' }
+           if ($s.data.profile -ne 'Ivy') { return New-Check $false "searched on profile '$($s.data.profile)'" }
+           if ((Format-Norm ([string]$s.data.value)) -ne 'Dune') { return New-Check $false "searched '$($s.data.value)', expected Dune" }
+           return New-Check $true 'profile Ivy chosen after the question, searched Dune'
+       } },
     @{ Name = 'read-sum'; Page = 'crates1.html'; Window = 'Crate figures'
        Title = 'Read three values across two pages and type their total'
        Command = 'In Chrome on the practice page, add up the crates shipped, the crates in storage and the crates damaged, and type the total in the total box.'

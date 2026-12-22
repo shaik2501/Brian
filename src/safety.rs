@@ -648,3 +648,159 @@ mod profile_tests {
         assert_eq!(profile_click(&picker(), "App", "x", "Search box"), ProfileClick::No);
     }
 }
+
+/// After the user chose a profile, only that tile may be pressed while the "who is using this" screen is up.
+/// `elems` = (rectangle, control type, name). `click` = the point about to be clicked. Ok = go ahead; Err = what to tell the model.
+pub fn chosen_profile_guard(elems: &[((i32, i32, i32, i32), &str, &str)], title: &str, chosen: &str, click: (i32, i32)) -> Result<(), String> {
+    let low = |s: &str| s.to_lowercase();
+    let is_marker = |n: &str| {
+        let n = low(n);
+        PROFILE_MARKERS.iter().any(|m| n.contains(m))
+    };
+    let t = low(title);
+    let picker = PROFILE_MARKERS.iter().any(|m| t.contains(m)) || elems.iter().any(|(_, _, n)| is_marker(n));
+    if !picker || chosen.trim().is_empty() {
+        return Ok(());
+    }
+    let want = chosen.trim().to_lowercase();
+    let hit = elems.iter().any(|(r, _, n)| click.0 >= r.0 && click.0 < r.2 && click.1 >= r.1 && click.1 < r.3 && n.trim().to_lowercase() == want);
+    if hit {
+        Ok(())
+    } else {
+        Err(format!("not pressed: the user chose the profile '{}'. Only that tile may be pressed on this screen.", chosen.trim()))
+    }
+}
+
+#[cfg(test)]
+mod chosen_profile_tests {
+    use super::*;
+
+    fn screen() -> Vec<((i32, i32, i32, i32), &'static str, &'static str)> {
+        vec![
+            ((100, 300, 300, 500), "Button", "Ivy"),
+            ((350, 300, 550, 500), "Button", "Ivan"),
+            ((600, 300, 800, 500), "Button", "Nook"),
+            ((850, 300, 1050, 500), "Button", "Add"),
+            ((0, 0, 400, 60), "Text", "Who's watching?"),
+        ]
+    }
+
+    #[test]
+    fn only_the_chosen_tile_may_be_pressed_by_coordinates_or_by_element() {
+        let s = screen();
+        // by coordinates: the centre of Ivy is fine, the others are not, and neither is empty space
+        assert!(chosen_profile_guard(&s, "Hotstar", "Ivy", (200, 400)).is_ok());
+        assert!(chosen_profile_guard(&s, "Hotstar", "Ivy", (450, 400)).is_err(), "Ivan");
+        assert!(chosen_profile_guard(&s, "Hotstar", "Ivy", (700, 400)).is_err(), "Nook");
+        assert!(chosen_profile_guard(&s, "Hotstar", "Ivy", (950, 400)).is_err(), "Add");
+        assert!(chosen_profile_guard(&s, "Hotstar", "Ivy", (10, 900)).is_err(), "nothing named there");
+        // click_element picks the element's centre: the same rule
+        let centre = |i: usize| ((s[i].0 .0 + s[i].0 .2) / 2, (s[i].0 .1 + s[i].0 .3) / 2);
+        assert!(chosen_profile_guard(&s, "Hotstar", "Ivy", centre(0)).is_ok());
+        assert!(chosen_profile_guard(&s, "Hotstar", "Ivy", centre(1)).is_err());
+    }
+
+    #[test]
+    fn other_screens_are_not_held_back() {
+        let page = vec![((0, 0, 500, 40), "Edit", "Search"), ((600, 0, 700, 40), "Button", "Go")];
+        assert!(chosen_profile_guard(&page, "Hotstar - Home", "Ivy", (650, 20)).is_ok());
+        assert!(chosen_profile_guard(&screen(), "Hotstar", "", (450, 400)).is_ok(), "no choice made: this guard does nothing");
+    }
+}
+
+/// A click (by element or by coordinates) that would pick a profile or account tile the command did not name.
+/// Also covers a tile that is not in the element list: the click's own label or the screen's text points to a
+/// profile choice. Returns the tile names to ask about (an empty list = ask without choices), or None to go on.
+/// `command` is only what the user said for THIS job (never recent tasks).
+pub fn profile_ask_needed(elems: &[((i32, i32, i32, i32), &str, &str)], title: &str, command: &str, label: &str, point: (i32, i32)) -> Option<Vec<String>> {
+    let low = |s: &str| s.to_lowercase();
+    let is_marker = |n: &str| {
+        let n = low(n);
+        PROFILE_MARKERS.iter().any(|m| n.contains(m))
+    };
+    let t = low(title);
+    let screen_says = PROFILE_MARKERS.iter().any(|m| t.contains(m)) || elems.iter().any(|(_, _, n)| is_marker(n));
+    let lab = low(label);
+    // "ivy profile": a name plus the word profile (not "my profile", "profile settings", "account settings")
+    let lw: Vec<&str> = lab.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let label_says = lw.len() <= 3 && lw.iter().any(|w| matches!(*w, "profile" | "account")) && lw.iter().any(|w| !matches!(*w, "profile" | "account" | "my" | "your" | "view" | "edit" | "manage" | "settings" | "open" | "user" | "button" | "the" | "a" | "switch" | "change" | "add" | "new"));
+    if !screen_says && !label_says {
+        return None;
+    }
+    if is_marker(label) {
+        return None;
+    }
+    // the tile under the click, if the list has it
+    let under: Option<&str> = elems.iter().filter(|(r, _, n)| !n.trim().is_empty() && point.0 >= r.0 && point.0 < r.2 && point.1 >= r.1 && point.1 < r.3).min_by_key(|(r, _, _)| (r.2 - r.0) as i64 * (r.3 - r.1) as i64).map(|(_, _, n)| *n);
+    let name = under.unwrap_or(label).trim().to_string();
+    if name.is_empty() || NOT_TILES.contains(&low(&name).as_str()) {
+        return None;
+    }
+    let mut tiles: Vec<String> = Vec::new();
+    for (_, ct, n) in elems {
+        let n = n.trim();
+        if n.is_empty() || n.chars().count() > 25 || is_marker(n) || NOT_TILES.contains(&low(n).as_str()) {
+            continue;
+        }
+        if screen_says && matches!(*ct, "Button" | "ListItem" | "Hyperlink" | "Image" | "Group" | "Custom") && !tiles.iter().any(|x| x.eq_ignore_ascii_case(n)) {
+            tiles.push(n.to_string());
+        }
+    }
+    let cmd = low(command);
+    // the command names the tile (or the label's name): nothing to ask
+    let bare = lab.replace("profile", "").replace("account", "").replace("button", "");
+    let bare = bare.trim();
+    if (!bare.is_empty() && has_word(&cmd, bare)) || has_word(&cmd, &low(&name)) {
+        return None;
+    }
+    if screen_says && tiles.len() <= 1 && under.is_some() {
+        return None;
+    }
+    Some(tiles)
+}
+
+#[cfg(test)]
+mod profile_ask_tests {
+    use super::*;
+
+    #[test]
+    fn a_tile_missing_from_the_list_still_asks_when_the_label_says_profile() {
+        // the element list has no tiles at all; the click is labelled "ivy profile"
+        let elems: Vec<((i32, i32, i32, i32), &str, &str)> = vec![((0, 0, 400, 60), "Text", "Who's watching?")];
+        let r = profile_ask_needed(&elems, "Hotstar", "open Disney Hotstar and search Dune", "ivy profile", (340, 565));
+        assert_eq!(r, Some(vec![]));
+        // no hint anywhere that this is a profile choice: not stopped
+        let page: Vec<((i32, i32, i32, i32), &str, &str)> = vec![((0, 0, 100, 40), "Button", "Go")];
+        assert_eq!(profile_ask_needed(&page, "Home", "open x", "Go button", (50, 20)), None);
+    }
+
+    #[test]
+    fn a_named_profile_or_a_single_one_is_not_asked_about() {
+        let picker = vec![((100, 300, 300, 500), "Button", "Ivy"), ((350, 300, 550, 500), "Button", "Nook"), ((0, 0, 400, 60), "Text", "Who's watching?")];
+        assert_eq!(profile_ask_needed(&picker, "Hotstar", "open it as Nook", "Nook", (400, 400)), None);
+        assert_eq!(profile_ask_needed(&picker, "Hotstar", "open it", "Ivy", (200, 400)), Some(vec!["Ivy".to_string(), "Nook".to_string()]));
+    }
+}
+
+/// Keys that minimise or hide the user's other windows (show desktop, minimise all, minimise this one, system menu).
+/// Brian never presses them: it must not take a window of the user's away.
+pub fn hides_windows(keys: &str) -> bool {
+    let k = keys.to_lowercase().replace(' ', "");
+    let parts: Vec<&str> = k.split('+').collect();
+    let win = parts.iter().any(|p| matches!(*p, "win" | "windows" | "meta" | "super"));
+    (win && parts.iter().any(|p| matches!(*p, "d" | "m" | "down" | "home" | ","))) || (parts.contains(&"alt") && parts.contains(&"space"))
+}
+
+#[cfg(test)]
+mod hide_tests {
+    use super::hides_windows;
+    #[test]
+    fn keys_that_minimise_windows_are_refused() {
+        for k in ["win+d", "Win + M", "windows+down", "win+home", "alt+space"] {
+            assert!(hides_windows(k), "{k}");
+        }
+        for k in ["win", "win+r", "ctrl+c", "alt+tab", "win+e", "enter"] {
+            assert!(!hides_windows(k), "{k}");
+        }
+    }
+}

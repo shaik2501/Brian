@@ -1,0 +1,161 @@
+//! Checks made before a press or typing, as pure functions (tested without a desktop):
+//! what covers a control, a click that misses its control, a control that must only be pressed once, a done that
+//! follows a save which changed nothing, and typing when no text field has the focus.
+
+pub type Rect = (i32, i32, i32, i32);
+
+fn inside(r: Rect, x: i32, y: i32) -> bool {
+    x >= r.0 && x < r.2 && y >= r.1 && y < r.3
+}
+
+fn words(s: &str) -> Vec<String> {
+    s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect()
+}
+
+/// What Brian tells the model when something else is on top of the control it wanted to press.
+pub fn cover_text(target: &str, covering_name: &str, covering_type: &str) -> String {
+    let what = if covering_name.trim().is_empty() { format!("an unnamed {covering_type}") } else { format!("'{}' [{covering_type}]", covering_name.trim()) };
+    format!("not pressed: {what} is on top of '{target}' at that spot, so the press would not reach it. Deal with {what} first (close it, answer it or scroll it away), then press '{target}' again.")
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Redirect {
+    /// leave the click where it is
+    Keep,
+    /// click this listed control instead (index into the list)
+    To(usize),
+    /// several controls have that name: ask the model which
+    Ask(Vec<usize>),
+}
+
+/// A click by coordinates that names a control in the element list: when the point is outside the control's
+/// rectangle the control is clicked instead. `elems` = (rectangle, name). Names match whole words, case-blind.
+pub fn redirect(elems: &[(Rect, &str)], target: &str, x: i32, y: i32) -> Redirect {
+    let tw = words(target);
+    if tw.is_empty() {
+        return Redirect::Keep;
+    }
+    let named: Vec<usize> = elems
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| {
+            let nw = words(e.1);
+            !nw.is_empty() && nw.iter().map(|w| w.len()).sum::<usize>() >= 3 && nw.iter().all(|w| tw.contains(w))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if named.is_empty() || named.iter().any(|i| inside(elems[*i].0, x, y)) {
+        return Redirect::Keep;
+    }
+    // the point is on some other control that is itself named in the click's label: leave it
+    match named.len() {
+        1 => Redirect::To(named[0]),
+        _ => Redirect::Ask(named),
+    }
+}
+
+/// A button that sends, submits, buys, posts, deletes, saves or searches is pressed once by one action.
+pub fn press_once_only(name: &str) -> bool {
+    const ONCE: &[&str] = &[
+        "send", "submit", "buy", "pay", "order", "purchase", "checkout", "post", "publish", "share", "delete", "remove", "save", "apply", "confirm", "search", "go", "login", "log", "sign", "register", "subscribe", "download", "upload", "reply", "comment", "book", "place", "ok", "yes", "accept", "agree",
+    ];
+    let w = words(name);
+    w.len() <= 6 && w.iter().any(|x| ONCE.contains(&x.as_str()))
+}
+
+/// After a save / submit / send / apply / confirm press, done is not accepted while the screen showed no change.
+/// Returns the PROBLEM line, at most twice per job (`rounds_used`).
+pub fn done_after_unchanged_press(pressed: Option<&str>, rounds_used: u32) -> Option<String> {
+    let label = pressed?;
+    if rounds_used >= 2 {
+        return None;
+    }
+    Some(format!("PROBLEM (detected by Brian): you pressed '{label}' and the screen did not change, so it may not have worked. Look at the screenshot again: if the result is not visible, find out why (a field missing, another control, a message) and do something different before calling done."))
+}
+
+/// Control types (UIA ids) that never take typed text.
+const NOT_TEXT: &[i32] = &[50000, 50002, 50005, 50006, 50007, 50011, 50012, 50013, 50014, 50015, 50018, 50019, 50024];
+
+/// May text be typed with the focus here? `ctype` = the focused control's type, `browser` = the window is a browser,
+/// `writable` = its value pattern says it can be written (None = unknown). When nothing can be said, typing goes on.
+pub fn can_type_into(ctype: i32, browser: bool, writable: Option<bool>) -> bool {
+    if NOT_TEXT.contains(&ctype) {
+        return false;
+    }
+    // in a browser the focus on the page itself (Document) is the "no field clicked" case
+    if browser && ctype == 50030 {
+        return writable == Some(true);
+    }
+    if ctype == 50004 && writable == Some(false) {
+        return false;
+    }
+    true
+}
+
+pub fn typing_problem(ctype_name: &str, name: &str) -> String {
+    format!("not typed: no text field has the keyboard focus (it is on [{ctype_name}] '{}'). Click the field first, then type.", name.trim())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_covering_thing_is_named_for_the_model() {
+        let t = cover_text("Download report", "Subscribe to our newsletter", "Pane");
+        assert!(t.starts_with("not pressed:") && t.contains("'Subscribe to our newsletter' [Pane]") && t.contains("'Download report'"));
+        assert!(cover_text("Save", "", "Custom").contains("an unnamed Custom"));
+    }
+
+    #[test]
+    fn a_click_that_misses_its_control_goes_to_the_control() {
+        let e = [((10, 700, 110, 740), "Save log"), ((200, 700, 300, 740), "Clear log")];
+        // the point (67,780) is below the button: the named control is clicked instead
+        assert_eq!(redirect(&e, "Button \"Save log\"", 67, 780), Redirect::To(0));
+        // inside the rectangle: unchanged
+        assert_eq!(redirect(&e, "Save log button", 60, 720), Redirect::Keep);
+        // a label that names nothing in the list
+        assert_eq!(redirect(&e, "the page body", 67, 780), Redirect::Keep);
+        assert_eq!(redirect(&e, "", 67, 780), Redirect::Keep);
+    }
+
+    #[test]
+    fn two_controls_with_the_same_name_are_asked_about() {
+        let e = [((10, 100, 110, 140), "Save"), ((10, 600, 110, 640), "Save"), ((300, 100, 400, 140), "Cancel")];
+        assert_eq!(redirect(&e, "Save", 700, 700), Redirect::Ask(vec![0, 1]));
+        // the point is in one of them: that one is meant
+        assert_eq!(redirect(&e, "Save", 50, 620), Redirect::Keep);
+    }
+
+    #[test]
+    fn buttons_that_send_save_or_search_are_pressed_once() {
+        for n in ["Send", "Save log", "Submit order", "Search", "Delete", "Post", "Buy now", "Publish", "Apply changes", "Confirm"] {
+            assert!(press_once_only(n), "{n}");
+        }
+        for n in ["Next", "Show more", "Expand", "Menu", "Open settings", "Close"] {
+            assert!(!press_once_only(n), "{n}");
+        }
+    }
+
+    #[test]
+    fn done_after_a_press_that_changed_nothing_gets_one_problem_line_twice_at_most() {
+        assert!(done_after_unchanged_press(Some("save log"), 0).unwrap().starts_with("PROBLEM"));
+        assert!(done_after_unchanged_press(Some("save log"), 1).is_some());
+        assert!(done_after_unchanged_press(Some("save log"), 2).is_none());
+        // the screen changed (nothing pending): no objection and no model call
+        assert!(done_after_unchanged_press(None, 0).is_none());
+    }
+
+    #[test]
+    fn typing_needs_a_text_field_in_focus() {
+        assert!(can_type_into(50004, true, Some(true)), "an edit box");
+        assert!(!can_type_into(50030, true, None), "the page body in a browser");
+        assert!(can_type_into(50030, true, Some(true)), "an editable page area");
+        assert!(can_type_into(50030, false, None), "a document in an editor");
+        assert!(!can_type_into(50000, false, None), "a button");
+        assert!(!can_type_into(50002, true, None), "a check box");
+        assert!(!can_type_into(50004, false, Some(false)), "a read-only box");
+        assert!(can_type_into(50033, false, None), "unknown kinds are not blocked");
+        assert!(typing_problem("Button", "Search").contains("Click the field first"));
+    }
+}

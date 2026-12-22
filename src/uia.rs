@@ -821,3 +821,61 @@ pub fn toggle_of(e: &Elem) -> Option<bool> {
         if v == ToggleState_On { Some(true) } else if v == ToggleState_Off { Some(false) } else { None }
     }
 }
+
+/// Something other than a listed element (or its child or parent) is on top at the element's centre: what covers
+/// it, as the text for the model. UIA Invoke works even under a pop-up, so this runs before every press.
+pub fn cover_of(e: &Elem) -> Option<String> {
+    let a = auto().ok()?;
+    unsafe {
+        let top = a.ElementFromPoint(POINT { x: e.cx, y: e.cy }).ok()?;
+        let same = |x: &IUIAutomationElement, y: &IUIAutomationElement| a.CompareElements(x, y).map(|b| b.as_bool()).unwrap_or(false);
+        if same(&top, &e.el) {
+            return None;
+        }
+        let walker = a.ControlViewWalker().ok()?;
+        // the element on top is a child of the target
+        let mut cur = top.clone();
+        for _ in 0..12 {
+            match walker.GetParentElement(&cur) {
+                Ok(p) => {
+                    if same(&p, &e.el) {
+                        return None;
+                    }
+                    cur = p;
+                }
+                Err(_) => break,
+            }
+        }
+        // the element on top is a parent of the target (the page, a list, a group around it)
+        let mut cur = e.el.clone();
+        for _ in 0..30 {
+            match walker.GetParentElement(&cur) {
+                Ok(p) => {
+                    if same(&p, &top) {
+                        return None;
+                    }
+                    cur = p;
+                }
+                Err(_) => break,
+            }
+        }
+        let name = name_of(&top);
+        let ct = control_type_name(top.CurrentControlType().map(|c| c.0).unwrap_or(0));
+        Some(crate::clickguard::cover_text(&e.name, &name, &ct))
+    }
+}
+
+/// The focused element's value pattern says it can be written (Some(true)), is read-only (Some(false)), or has none (None).
+pub fn focused_value_writable() -> Option<bool> {
+    let a = auto().ok()?;
+    unsafe {
+        let el = a.GetFocusedElement().ok()?;
+        let p = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).ok()?;
+        p.CurrentIsReadOnly().ok().map(|b| !b.as_bool())
+    }
+}
+
+/// The control type's name ("Button", "Edit", ...) for messages.
+pub fn control_type_label(id: i32) -> String {
+    control_type_name(id)
+}

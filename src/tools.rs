@@ -91,7 +91,7 @@ pub enum Action {
     Remember { label: String, value: String },
     /// A short plan for a bigger job, or an update of it (steps finished, current step, replaced steps).
     Plan { steps: Vec<(String, String)>, done_steps: Vec<i64>, current: Option<i64> },
-    AskUser { question: String },
+    AskUser { question: String, choices: Vec<String> },
     /// Copy, move, rename, list or find files directly (no clicking in Explorer). The arguments are checked in code.
     Files { args: Value },
     /// exact text from a screen region (0-1000 coordinates); the whole screen when no region is given
@@ -127,7 +127,7 @@ impl Action {
             Action::Done { summary, .. } => format!("done: {summary}"),
             Action::Remember { .. } => "remember".to_string(),
             Action::Plan { steps, .. } => format!("plan ({} steps)", steps.len()),
-            Action::AskUser { question } => format!("ask: {question}"),
+            Action::AskUser { question, .. } => format!("ask: {question}"),
             Action::Mcp { name, .. } => format!("connector tool {name}"),
             Action::ReadText { .. } => "read text".to_string(),
             Action::PageRead => "read the web page".to_string(),
@@ -185,7 +185,7 @@ pub fn parse_call(name: &str, a: &Value) -> Result<Action, String> {
             done_steps: a["done_steps"].as_array().map(|v| v.iter().map(int).collect()).unwrap_or_default(),
             current: a.get("current").filter(|v| !v.is_null()).map(int),
         },
-        "ask_user" => Action::AskUser { question: s(&a["question"]) },
+        "ask_user" => Action::AskUser { question: s(&a["question"]), choices: a["choices"].as_array().map(|v| v.iter().map(s).filter(|c| !c.trim().is_empty()).take(12).collect()).unwrap_or_default() },
         "files" => Action::Files { args: a.clone() },
         "open_item" => Action::OpenItem { path: s(&a["path"]), settings: s(&a["settings"]) },
         "page_read" => Action::PageRead,
@@ -342,8 +342,8 @@ pub fn base_declarations() -> Value {
             ("current", p("INTEGER","1-based number of the step you are working on"))], vec![])},
         {"name": "done", "description": "The task is finished. Ends the run. Optional expect: a predictable end state that was NOT true before your actions in this reply (checked locally to skip an extra round). If a plan exists and steps are still open, name them in finished_steps with evidence (what on screen shows they are finished), or say why they are not needed in unfinished_reason. Never repeat an action just because done was not accepted.",
          "parameters": xy(vec![("summary", p("STRING", "what was done")), ("unfinished_reason", p("STRING", "only if plan steps are unfinished: why they are no longer needed")), ("finished_steps", json!({"type":"ARRAY","description":"1-based numbers of plan steps that are finished","items":{"type":"INTEGER"}})), ("evidence", p("STRING", "what on screen shows those steps are finished")), ("expect", json!({"type":"OBJECT","description":"proof of the result","properties":{"window_title_contains":p("STRING","foreground window title contains"),"tab_title_contains":p("STRING","active tab title contains"),"element_present":p("STRING","a UI element with this name is visible")}}))], vec!["summary"])},
-        {"name": "ask_user", "description": "Blocked or ambiguous: ask the user a question. Ends the run.",
-         "parameters": xy(vec![("question", p("STRING", "question for the user"))], vec!["question"])}
+        {"name": "ask_user", "description": "Blocked or ambiguous: ask the user a question and wait. The job goes on with their answer as this call's result. When the answer is one of a few options, list them in choices (never include Add, New or Create); the user can tap one, say it, or type it.",
+         "parameters": xy(vec![("question", p("STRING", "question for the user")), ("choices", json!({"type":"ARRAY","description":"the options to pick from, if the answer is one of them","items":{"type":"STRING"}}))], vec!["question"])}
     ]}])
 }
 

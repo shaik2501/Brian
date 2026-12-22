@@ -233,15 +233,35 @@ fn clean(text: &str, rms: f32) -> String {
     t
 }
 
+static HINT: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Words to listen for while a question with choices is open ("Ivy", "Ivan", "Nook"); empty clears it.
+pub fn set_hint(words: Vec<String>) {
+    *HINT.lock().unwrap() = words;
+}
+
+fn prompt_now() -> String {
+    let h = HINT.lock().unwrap();
+    if h.is_empty() {
+        PROMPT.to_string()
+    } else {
+        format!("{PROMPT}, {}", h.join(", "))
+    }
+}
+
 pub async fn transcribe(wav: &[u8], s: &Settings) -> Result<String> {
     let port = wait_ready().await?;
     let part = reqwest::multipart::Part::bytes(wav.to_vec()).file_name("audio.wav").mime_str("audio/wav")?;
-    let form = reqwest::multipart::Form::new()
+    let mut form = reqwest::multipart::Form::new()
         .part("file", part)
         .text("response_format", "json")
         .text("temperature", "0.0")
         .text("temperature_inc", "0.0")
         .text("language", if s.whisper_language.trim().is_empty() { "en".to_string() } else { s.whisper_language.trim().to_string() });
+    // the choices of an open question help Whisper tell "Ivy" from "Ivan"
+    if !HINT.lock().unwrap().is_empty() {
+        form = form.text("prompt", prompt_now());
+    }
     let resp = http().post(format!("http://127.0.0.1:{port}/inference")).multipart(form).send().await.map_err(|e| anyhow!("whisper request failed: {}", e.without_url()))?;
     let status = resp.status();
     let body = resp.text().await.map_err(|e| anyhow!("whisper response: {}", e.without_url()))?;

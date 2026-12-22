@@ -237,6 +237,10 @@ struct BrianApp {
     correction_mode: bool,
     corr_tx: std::sync::mpsc::Sender<Result<String, String>>,
     corr_rx: std::sync::mpsc::Receiver<Result<String, String>>,
+    /// what the user is typing as the answer to an open question
+    answer_text: String,
+    /// the open question already shown and spoken
+    asked: Option<String>,
     last_stop: Option<Instant>,
     answer_tx: std::sync::mpsc::Sender<Result<String, String>>,
     answer_rx: std::sync::mpsc::Receiver<Result<String, String>>,
@@ -349,6 +353,8 @@ impl BrianApp {
             correction_mode: false,
             corr_tx,
             corr_rx,
+            answer_text: String::new(),
+            asked: None,
             last_stop: None,
             answer_tx,
             answer_rx,
@@ -667,6 +673,55 @@ impl BrianApp {
                 ctx.request_repaint();
             })
             .ok();
+    }
+
+    /// A question the job is waiting on: show it, say it once, and show the choices as buttons.
+    fn question_tick(&mut self) {
+        let q = self.agent.open_question();
+        match (&q, &self.asked) {
+            (Some((text, _)), prev) if prev.as_deref() != Some(text.as_str()) => {
+                self.asked = Some(text.clone());
+                self.window_hidden = false;
+                self.reveal = true;
+                self.say(LineKind::Question, text);
+            }
+            (None, Some(_)) => {
+                self.asked = None;
+                self.answer_text.clear();
+            }
+            _ => {}
+        }
+    }
+
+    /// The open question with one button per choice and a box to type the answer. An answer is never a yes to a risky action.
+    fn question_panel(&mut self, ui: &mut egui::Ui) {
+        let Some((q, choices)) = self.agent.open_question() else { return };
+        ui.add_space(8.0);
+        ui.label(RichText::new(&q).size(15.0));
+        let mut picked: Option<String> = None;
+        ui.horizontal_wrapped(|ui| {
+            for c in &choices {
+                if view::button(ui, c, view::Btn::Secondary, None, true, None).clicked() {
+                    picked = Some(c.clone());
+                }
+            }
+        });
+        let mut typed = std::mem::take(&mut self.answer_text);
+        ui.horizontal(|ui| {
+            let r = ui.add(egui::TextEdit::singleline(&mut typed).hint_text("Type your answer").desired_width(260.0));
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let can = !typed.trim().is_empty();
+            if view::button(ui, "Send", view::Btn::Primary, None, can, None).clicked() || (enter && can) {
+                picked = Some(typed.trim().to_string());
+            }
+        });
+        if picked.is_some() {
+            typed.clear();
+        }
+        self.answer_text = typed;
+        if let Some(a) = picked {
+            self.agent.control(Control::Answer(a));
+        }
     }
 
     fn corrections_tick(&mut self) {
@@ -1251,7 +1306,10 @@ impl BrianApp {
         let phone_job = crate::remote::job_active();
         let confirm = self.confirm.as_ref().filter(|_| phone_job).map(|(id, d, _)| (*id, view::clip(d, 200), crate::remote::needs_typed_confirm(&self.confirm_kind)));
         let (busy, locked) = (self.busy, crate::remote::session_locked());
+        // the phone sees and answers a question only in a job it started itself
+        let question = if phone_job { self.agent.open_question() } else { None };
         let events = crate::remote::with(|s| {
+            s.live.question = question;
             s.live.busy = busy;
             s.live.locked = locked;
             s.live.steps = steps;
@@ -1286,6 +1344,11 @@ impl BrianApp {
                 crate::remote::RemoteEvent::Answer { id, allow } => {
                     if crate::remote::job_active() && self.confirm.as_ref().is_some_and(|(cid, _, _)| *cid == id) {
                         self.answer_permission(id, allow, false);
+                    }
+                }
+                crate::remote::RemoteEvent::Reply { text } => {
+                    if crate::remote::job_active() && self.agent.open_question().is_some() {
+                        self.agent.control(Control::Answer(text));
                     }
                 }
                 crate::remote::RemoteEvent::TurnOff => crate::remote::stop(),
@@ -1618,6 +1681,7 @@ impl BrianApp {
             ctx.request_repaint();
         }
         self.apply_acts(acts);
+        self.question_panel(ui);
     }
 
     fn compact_ui(&mut self, ui: &mut egui::Ui) {
@@ -1634,6 +1698,7 @@ impl BrianApp {
         if let Some(cf) = self.confirm_info(&hint) {
             view::permission_card(ui, &cf, &mut acts);
         }
+        self.question_panel(ui);
         if let Some(r) = self.log.iter().rev().find(|r| !matches!(r.kind, Kind::Latency)) {
             ui.add(egui::Label::new(RichText::new(&r.text).color(MUTED())).truncate());
         }
@@ -2081,6 +2146,7 @@ impl eframe::App for BrianApp {
             }
         }
         self.answers_tick();
+        self.question_tick();
         self.corrections_tick();
         self.overlay.set_reduce_motion(self.reduce_motion);
         self.bubble_tick(ctx);

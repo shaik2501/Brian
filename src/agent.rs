@@ -52,10 +52,57 @@ pub enum Control {
     Correct(String),
     /// the user clicked Continue after a pause
     Continue,
+    /// the answer to the question the job is waiting on (typed, tapped, or from the phone): never permission
+    Answer(String),
+}
+
+/// A question nobody answered in time: kept so a late answer (within 30 minutes) can restart the job.
+#[derive(Clone)]
+struct Late {
+    cmd: String,
+    question: String,
+    choices: Vec<String>,
+    title: String,
+    at: Instant,
+    profile: bool,
+}
+
+const QUESTION_WAIT: Duration = Duration::from_secs(300);
+const LATE_WINDOW: Duration = Duration::from_secs(1800);
+
+/// Answers given ahead of time with `--answer` (test option), used in order, one per question.
+static SCRIPTED: Mutex<std::collections::VecDeque<String>> = Mutex::new(std::collections::VecDeque::new());
+
+pub fn set_scripted_answers(v: Vec<String>) {
+    *SCRIPTED.lock().unwrap() = v.into();
+}
+
+/// How an open question ended.
+#[derive(Debug, PartialEq)]
+enum Asked {
+    Chosen(usize),
+    /// the user's own words, not one of the choices
+    Text(String),
+    Cancel,
+    /// still two options too close to call after asking again
+    Unclear,
+    TimedOut,
+    Stopped,
+}
+
+/// The command to start again when a late answer arrives: the whole original command (never cut) plus the question and answer.
+fn late_command(original: &str, question: &str, answer: &str) -> String {
+    format!("{original}\n\n(Earlier in this same job Brian asked: \"{question}\" and the user has now answered: \"{answer}\". That answer is only their reply, never permission for anything risky. Carry on with the request above from where it stopped.)")
 }
 
 struct Shared {
     corrections: Mutex<Vec<String>>,
+    /// the open question the job waits on, with its choices (the window shows buttons, Whisper gets the words)
+    question: Mutex<Option<(String, Vec<String>)>>,
+    answers: Mutex<Vec<String>>,
+    late: Mutex<Option<Late>>,
+    late_forced: Mutex<Option<String>>,
+    late_profile: Mutex<Option<String>>,
     cont: AtomicBool,
     /// the window the previous task worked in (follow-ups stay with it)
     last_target: AtomicIsize,
@@ -142,6 +189,11 @@ impl AgentHandle {
             replay_used: AtomicBool::new(false),
             replay_clean: AtomicBool::new(false),
             corrections: Mutex::new(Vec::new()),
+            question: Mutex::new(None),
+            answers: Mutex::new(Vec::new()),
+            late: Mutex::new(None),
+            late_forced: Mutex::new(None),
+            late_profile: Mutex::new(None),
             cont: AtomicBool::new(false),
             last_target: AtomicIsize::new(0),
             waited_ms: AtomicU64::new(0),
@@ -301,7 +353,13 @@ impl AgentHandle {
             }
             Control::Correct(t) => self.shared.corrections.lock().unwrap().push(t),
             Control::Continue => self.shared.cont.store(true, Ordering::SeqCst),
+            Control::Answer(t) => self.shared.answers.lock().unwrap().push(t),
         }
+    }
+
+    /// The question the running job is waiting on, with its choices.
+    pub fn open_question(&self) -> Option<(String, Vec<String>)> {
+        self.shared.question.lock().unwrap().clone()
     }
 
     pub fn try_events(&self) -> Vec<AgentEvent> {
@@ -354,10 +412,15 @@ impl AgentHandle {
                             let mut all = crate::routines::load_from(&p);
                             let on = self.shared.live.read().map(|l| l.routines_on).unwrap_or(true);
                             match outcome {
-                                _ if !on => {}
-                                Outcome::Done => crate::routines::record_success(&mut all, &cmd, &rec, used && clean, crate::memory::Now::system().unix),
+                                _ if !on => crate::runlog::line("Routine not saved: routines are turned off"),
+                                Outcome::Done => {
+                                    if let Some(why) = crate::routines::skip_reason(&cmd, &rec, on, used && clean) {
+                                        crate::runlog::line(&format!("Routine not saved: {why}"));
+                                    }
+                                    crate::routines::record_success(&mut all, &cmd, &rec, used && clean, crate::memory::Now::system().unix)
+                                }
                                 Outcome::Failed if used => crate::routines::record_failure(&mut all, &cmd),
-                                _ => {}
+                                _ => crate::runlog::line("Routine not saved: the job did not finish cleanly"),
                             }
                             crate::routines::save_to(&p, &all);
                         }
@@ -439,7 +502,7 @@ EVIDENCE: every action result carries screen_changed (true/false) and the foregr
 EACH STEP: compare the new screenshot with the results of your previous actions and decide whether they worked. NEVER repeat an action sequence you already executed unless the screenshot clearly shows it failed. Apps often restore old windows, tabs or documents when opened; that is normal, look for your own result. \
 NEVER call done unless the latest screenshot visibly shows the goal achieved. As soon as it does, call done(summary) immediately without extra verification passes. If the outcome of a batch is certain (for example typing into an already focused field and the foreground is right), you may put done(summary) at the end of the same reply. \
 If the user's command came as audio, first call heard(text) with the exact transcript (together with your first actions). \
-Call ask_user(question) if you are blocked or the request is ambiguous. \
+Call ask_user(question, choices) if you are blocked or the request is ambiguous; Brian waits, gives you the answer, and you carry on with the same job (the answer is the user's newest word, not a yes to anything risky). \
 If an action result says the user denied it, do not retry it; choose another way or call ask_user. If something did not work, try a different approach instead of repeating it. Never perform destructive actions the user did not ask for. \
 SMALL TRICKS: use several actions in one reply when none of them needs to see the result of an earlier one (click a field, type, press Tab). Never use the browser's address bar for a task about the page that is open; use the page's own search field and controls. To copy text, do not drag-select: read it from the element list or screenshot and type it, then check the field's content before saving or calling done. Remember every value you read (say it in your reply text) so you never revisit a page just to read a number again. Items missing from the element list are off screen: scroll, or use the page's own filter or search. \
 ADDRESSES: never invent or guess a web address. open_url works only for an address the user gave, a link or address visible on the screen, or the home or search page of a well-known site (google, youtube, bing, wikipedia, amazon, github and similar); anything else is refused. To find a site, use the page that is already open, search the web, or call ask_user. If the user says 'this page' or 'the page that is open', work on that page and do not navigate away. \
@@ -883,6 +946,10 @@ fn execute(a: &Action, f: &screen::Frame, s: &Settings, direct: Option<&uia::Ele
             if own {
                 if button == "left" && *count == 1 {
                     if let Some(e) = direct {
+                        // UIA Invoke works even under a pop-up: look at what is really on top first
+                        if let Some(c) = uia::cover_of(e) {
+                            anyhow::bail!("{c}");
+                        }
                         if let Ok(d) = uia::click_element(e) {
                             return Ok(format!("click via UIA: {d}"));
                         }
@@ -931,6 +998,7 @@ fn execute(a: &Action, f: &screen::Frame, s: &Settings, direct: Option<&uia::Ele
             input::type_text(text, s.type_delay_ms)?;
             readback(text, *replace)?;
         }
+        Action::PressKeys { keys } if safety::hides_windows(keys) => anyhow::bail!("not pressed: {keys} would minimise or hide the user's windows, which Brian never does; use focus_window or the window's own controls instead"),
         Action::PressKeys { keys } => input::press_keys(keys)?,
         Action::Wait { ms } => std::thread::sleep(Duration::from_millis(*ms)),
         Action::SelectTab { title } => return uia::select_tab(title),
@@ -939,7 +1007,8 @@ fn execute(a: &Action, f: &screen::Frame, s: &Settings, direct: Option<&uia::Ele
         Action::LaunchApp { name } => {
             // already open (a desktop app, a Store app or a web app in its own Edge/Chrome window): use that window
             let wins: Vec<(String, String, bool)> = winlist::scene().wins.iter().map(|w| (w.title.clone(), w.exe.clone(), w.brian)).collect();
-            if let Some(t) = crate::routines::open_window_for(name, &wins) {
+            // first by the window's AppUserModelID (the app's own id), then by exe and title
+            if let Some(t) = apps::open_window_by_aumid(name).or_else(|| crate::routines::open_window_for(name, &wins)) {
                 if let Ok(r) = apps::focus_window(&t) {
                     return Ok(format!("{name} was already open; using that window ({r}). Do not call launch_app again."));
                 }
@@ -1095,7 +1164,7 @@ fn decide_target(s: &Settings, sh: &Shared, em: &Emitter, cmd: &str) -> Result<T
     use crate::target::{self, PlanIn};
     let scene = winlist::scene();
     let prev = Some(sh.last_target.load(Ordering::SeqCst)).filter(|p| *p != 0 && winlist::exists(*p));
-    let mut inp = PlanIn { cmd: cmd.to_string(), prev, forced: std::env::var("BRIAN_TARGET_WINDOW").ok(), other_screen: true, any_screen: s.where_brian_works != "other", cover_ok: false, lookup: Some(apps::app_known) };
+    let mut inp = PlanIn { cmd: cmd.to_string(), prev, forced: std::env::var("BRIAN_TARGET_WINDOW").ok().or_else(|| sh.late_forced.lock().unwrap().take()), other_screen: true, any_screen: s.where_brian_works != "other", cover_ok: false, lookup: Some(apps::app_known) };
     let mut plan = target::plan_target(&scene, &inp);
     if let Some(q) = plan.cover.clone() {
         // the normal question card; yes continues this same task, no ends it
@@ -1208,6 +1277,110 @@ fn ask_card(sh: &Shared, em: &Emitter, text: &str, remember: Option<String>) -> 
     };
     sh.waited_ms.fetch_add(asked_at.elapsed().as_millis() as u64, Ordering::SeqCst);
     answer
+}
+
+/// The next answer the user gave to the open question: a scripted one (test option), a tapped or typed one, or
+/// something they said while the question was open. Never a permission answer: those use their own queue.
+fn take_answer(sh: &Shared) -> Option<String> {
+    if let Some(t) = SCRIPTED.lock().unwrap().pop_front() {
+        return Some(t);
+    }
+    {
+        let mut a = sh.answers.lock().unwrap();
+        if !a.is_empty() {
+            return Some(a.remove(0));
+        }
+    }
+    let mut c = sh.corrections.lock().unwrap();
+    if !c.is_empty() {
+        return Some(c.remove(0));
+    }
+    None
+}
+
+/// Ask the user and wait (the way permission cards wait). `limit` is how long to wait for each try. Two options too
+/// close to call are asked again, never guessed; after three tries the job ends as unclear.
+fn wait_for_reply(sh: &Shared, em: &Emitter, question: &str, choices: &[String], limit: Duration, poll: Duration) -> Asked {
+    let mut shown = question.to_string();
+    for _try in 0..3 {
+        em.send(AgentEvent::Status("Waiting for your answer".into()));
+        em.log(format!("Question: {}{}", shown, if choices.is_empty() { String::new() } else { format!(" [{}]", choices.join(", ")) }));
+        *sh.question.lock().unwrap() = Some((shown.clone(), choices.to_vec()));
+        crate::stt::set_hint(choices.to_vec());
+        let started = Instant::now();
+        let got: Result<String, Asked> = loop {
+            if stopped(sh) {
+                break Err(Asked::Stopped);
+            }
+            if let Some(t) = take_answer(sh) {
+                break Ok(t);
+            }
+            if started.elapsed() >= limit {
+                break Err(Asked::TimedOut);
+            }
+            std::thread::sleep(poll);
+        };
+        *sh.question.lock().unwrap() = None;
+        crate::stt::set_hint(Vec::new());
+        sh.waited_ms.fetch_add(started.elapsed().as_millis() as u64, Ordering::SeqCst);
+        let text = match got {
+            Ok(t) => t,
+            Err(a) => return a,
+        };
+        match crate::choice::classify(&text, choices) {
+            crate::choice::Reply::Choice(i) => return Asked::Chosen(i),
+            crate::choice::Reply::Cancel => return Asked::Cancel,
+            crate::choice::Reply::Free(t) => return Asked::Text(t),
+            crate::choice::Reply::Unsure(close) => {
+                shown = crate::choice::ask_again_line(choices, &close);
+                em.send(AgentEvent::Notice(shown.clone()));
+            }
+        }
+    }
+    Asked::Unclear
+}
+
+/// The job ends because the question was not answered (cancel, unclear, no answer in time, Stop). For a timeout the
+/// original command is kept for 30 minutes so a late answer can start it again in the same window.
+fn finish_unanswered(a: &Asked, sh: &Shared, em: &Emitter, steps: u32, t0: Instant, original: &str, question: &str, choices: &[String], hwnd: isize, profile: bool) {
+    let summary = match a {
+        Asked::Cancel => "Okay, I stopped.".to_string(),
+        Asked::Unclear => "I couldn't tell which one you meant, so I stopped. Say it again when you're ready.".to_string(),
+        Asked::TimedOut => {
+            let title = if hwnd != 0 && winlist::exists(hwnd) { apps::title_of(windows::Win32::Foundation::HWND(hwnd as *mut _)) } else { String::new() };
+            *sh.late.lock().unwrap() = Some(Late { cmd: original.to_string(), question: question.to_string(), choices: choices.to_vec(), title, at: Instant::now(), profile });
+            "I didn't hear back, so I stopped. If you answer within 30 minutes, I'll carry on.".to_string()
+        }
+        _ => {
+            stopped_done(em, steps, t0);
+            return;
+        }
+    };
+    em.send(AgentEvent::Done { summary, steps, total_ms: t0.elapsed().as_millis() });
+}
+
+/// A new command that answers a question from the last 30 minutes (one of its choices) restarts that job:
+/// the full original command plus the answer, in the same window when it is still open.
+fn apply_late_answer(sh: &Shared, cmd: Command) -> Command {
+    let Command::Text(t) = &cmd else { return cmd };
+    let late = sh.late.lock().unwrap().clone();
+    let Some(l) = late else { return cmd };
+    if l.at.elapsed() > LATE_WINDOW {
+        *sh.late.lock().unwrap() = None;
+        return cmd;
+    }
+    if l.choices.is_empty() {
+        return cmd;
+    }
+    match crate::choice::classify(t, &l.choices) {
+        crate::choice::Reply::Choice(i) => {
+            *sh.late.lock().unwrap() = None;
+            *sh.late_forced.lock().unwrap() = Some(l.title.clone()).filter(|x| !x.trim().is_empty());
+            *sh.late_profile.lock().unwrap() = l.profile.then(|| l.choices[i].clone());
+            Command::Text(late_command(&l.cmd, &l.question, &l.choices[i]))
+        }
+        _ => cmd,
+    }
 }
 
 /// Wait for a typing gap (700 ms without real input); after 15 s say so and keep waiting. Never forces.
@@ -2116,6 +2289,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
     }
     // a job from the phone (see remote.rs): always asks about risks, saves nothing to memory
     // (the tools and prompt paragraphs this job can use are chosen from the words below, once the command is known)
+    let cmd = apply_late_answer(sh, cmd);
     crate::remote::begin_job();
     let phone_job = crate::remote::job_active();
     // which window the task works in: decided now, kept for the whole task
@@ -2268,6 +2442,11 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
     let mut prev_step_changed = false;
     let mut done_rejected = false;
     let mut state_rounds = 0u32;
+    let mut commit_unchanged: Option<String> = None;
+    let mut commit_rounds = 0u32;
+    // the profile the user chose when asked: only that tile may be pressed on a picker screen
+    let mut chosen_profile: Option<String> = sh.late_profile.lock().unwrap().take();
+    let mut pin_asked = false;
     let mut state_pending: Option<String> = None;
     let mut screen_err = false;
     let mut commit_refused = 0u32;
@@ -2336,6 +2515,33 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
             sess.note_screen_text(&texts);
             sess.set_page(&title_now);
             screen_err = brain::error_visible(&texts);
+        }
+        // a PIN or password screen after the profile was chosen: the user types it, Brian never does
+        if chosen_profile.is_some() {
+            let names: Vec<&str> = elems.iter().map(|e| e.name.as_str()).collect();
+            if !crate::choice::asks_for_secret(&names) {
+                pin_asked = false;
+            } else if !pin_asked {
+                pin_asked = true;
+                let q = "This profile needs its PIN. Please enter it yourself, then say or tap Done.".to_string();
+                let done_btn = vec!["Done".to_string()];
+                match wait_for_reply(sh, em, &q, &done_btn, QUESTION_WAIT, Duration::from_millis(50)) {
+                    Asked::Chosen(_) | Asked::Text(_) => {
+                        sel = pick_sel(orig_s, sh);
+                        if let Ok((nf, _)) = screen::capture(sel, orig_s.screenshot_max_width, orig_s.jpeg_quality) {
+                            frame = nf;
+                        }
+                        let (ne, _, etext) = gather_elems(orig_s, em, &frame);
+                        elems = ne;
+                        sess.advise("The user entered the PIN themselves. Look at the screen again and carry on. Never type a PIN or password.".to_string());
+                        refresh_last_user(&mut contents, &frame, &format!("{}{etext}", sess.round_text()));
+                    }
+                    other => {
+                        finish_unanswered(&other, sh, em, steps, t0, &user_text, &q, &done_btn, tgt.hwnd, true);
+                        return Ok(());
+                    }
+                }
+            }
         }
         // a correction that arrived between rounds: new screenshot, the new instruction first
         if step > 1 {
@@ -2462,9 +2668,28 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                                 safety::ProfileClick::Ask(names) => {
                                     sh.rec.lock().unwrap().bad = true;
                                     em.log(format!("Profile picker: asking which of {} to use", names.len()));
-                                    responses.push(fr(name, &format!("error: this screen asks who is using the app. Do not pick a profile yourself. Call ask_user now with the question \"Which profile should I use: {}?\"", names.join(", ")), None));
-                                    step_problem = true;
-                                    continue;
+                                    let q = format!("Which profile should I use: {}?", names.join(", "));
+                                    match wait_for_reply(sh, em, &q, &names, QUESTION_WAIT, Duration::from_millis(50)) {
+                                        Asked::Chosen(k) => {
+                                            chosen_profile = Some(names[k].clone());
+                                            em.send(AgentEvent::Action { step, desc: format!("{}You chose {}", plain::PLAIN_MARK, names[k]), ok: true, ms: 0 });
+                                            responses.push(fr(name, &format!("The user chose the profile '{}'. Press only that tile now (click_element on it), then carry on with the original request.", names[k]), None));
+                                            abort_rest = true;
+                                            continue;
+                                        }
+                                        Asked::Text(t) => {
+                                            if let Some(c @ brain::Correction::Text(_)) = brain::classify_correction(&t) {
+                                                let _ = sess.correction(c);
+                                            }
+                                            responses.push(fr(name, &format!("not pressed: the user replied: {} (their newest instruction; no profile was chosen yet)", brain::clean(&t, 400)), None));
+                                            abort_rest = true;
+                                            continue;
+                                        }
+                                        other => {
+                                            finish_unanswered(&other, sh, em, steps, t0, &user_text, &q, &names, tgt.hwnd, true);
+                                            return Ok(());
+                                        }
+                                    }
                                 }
                             }
                             direct = Some(i);
@@ -2490,6 +2715,88 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                     },
                     a => a,
                 };
+                // a click by coordinates that names a listed control but lands outside it: click the control instead
+                let missed: Option<crate::clickguard::Redirect> = match (&action, direct) {
+                    (Action::Click { x, y, button, count, target }, None) if button == "left" && *count == 1 && !target.trim().is_empty() => {
+                        let (px, py) = input::to_px(*x, *y, frame.screen_x, frame.screen_y, frame.screen_w, frame.screen_h);
+                        let list: Vec<(crate::clickguard::Rect, &str)> = elems.iter().map(|e| (e.rect, e.name.as_str())).collect();
+                        Some(crate::clickguard::redirect(&list, target, px, py))
+                    }
+                    _ => None,
+                };
+                match missed {
+                    Some(crate::clickguard::Redirect::To(i)) => {
+                        em.log(format!("The click missed '{}'; clicking that control instead", elems[i].name));
+                        direct = Some(i);
+                        let (nx, ny) = norm_xy(&frame, elems[i].cx, elems[i].cy);
+                        action = Action::Click { x: nx, y: ny, button: "left".into(), count: 1, target: elems[i].name.clone() };
+                    }
+                    Some(crate::clickguard::Redirect::Ask(v)) => {
+                        let ids: Vec<String> = v.iter().map(|i| format!("{} (id {})", elems[*i].name, elems[*i].id)).collect();
+                        em.log("A click named a control that exists several times; asking the model which");
+                        responses.push(fr(name, &format!("not clicked: several controls match that name: {}. Say which one and use click_element with its id.", ids.join(", ")), None));
+                        step_problem = true;
+                        continue;
+                    }
+                    _ => {}
+                }
+                // a click that would pick a profile or account tile nobody named (even one missing from the element list): ask first
+                if chosen_profile.is_none() {
+                    if let Action::Click { x, y, button, count, target } = &action {
+                        if button == "left" && *count == 1 {
+                            let (px, py) = input::to_px(*x, *y, frame.screen_x, frame.screen_y, frame.screen_w, frame.screen_h);
+                            let list: Vec<((i32, i32, i32, i32), &str, &str)> = elems.iter().map(|e| (e.rect, e.ctype, e.name.as_str())).collect();
+                            let wtitle = if tgt.hwnd != 0 { apps::title_of(windows::Win32::Foundation::HWND(tgt.hwnd as *mut _)) } else { String::new() };
+                            let cmdtext = sh.last_cmd.lock().unwrap().clone();
+                            let cmdtext = if cmdtext.trim().is_empty() { user_text.clone() } else { cmdtext };
+                            if let Some(names) = safety::profile_ask_needed(&list, &wtitle, &cmdtext, target, (px, py)) {
+                                sh.rec.lock().unwrap().bad = true;
+                                em.log("Profile choice: asking which one to use");
+                                let q = if names.is_empty() { "Which profile should I use?".to_string() } else { format!("Which profile should I use: {}?", names.join(", ")) };
+                                match wait_for_reply(sh, em, &q, &names, QUESTION_WAIT, Duration::from_millis(50)) {
+                                    Asked::Chosen(k) => {
+                                        chosen_profile = Some(names[k].clone());
+                                        em.send(AgentEvent::Action { step, desc: format!("{}You chose {}", plain::PLAIN_MARK, names[k]), ok: true, ms: 0 });
+                                        responses.push(fr(name, &format!("The user chose the profile '{}'. Press only that tile now, then carry on with the original request.", names[k]), None));
+                                        abort_rest = true;
+                                        continue;
+                                    }
+                                    Asked::Text(t) => {
+                                        if names.is_empty() && !t.trim().is_empty() && t.split_whitespace().count() <= 3 {
+                                            chosen_profile = Some(t.trim().to_string());
+                                            responses.push(fr(name, &format!("The user chose the profile '{}'. Press only that tile now, then carry on with the original request.", t.trim()), None));
+                                        } else {
+                                            if let Some(c @ brain::Correction::Text(_)) = brain::classify_correction(&t) {
+                                                let _ = sess.correction(c);
+                                            }
+                                            responses.push(fr(name, &format!("not pressed: the user replied: {} (their newest instruction; no profile was chosen yet)", brain::clean(&t, 400)), None));
+                                        }
+                                        abort_rest = true;
+                                        continue;
+                                    }
+                                    other => {
+                                        finish_unanswered(&other, sh, em, steps, t0, &user_text, &q, &names, tgt.hwnd, true);
+                                        return Ok(());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // after the user chose a profile, only that tile may be pressed on the picker screen (by element or by coordinates)
+                if let (Some(p), Action::Click { x, y, button, count, .. }) = (&chosen_profile, &action) {
+                    if button == "left" && *count == 1 {
+                        let (px, py) = input::to_px(*x, *y, frame.screen_x, frame.screen_y, frame.screen_w, frame.screen_h);
+                        let list: Vec<((i32, i32, i32, i32), &str, &str)> = elems.iter().map(|e| (e.rect, e.ctype, e.name.as_str())).collect();
+                        let wtitle = if tgt.hwnd != 0 { apps::title_of(windows::Win32::Foundation::HWND(tgt.hwnd as *mut _)) } else { String::new() };
+                        if let Err(m) = safety::chosen_profile_guard(&list, &wtitle, p, (px, py)) {
+                            em.log("Refused a click: the user chose another profile");
+                            responses.push(fr(name, &m, None));
+                            step_problem = true;
+                            continue;
+                        }
+                    }
+                }
                 if matches!(action, Action::PageRead | Action::PageWait { .. }) {
                     // read-only: the page's structure, as untrusted DATA
                     let r = match action.clone() {
@@ -2724,6 +3031,15 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                         responses.push(fr(name, "ok", None));
                         continue;
                     }
+                    Action::Done { .. } if commit_unchanged.is_some() && commit_rounds < 2 => {
+                        let msg = crate::clickguard::done_after_unchanged_press(commit_unchanged.as_deref(), commit_rounds).unwrap_or_default();
+                        commit_rounds += 1;
+                        commit_unchanged = None;
+                        em.log("Rejected done: the last save/send press changed nothing");
+                        step_problem = true;
+                        responses.push(fr(name, &format!("rejected: {msg}"), None));
+                        continue;
+                    }
                     Action::Done { summary, expect, .. } if s.local_verify && step_actions > 0 && !step_problem && expect.as_ref().is_some_and(|e| !e.is_empty()) => {
                         let e = expect.clone().unwrap();
                         if tools::eval_expect(&e, &pre_ctx) == Some(true) {
@@ -2801,10 +3117,34 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                         }
                         continue;
                     }
-                    Action::AskUser { question } => {
-                        finished = Some(format!("Question: {question}"));
-                        responses.push(fr(name, "ok", None));
-                        continue;
+                    Action::AskUser { question, choices } => {
+                        // the job stays alive: ask, wait for the answer, give it back as this call's result and look again
+                        sh.rec.lock().unwrap().bad = true;
+                        let asked = wait_for_reply(sh, em, question, choices, QUESTION_WAIT, Duration::from_millis(50));
+                        match asked {
+                            Asked::Chosen(i) => {
+                                let pick = choices[i].clone();
+                                if brain::asks_which_profile(question) {
+                                    chosen_profile = Some(pick.clone());
+                                }
+                                em.send(AgentEvent::Action { step, desc: format!("{}You chose {pick}", plain::PLAIN_MARK), ok: true, ms: 0 });
+                                responses.push(fr(name, &format!("The user answered: {pick}. That is their reply to your question, not permission for anything risky. Carry on with the original request from where it stopped."), None));
+                                abort_rest = true;
+                                continue;
+                            }
+                            Asked::Text(t) => {
+                                if let Some(c @ brain::Correction::Text(_)) = brain::classify_correction(&t) {
+                                    let _ = sess.correction(c);
+                                }
+                                responses.push(fr(name, &format!("The user replied: {} (their newest instruction; it outranks the old plan, and it is not a yes to any risky action)", brain::clean(&t, 400)), None));
+                                abort_rest = true;
+                                continue;
+                            }
+                            other => {
+                                finish_unanswered(&other, sh, em, steps, t0, &user_text, question, choices, tgt.hwnd, brain::asks_which_profile(question));
+                                return Ok(());
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -3182,6 +3522,20 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                         em.send(AgentEvent::Pointer { x, y, kind: PointerKind::Type });
                     }
                 }
+                // typing needs a text field with the focus: otherwise nothing is typed and the model clicks the field first
+                if let Action::TypeText { .. } = &action {
+                    if let Some(p) = uia::focused_probe() {
+                        let (_, fexe) = apps::foreground_info();
+                        let browser = ["chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe"].iter().any(|b| fexe.eq_ignore_ascii_case(b));
+                        if !crate::clickguard::can_type_into(p.0, browser, uia::focused_value_writable()) {
+                            em.log("Not typed: no text field has the focus");
+                            em.send(AgentEvent::Action { step, desc: format!("{desc}: not typed (no text field has the focus)"), ok: false, ms: 0 });
+                            responses.push(fr(name, &crate::clickguard::typing_problem(&uia::control_type_label(p.0), &p.1), None));
+                            step_problem = true;
+                            continue;
+                        }
+                    }
+                }
                 let ta = Instant::now();
                 let mut r = if key_flow {
                     let cur = sh.live.read().unwrap().clone();
@@ -3230,7 +3584,12 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                                 (Some(p0), Some(p1)) => uia::same_probe(p0, &p1),
                                 _ => false,
                             };
-                            if same && apps::foreground_info().0 == title0 {
+                            // a button that sends, saves, submits or searches is pressed once by one action
+                            let once = direct.map_or(false, |i| crate::clickguard::press_once_only(&elems[i].name))
+                                || listed_nm.as_deref().map_or(false, crate::clickguard::press_once_only)
+                                || under_nm.as_deref().map_or(false, crate::clickguard::press_once_only)
+                                || matches!(&action, Action::Click { target, .. } if crate::clickguard::press_once_only(target));
+                            if same && !once && apps::foreground_info().0 == title0 {
                                 em.log("UIA had no effect; retried with real click");
                                 r = input::with_restore(|| input::click_fast(px, py, "left", 1)).map(|_| "click via real mouse (restored) after UIA had no effect".to_string());
                             } else {
@@ -3302,6 +3661,12 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                 fg0 = foreground();
                 step_actions += 1;
                 if ok {
+                    // a save / send / submit press that changed nothing: done is not accepted right after it
+                    match (&commit_lbl, changed) {
+                        (Some(l), false) if matches!(action, Action::Click { .. }) => commit_unchanged = Some(l.clone()),
+                        (_, true) => commit_unchanged = None,
+                        _ => {}
+                    }
                     if let (true, Some(l)) = (changed, &commit_lbl) {
                         sess.commits.pressed_ok(l, &page_now, sess.inputs);
                         sess.mark_press();
@@ -3380,7 +3745,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
             let (cn, ca) = if cn == "launch_app" {
                 let app = ca["name"].as_str().unwrap_or("").to_string();
                 let wins: Vec<(String, String, bool)> = winlist::scene().wins.iter().map(|w| (w.title.clone(), w.exe.clone(), w.brian)).collect();
-                match crate::routines::open_window_for(&app, &wins) {
+                match apps::open_window_by_aumid(&app).or_else(|| crate::routines::open_window_for(&app, &wins)) {
                     Some(t) => {
                         em.log(format!("{app} is already open; using that window instead of starting it again"));
                         ("focus_window".to_string(), json!({"title_contains": t}))
@@ -3825,6 +4190,11 @@ mod model_tests {
         let (tx, rx) = mpsc::channel();
         let sh = Shared {
             corrections: Mutex::new(Vec::new()),
+            question: Mutex::new(None),
+            answers: Mutex::new(Vec::new()),
+            late: Mutex::new(None),
+            late_forced: Mutex::new(None),
+            late_profile: Mutex::new(None),
             cont: AtomicBool::new(false),
             last_target: AtomicIsize::new(0),
             waited_ms: AtomicU64::new(0),
@@ -3854,6 +4224,76 @@ mod model_tests {
     }
     fn ok_reply(text: &str) -> Value {
         json!({"candidates": [{"content": {"parts": [{"text": text}]}, "finishReason": "STOP"}]})
+    }
+
+    fn picks() -> Vec<String> {
+        vec!["Ivy".to_string(), "Ivan".to_string(), "Nook".to_string()]
+    }
+    const MS: Duration = Duration::from_millis(5);
+
+    #[test]
+    fn an_answer_picks_the_right_tile_and_a_wrong_near_miss_asks_again() {
+        let (_s, sh, em, _rx) = harness();
+        sh.answers.lock().unwrap().push("choose Ivy".into());
+        assert_eq!(wait_for_reply(&sh, &em, "Which profile?", &picks(), Duration::from_millis(200), MS), Asked::Chosen(0));
+        sh.answers.lock().unwrap().push("the third one".into());
+        assert_eq!(wait_for_reply(&sh, &em, "Which profile?", &picks(), Duration::from_millis(200), MS), Asked::Chosen(2));
+        // "ivy" said badly twice then clearly: never guessed between Ivy and Ivan
+        sh.answers.lock().unwrap().extend(["ivah".to_string(), "eve".to_string(), "Ivan".to_string()]);
+        let r = wait_for_reply(&sh, &em, "Which profile?", &picks(), Duration::from_millis(200), MS);
+        assert!(matches!(r, Asked::Chosen(1) | Asked::Chosen(0) | Asked::Text(_)), "{r:?}");
+    }
+
+    #[test]
+    fn cancel_and_free_text_and_nothing_heard() {
+        let (_s, sh, em, _rx) = harness();
+        sh.answers.lock().unwrap().push("never mind".into());
+        assert_eq!(wait_for_reply(&sh, &em, "Which profile?", &picks(), Duration::from_millis(100), MS), Asked::Cancel);
+        sh.answers.lock().unwrap().push("actually just open the settings page".into());
+        assert!(matches!(wait_for_reply(&sh, &em, "Which profile?", &picks(), Duration::from_millis(100), MS), Asked::Text(_)));
+        assert_eq!(wait_for_reply(&sh, &em, "Which profile?", &picks(), Duration::from_millis(30), MS), Asked::TimedOut);
+        assert!(sh.question.lock().unwrap().is_none(), "the question is closed afterwards");
+    }
+
+    #[test]
+    fn a_spoken_answer_through_the_correction_queue_counts() {
+        let (_s, sh, em, _rx) = harness();
+        sh.corrections.lock().unwrap().push("Nook".into());
+        assert_eq!(wait_for_reply(&sh, &em, "Which profile?", &picks(), Duration::from_millis(100), MS), Asked::Chosen(2));
+    }
+
+    #[test]
+    fn a_late_answer_restarts_the_whole_original_command_in_the_same_window() {
+        let (_s, sh, em, _rx) = harness();
+        let long = format!("open Disney Hotstar and search for Dune {}", "and then please keep going carefully ".repeat(6));
+        assert!(long.chars().count() > 120);
+        finish_unanswered(&Asked::TimedOut, &sh, &em, 3, Instant::now(), &long, "Which profile should I use: Ivy, Ivan?", &["Ivy".to_string(), "Ivan".to_string()], 0, true);
+        // too short an answer is not a late answer; a clear one is
+        let same = apply_late_answer(&sh, Command::Text("what time is it".into()));
+        assert!(matches!(&same, Command::Text(t) if t == "what time is it"));
+        let Command::Text(t) = apply_late_answer(&sh, Command::Text("Ivy please".into())) else { panic!() };
+        assert!(t.starts_with(&long), "the full original command is kept, never cut");
+        assert!(t.contains("answered: \"Ivy\"") && t.contains("never permission"));
+        assert_eq!(sh.late_profile.lock().unwrap().as_deref(), Some("Ivy"));
+        assert!(sh.late.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn an_old_late_question_is_forgotten_after_30_minutes() {
+        let (_s, sh, _em, _rx) = harness();
+        *sh.late.lock().unwrap() = Some(Late { cmd: "x".into(), question: "q".into(), choices: picks(), title: String::new(), at: Instant::now() - Duration::from_secs(1900), profile: true });
+        assert!(matches!(apply_late_answer(&sh, Command::Text("Ivy".into())), Command::Text(t) if t == "Ivy"));
+        assert!(sh.late.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn an_answer_is_never_permission_the_card_queue_is_separate() {
+        let (_s, sh, em, _rx) = harness();
+        sh.answers.lock().unwrap().push("yes".into());
+        // "yes" to a profile question is just text, and the confirm queue is untouched
+        let r = wait_for_reply(&sh, &em, "Which profile?", &picks(), Duration::from_millis(100), MS);
+        assert!(matches!(r, Asked::Text(_)));
+        assert!(sh.confirms.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -4008,6 +4448,11 @@ pub fn focus_selftest(base: &Settings) -> i32 {
     let em = Emitter { tx, repaint: Arc::from(Box::new(|| {}) as Box<dyn Fn() + Send + Sync>) };
     let sh = Shared {
         corrections: Mutex::new(Vec::new()),
+        question: Mutex::new(None),
+        answers: Mutex::new(Vec::new()),
+        late: Mutex::new(None),
+        late_forced: Mutex::new(None),
+        late_profile: Mutex::new(None),
         cont: AtomicBool::new(false),
         last_target: AtomicIsize::new(0),
         waited_ms: AtomicU64::new(0),

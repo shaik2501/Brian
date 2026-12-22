@@ -1,0 +1,11 @@
+<!DOCTYPE html><html lang="en" data-task="profile-ask"><head><meta charset="utf-8"><title>PRACTICE - Streaming practice - Home</title><script src="common.js"></script></head><body>
+<h1>Streaming practice - Home (practice page)</h1>
+<p id="who"></p>
+<label for="q">Search titles</label>
+<input id="q" type="text" aria-label="Search titles">
+<button id="go">Search</button>
+<p id="status">No search yet.</p>
+<script>
+document.getElementById('who').textContent='Profile: '+(BP.get('profile')||'none');
+document.getElementById('go').onclick=function(){var v=document.getElementById('q').value;BP.act('search',{profile:BP.get('profile'),value:v});document.getElementById('status').textContent='Searched: '+v;};
+</script></body></html>

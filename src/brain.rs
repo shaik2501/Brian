@@ -1887,3 +1887,20 @@ mod runaway_tests {
         assert!(a.m.requests.len() < b.m.requests.len());
     }
 }
+
+/// Is this ask_user question the "which profile?" kind? (An answer to it picks a tile; nothing else may be pressed.)
+pub fn asks_which_profile(question: &str) -> bool {
+    let q = question.to_lowercase();
+    (q.contains("profile") || q.contains("who is watching") || q.contains("who's watching") || q.contains("who is using") || q.contains("who's using") || q.contains("which user") || q.contains("which account")) && q.contains("which") || q.contains("who")
+        && (q.contains("watching") || q.contains("using"))
+}
+
+#[cfg(test)]
+mod profile_question_tests {
+    #[test]
+    fn profile_questions_are_recognised() {
+        assert!(super::asks_which_profile("Which profile should I use: Ivy, Ivan, Nook?"));
+        assert!(super::asks_which_profile("Who's watching?"));
+        assert!(!super::asks_which_profile("Which file should I attach?"));
+    }
+}

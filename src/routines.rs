@@ -158,6 +158,26 @@ pub fn save_to(p: &std::path::Path, v: &[Routine]) {
 }
 
 /// A job succeeded: keep its steps (a replayed one counts as a success of the routine it used).
+/// Why a finished job leaves no routine (None = it will be saved). One line goes to the log so a missing routine is never a mystery.
+pub fn skip_reason(command: &str, rec: &Recorder, routines_on: bool, replayed: bool) -> Option<&'static str> {
+    if !routines_on {
+        return Some("routines are turned off");
+    }
+    if key_of(command).is_empty() {
+        return Some("the command has no usable words");
+    }
+    if replayed {
+        return None;
+    }
+    if rec.bad {
+        return Some("a step cannot be replayed safely (a click that matched no named control, an unreplayable tool, a secret, a failed step, or a question to the user)");
+    }
+    if rec.steps.is_empty() {
+        return Some("the job did no replayable step");
+    }
+    None
+}
+
 pub fn record_success(v: &mut Vec<Routine>, command: &str, rec: &Recorder, replayed: bool, now: i64) {
     let key = key_of(command);
     if key.is_empty() {
@@ -317,5 +337,20 @@ mod save_tests {
         record_success(&mut all, "press archive later", &r, false, 1);
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].steps.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod skip_tests {
+    use super::*;
+    #[test]
+    fn every_missing_routine_has_a_reason() {
+        let mut rec = Recorder::default();
+        assert!(skip_reason("click archive later", &rec, true, false).is_some(), "no step");
+        rec.add("click_element", &json!({}), Some(Ident { name: "Archive later".into(), ctype: "Button".into(), aid: String::new() }));
+        assert_eq!(skip_reason("click archive later", &rec, true, false), None);
+        assert!(skip_reason("click archive later", &rec, false, false).is_some());
+        rec.bad = true;
+        assert!(skip_reason("click archive later", &rec, true, false).unwrap().contains("cannot be replayed"));
     }
 }

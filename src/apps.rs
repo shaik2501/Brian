@@ -1051,7 +1051,11 @@ pub fn app_known(name: &str) -> bool {
         return false;
     }
     let l = l.trim_end_matches(".exe").to_string();
-    find_on_path(&l).is_some() || app_paths(&l).is_some() || start_menu_match(&l).is_some() || alias(&l).is_some()
+    if find_on_path(&l).is_some() || app_paths(&l).is_some() || start_menu_match(&l).is_some() || alias(&l).is_some() {
+        return true;
+    }
+    // the same matching launch_app uses for Store apps: the Start-apps list and the name table ("hotstar" = "Disney+")
+    match_app(name.trim(), &start_apps(false)).is_some()
 }
 
 /// A well-known Windows place named by the user ("downloads", "my documents folder", "the recycle bin", "this pc").
@@ -1085,4 +1089,62 @@ pub fn open_place(key: &str) -> Result<String> {
         }
     }
     Ok(format!("opened {key}"))
+}
+
+/// The AppUserModelID of a window (Store apps, and web apps installed through Edge or Chrome, have one).
+pub fn window_aumid(h: HWND) -> Option<String> {
+    use windows::core::GUID;
+    use windows::Win32::Foundation::PROPERTYKEY;
+    use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
+    // System.AppUserModel.ID
+    let key = PROPERTYKEY { fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3), pid: 5 };
+    unsafe {
+        let store: IPropertyStore = SHGetPropertyStoreForWindow(h).ok()?;
+        let v = store.GetValue(&key).ok()?;
+        let s = format!("{v}").trim().to_string();
+        if s.is_empty() { None } else { Some(s) }
+    }
+}
+
+/// Pure: the title of the window whose AppUserModelID is the app's id. `wins` = (title, aumid, is_brian).
+pub fn pick_by_aumid(app_id: &str, wins: &[(String, Option<String>, bool)]) -> Option<String> {
+    let id = app_id.trim().to_lowercase();
+    if id.is_empty() {
+        return None;
+    }
+    wins.iter().find(|(t, a, b)| !*b && !t.trim().is_empty() && a.as_deref().map_or(false, |a| a.trim().to_lowercase() == id)).map(|(t, _, _)| t.clone())
+}
+
+/// An app that is already open, found by its AppUserModelID against the id Get-StartApps gives for the name:
+/// covers a Store app whose window belongs to msedge.exe or another host and has a different title.
+pub fn open_window_by_aumid(name: &str) -> Option<String> {
+    let apps = start_apps(false);
+    let ((_, id), _) = match_app(name.trim(), &apps)?;
+    let wins: Vec<(String, Option<String>, bool)> = windows_list()
+        .into_iter()
+        .map(|(h, t)| {
+            let brian = exe_of(h).eq_ignore_ascii_case("brian.exe");
+            let a = if brian { None } else { window_aumid(h) };
+            (t, a, brian)
+        })
+        .collect();
+    pick_by_aumid(id, &wins)
+}
+
+#[cfg(test)]
+mod aumid_tests {
+    use super::*;
+    #[test]
+    fn a_web_app_window_is_found_by_its_app_id_not_its_exe_or_title() {
+        let wins = vec![
+            ("Inbox - Mail".to_string(), Some("microsoft.windowscommunicationsapps_8wekyb3d8bbwe!microsoft.windowslive.mail".to_string()), false),
+            ("JioHotstar".to_string(), Some("Microsoft.Edge.Hotstar_ABC!App".to_string()), false),
+            ("Brian".to_string(), Some("Microsoft.Edge.Hotstar_ABC!App".to_string()), true),
+        ];
+        assert_eq!(pick_by_aumid("microsoft.edge.hotstar_abc!app", &wins).as_deref(), Some("JioHotstar"));
+        assert_eq!(pick_by_aumid("something.else", &wins), None);
+        assert_eq!(pick_by_aumid("", &wins), None);
+        // Brian's own window never counts
+        assert_eq!(pick_by_aumid("Microsoft.Edge.Hotstar_ABC!App", &wins[2..]), None);
+    }
 }

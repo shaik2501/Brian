@@ -1894,9 +1894,9 @@ mod lookup_phrase_tests {
         let user = Win { id: 1, title: "Mail - Chrome".into(), exe: "C:\\Apps\\chrome.exe".into(), rect: (0, 0, 1920, 1040), brian: false, overlay: false, shell: false, minimized: false, maximized: true, z: 0, last_used: 1000 };
         let s = Scene { mons: vec![(0, 0, 1920, 1080), (-2560, 0, 0, 1440)], work: vec![], scales: vec![], installed: crate::winlist::installed_now(), playing: vec![], hosted: vec![], cursor: (900, 500), focus: Some(1), wins: vec![user] };
         let must_pass = [
-            "downloads", "my downloads", "the downloads folder", "documents", "my documents folder", "desktop", "pictures", "music", "videos", "recycle bin", "the recycle bin", "this pc", "file explorer", "mail", "email", "browser", "calendar", "clock", "notes", "store", "wifi settings", "bluetooth", "display settings", "control panel", "task manager", "terminal", "notepad", "calculator", "paint", "chrome", "edge", "word", "excel", "vs code", "youtube", "gmail", "whatsapp", "spotify", "prime video", "last file", "budget spreadsheet",
+            "downloads", "my downloads", "the downloads folder", "documents", "my documents folder", "desktop", "pictures", "music", "videos", "recycle bin", "the recycle bin", "this pc", "file explorer", "mail", "email", "browser", "calendar", "clock", "notes", "store", "wifi settings", "bluetooth", "display settings", "control panel", "task manager", "terminal", "notepad", "calculator", "paint", "chrome", "edge", "word", "excel", "vs code", "youtube", "gmail", "whatsapp", "spotify", "prime video", "hotstar", "disney hotstar", "last file", "budget spreadsheet",
         ];
-        let may_miss = ["hotstar", "disney hotstar", "flipkart", "zorbtastic"];
+        let may_miss = ["flipkart", "zorbtastic"];
         let missing = |p: &str| {
             let i = PlanIn { cmd: format!("open {p}"), other_screen: true, any_screen: true, lookup: Some(crate::apps::app_known), ..Default::default() };
             plan_target(&s, &i).not_found.is_some()

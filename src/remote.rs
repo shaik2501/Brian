@@ -222,6 +222,8 @@ pub enum RemoteEvent {
     Command { text: String, device: String },
     Stop,
     Answer { id: u64, allow: bool },
+    /// the phone's answer to an open question (only for a job the phone started)
+    Reply { text: String },
     TurnOff,
 }
 
@@ -232,6 +234,8 @@ pub struct Live {
     pub say: String,
     /// (id, what is asked, needs CONFIRM typed): only for a job the phone started
     pub confirm: Option<(u64, String, bool)>,
+    /// an open question and its choices: only for a job the phone started
+    pub question: Option<(String, Vec<String>)>,
     pub locked: bool,
     pub remote_job: Option<String>,
     /// a command was accepted and the laptop has not started it yet: no second one is taken
@@ -436,7 +440,8 @@ fn api(r: &Req, device: &str, now: Instant) -> Resp {
         ("GET", "/api/status") => with(|s| {
             let l = &s.live;
             j(200, json!({"busy": l.busy, "steps": l.steps, "say": l.say, "locked": l.locked, "device": device,
-                "confirm": l.confirm.as_ref().map(|(id, d, t)| json!({"id": id, "desc": d, "irreversible": t}))}))
+                "confirm": l.confirm.as_ref().map(|(id, d, t)| json!({"id": id, "desc": d, "irreversible": t})),
+                "question": l.question.as_ref().map(|(q, c)| json!({"text": q, "choices": c}))}))
         }),
         ("POST", "/api/command") => submit(v["text"].as_str().unwrap_or(""), device, now, None),
         ("POST", "/api/voice") => {
@@ -459,6 +464,17 @@ fn api(r: &Req, device: &str, now: Instant) -> Resp {
         }),
         ("POST", "/api/off") => with(|s| {
             s.events.push(RemoteEvent::TurnOff);
+            j(200, json!({"ok": true}))
+        }),
+        ("POST", "/api/reply") => with(|s| {
+            let t = v["text"].as_str().unwrap_or("").trim().to_string();
+            if t.is_empty() || t.chars().count() > 300 {
+                return j(400, json!({"error": "say or type a short answer"}));
+            }
+            if s.live.question.is_none() {
+                return j(409, json!({"error": "nothing is waiting"}));
+            }
+            s.events.push(RemoteEvent::Reply { text: t });
             j(200, json!({"ok": true}))
         }),
         ("POST", "/api/answer") => with(|s| {

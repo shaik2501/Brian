@@ -1,0 +1,194 @@
+//! Answers to Brian's open questions ("Which profile?", "Which file?"). Pure functions, tested without a desktop.
+//! An answer picks one of the offered choices, cancels the job, is too close to call (ask again, never guess), or is
+//! the user's own words, which go to the model as their newest instruction. An answer is never permission.
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Reply {
+    /// "cancel", "stop", "never mind": end the job
+    Cancel,
+    /// the index of the chosen option
+    Choice(usize),
+    /// two or more options fit about equally well: ask again
+    Unsure(Vec<usize>),
+    /// anything else: passed on as what the user said
+    Free(String),
+}
+
+const CANCEL: &[&str] = &["cancel", "stop", "never mind", "nevermind", "forget it", "abort", "quit", "leave it", "leave it alone", "no thanks", "stop it", "cancel it", "cancel that", "stop that"];
+const FILLER: &[&str] = &[
+    "choose", "pick", "select", "use", "the", "a", "an", "please", "i", "want", "go", "with", "for", "its", "it", "profile", "user", "account", "lets", "let", "take", "say", "would", "like", "to", "is", "as", "be", "me", "my", "um", "uh", "ok", "okay", "s",
+];
+
+/// Lower-case words; everything that is not a letter or digit separates words ("it's" becomes "it s").
+fn words(s: &str) -> Vec<String> {
+    s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect()
+}
+
+fn lev(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for i in 1..=a.len() {
+        let mut cur = vec![i; b.len() + 1];
+        for j in 1..=b.len() {
+            let cost = if a[i - 1] == b[j - 1] { 0 } else { 1 };
+            cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+/// 1.0 = the same, 0.0 = nothing in common.
+pub fn similarity(a: &str, b: &str) -> f32 {
+    let n = a.chars().count().max(b.chars().count());
+    if n == 0 {
+        return 1.0;
+    }
+    1.0 - lev(a, b) as f32 / n as f32
+}
+
+fn ordinal(core: &[String], n: usize) -> Option<usize> {
+    let named = [("first", 0usize), ("1st", 0), ("second", 1), ("2nd", 1), ("third", 2), ("3rd", 2), ("fourth", 3), ("4th", 3), ("fifth", 4), ("5th", 4)];
+    let extra = ["one", "number", "option", "choice", "item", "tile", "button", "please"];
+    let mut found: Option<usize> = None;
+    for w in core {
+        if let Some((_, i)) = named.iter().find(|(k, _)| k == w) {
+            found = Some(*i);
+        } else if w == "last" {
+            found = n.checked_sub(1);
+        } else if let Ok(d) = w.parse::<usize>() {
+            found = d.checked_sub(1);
+        } else if !extra.contains(&w.as_str()) {
+            return None;
+        }
+    }
+    found.filter(|i| *i < n)
+}
+
+/// What the user's answer means for these choices. With no choices the answer is free text (or a cancel).
+pub fn classify(text: &str, choices: &[String]) -> Reply {
+    let toks = words(text);
+    if toks.is_empty() {
+        return Reply::Free(text.trim().to_string());
+    }
+    let key = toks.join(" ");
+    let ctoks: Vec<Vec<String>> = choices.iter().map(|c| words(c)).collect();
+    if let Some(i) = ctoks.iter().position(|c| !c.is_empty() && c.join(" ") == key) {
+        return Reply::Choice(i);
+    }
+    if toks.len() <= 4 && CANCEL.iter().any(|c| key == *c || key.starts_with(&format!("{c} "))) {
+        return Reply::Cancel;
+    }
+    let core: Vec<String> = toks.iter().filter(|t| !FILLER.contains(&t.as_str())).cloned().collect();
+    if core.is_empty() {
+        return Reply::Free(text.trim().to_string());
+    }
+    if let Some(i) = ordinal(&core, choices.len()) {
+        return Reply::Choice(i);
+    }
+    // every word of a choice is among the words said
+    let mut hits: Vec<usize> = ctoks.iter().enumerate().filter(|(_, c)| !c.is_empty() && c.iter().all(|t| core.contains(t) || toks.contains(t))).map(|(i, _)| i).collect();
+    if hits.len() > 1 {
+        // "ivy nook" names the longer choice, not "ivy"
+        let longest = hits.iter().map(|i| ctoks[*i].len()).max().unwrap_or(0);
+        hits.retain(|i| ctoks[*i].len() == longest);
+    }
+    match hits.len() {
+        1 => return Reply::Choice(hits[0]),
+        n if n > 1 => return Reply::Unsure(hits),
+        _ => {}
+    }
+    // a short answer that sounds like a choice (speech recognition): it must be clearly closer to one than to the next
+    if core.len() <= 2 && !choices.is_empty() {
+        let q = core.join(" ");
+        let mut sims: Vec<(usize, f32)> = ctoks.iter().enumerate().map(|(i, c)| (i, similarity(&q, &c.join(" ")))).collect();
+        sims.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        if let Some((bi, best)) = sims.first().copied() {
+            if best >= 0.6 {
+                let second = sims.get(1).map(|s| s.1).unwrap_or(0.0);
+                if best - second >= 0.2 {
+                    return Reply::Choice(bi);
+                }
+                let close: Vec<usize> = sims.iter().filter(|s| best - s.1 < 0.2).map(|s| s.0).collect();
+                return Reply::Unsure(close);
+            }
+        }
+    }
+    Reply::Free(text.trim().to_string())
+}
+
+/// A screen element name that asks for a PIN or password: Brian never types it; the user does.
+pub fn asks_for_secret(names: &[&str]) -> bool {
+    names.iter().any(|n| {
+        let w = words(n);
+        w.iter().any(|x| matches!(x.as_str(), "pin" | "passcode" | "password" | "passwd"))
+    })
+}
+
+/// The question, spoken or shown, when two options are too close to call.
+pub fn ask_again_line(choices: &[String], close: &[usize]) -> String {
+    let names: Vec<&str> = close.iter().filter_map(|i| choices.get(*i)).map(|s| s.as_str()).collect();
+    format!("I wasn't sure which one you meant: {}. Please say or tap one.", names.join(" or "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn ch() -> Vec<String> {
+        ["Ivy", "Ivan", "Nook"].iter().map(|s| s.to_string()).collect()
+    }
+    #[test]
+    fn plain_and_chatty_answers_pick_the_choice() {
+        for (t, i) in [("Ivy", 0), ("ivy.", 0), ("choose Ivy", 0), ("Please select Ivan", 1), ("use the nook profile", 2), ("nook", 2), ("I want Ivan", 1)] {
+            assert_eq!(classify(t, &ch()), Reply::Choice(i), "{t}");
+        }
+    }
+    #[test]
+    fn ordinals_pick_by_position() {
+        assert_eq!(classify("the first one", &ch()), Reply::Choice(0));
+        assert_eq!(classify("second", &ch()), Reply::Choice(1));
+        assert_eq!(classify("number 3", &ch()), Reply::Choice(2));
+        assert_eq!(classify("the last one", &ch()), Reply::Choice(2));
+        assert_eq!(classify("fifth", &ch()), Reply::Free("fifth".into()), "there is no fifth");
+    }
+    #[test]
+    fn ivy_and_ivan_are_never_guessed() {
+        // a clear word is taken as said
+        assert_eq!(classify("Ivy", &ch()), Reply::Choice(0));
+        assert_eq!(classify("Ivan", &ch()), Reply::Choice(1));
+        // a garbled word that sits between the two is asked again
+        match classify("ivah", &ch()) {
+            Reply::Unsure(v) => assert!(v.contains(&0) && v.contains(&1), "{v:?}"),
+            r => panic!("{r:?}"),
+        }
+        // a near miss of exactly one choice is taken
+        assert_eq!(classify("nooke", &ch()), Reply::Choice(2));
+    }
+    #[test]
+    fn cancel_words_end_the_job_but_a_choice_named_like_one_wins() {
+        for t in ["cancel", "Stop", "never mind", "nevermind", "forget it", "cancel that"] {
+            assert_eq!(classify(t, &ch()), Reply::Cancel, "{t}");
+        }
+        assert_eq!(classify("stop", &["Stop".to_string(), "Go".to_string()]), Reply::Choice(0));
+    }
+    #[test]
+    fn other_words_go_to_the_model() {
+        assert_eq!(classify("actually search for Dune first", &ch()), Reply::Free("actually search for Dune first".into()));
+        assert_eq!(classify("whatever", &ch()), Reply::Free("whatever".into()));
+        assert_eq!(classify("the blue one on the left", &[]), Reply::Free("the blue one on the left".into()));
+        assert_eq!(classify("cancel", &[]), Reply::Cancel);
+    }
+    #[test]
+    fn the_longer_choice_wins_over_a_shorter_one_inside_it() {
+        let c = vec!["Ivy".to_string(), "Ivy Nook".to_string()];
+        assert_eq!(classify("choose ivy nook", &c), Reply::Choice(1));
+        assert_eq!(classify("ivy", &c), Reply::Choice(0));
+    }
+    #[test]
+    fn pin_and_password_screens_are_recognised() {
+        assert!(asks_for_secret(&["Enter your PIN to continue", "Back"]));
+        assert!(asks_for_secret(&["Profile password"]));
+        assert!(!asks_for_secret(&["Pinterest", "Spinning wheel", "Search"]));
+    }
+}

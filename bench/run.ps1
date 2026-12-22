@@ -222,7 +222,7 @@ function Invoke-BenchTask {
             & $pollTabs
             $sw.Restart()
             $o = Join-Path $work 'out.txt'; $e = Join-Path $work 'err.txt'
-            $brianArgs = '--text "' + $Task.Command + '"'
+            $brianArgs = '--text "' + $Task.Command + '"'; if ($Task.ContainsKey('Answers')) { foreach ($a in $Task.Answers) { $brianArgs += ' --answer "' + $a + '"' } }
             if ($UseWindowArg) { $brianArgs += ' --window "' + $Task.Window + '"' }
             $brian = Start-Process -FilePath $copy -ArgumentList $brianArgs -WorkingDirectory $work -WindowStyle Hidden -PassThru -RedirectStandardOutput $o -RedirectStandardError $e
             $lastPoll = 0
