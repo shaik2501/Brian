@@ -272,3 +272,82 @@ mod read_text_tests {
         assert!(too_little_text(&[]));
     }
 }
+
+/// Where Brian's pointer graphic is shown for a `type`. While the working window is in front: the focused field, else
+/// the last pointer place. While another window (the user's) has the focus: the field clicked last, else nowhere (the
+/// graphic stays where it is), so it is never drawn over the user's window.
+pub fn type_pointer(working_in_front: bool, focused: Option<(i32, i32)>, last_field: Option<(i32, i32)>, last_pt: Option<(i32, i32)>) -> Option<(i32, i32)> {
+    if working_in_front { focused.or(last_pt) } else { last_field }
+}
+
+#[cfg(test)]
+mod type_pointer_tests {
+    use super::type_pointer;
+    #[test]
+    fn pointer_never_goes_to_the_users_window() {
+        let film = Some((-1280, 718));
+        let field = Some((100, 200));
+        assert_eq!(type_pointer(false, film, field, Some((5, 5))), field);
+        assert_eq!(type_pointer(false, film, None, Some((5, 5))), None);
+        assert_eq!(type_pointer(true, field, None, Some((5, 5))), field);
+        assert_eq!(type_pointer(true, None, None, Some((5, 5))), Some((5, 5)));
+    }
+}
+
+/// A click aimed at a text field that did not go through: until it is cleared, text and field keys are not sent, because
+/// they would land in the field that had the caret before.
+#[derive(Default, Debug)]
+pub struct FieldGuard {
+    pending: Option<(String, String)>,
+}
+
+impl FieldGuard {
+    /// A click on text field `meant` is about to be tried; `last` is the field remembered so far.
+    pub fn click_aimed(&mut self, meant: &str, last: &str) {
+        let last = self.pending.as_ref().map(|p| p.1.clone()).unwrap_or_else(|| last.to_string());
+        self.pending = Some((meant.to_string(), last));
+    }
+    /// The click worked (or a Tab was sent): nothing is pending any more.
+    pub fn clear(&mut self) {
+        self.pending = None;
+    }
+    /// `focused` = the field that would receive the text. Some(message) = send nothing.
+    pub fn check(&mut self, focused: &str) -> Option<String> {
+        let (meant, last) = self.pending.clone()?;
+        if !meant.is_empty() && focused == meant {
+            self.pending = None;
+            return None;
+        }
+        let into = if focused.is_empty() { last } else { focused.to_string() };
+        let into = if into.is_empty() { "another field".to_string() } else { format!("'{into}'") };
+        Some(format!("not typed: the press on '{meant}' did not go through, so the text would have gone into {into}. Click '{meant}' again first."))
+    }
+}
+
+#[cfg(test)]
+mod field_guard_tests {
+    use super::FieldGuard;
+    #[test]
+    fn refused_click_then_type_sends_nothing_in_both_focus_cases() {
+        for focused in ["Shelf code", ""] {
+            let mut g = FieldGuard::default();
+            g.click_aimed("Year", "Shelf code");
+            let m = g.check(if focused.is_empty() { "Shelf code" } else { focused }).unwrap();
+            assert!(m.contains("'Year'") && m.contains("'Shelf code'"), "{m}");
+        }
+    }
+    #[test]
+    fn a_good_click_or_a_tab_or_the_right_field_clears_it() {
+        let mut g = FieldGuard::default();
+        g.click_aimed("Year", "Shelf code");
+        g.clear(); // the click on a text field worked
+        assert_eq!(g.check("Year"), None);
+        g.click_aimed("Year", "Shelf code");
+        g.clear(); // a Tab was sent
+        assert_eq!(g.check("Shelf code"), None);
+        let mut h = FieldGuard::default();
+        h.click_aimed("Year", "Shelf code");
+        assert_eq!(h.check("Year"), None); // failed click, but the right field has the focus
+        assert_eq!(h.check("Shelf code"), None); // and it stays cleared
+    }
+}

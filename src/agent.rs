@@ -283,6 +283,7 @@ impl AgentHandle {
                     // who has the focus now: it goes back there when the task ends, fails or is stopped
                     let home = winlist::root(apps::fg().0 as isize);
                     let home_is_brian = apps::exe_of(apps::fg()).eq_ignore_ascii_case("brian.exe");
+                    with_field_guard(|g| g.clear());
                     focus_begin(if home_is_brian { 0 } else { home });
                     sh.fixed_mon.store(false, Ordering::SeqCst);
                     sh.confirms.lock().unwrap().clear();
@@ -1063,6 +1064,27 @@ struct SendEl(String, windows::Win32::UI::Accessibility::IUIAutomationElement);
 // used only on the agent thread
 unsafe impl Send for SendEl {}
 static LAST_EDIT: Mutex<Option<SendEl>> = Mutex::new(None);
+/// A click aimed at a text field that has not gone through yet (see `clickguard::FieldGuard`).
+static FIELD_GUARD: Mutex<Option<crate::clickguard::FieldGuard>> = Mutex::new(None);
+
+fn with_field_guard<T>(f: impl FnOnce(&mut crate::clickguard::FieldGuard) -> T) -> T {
+    let mut g = FIELD_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    f(g.get_or_insert_with(Default::default))
+}
+
+fn last_edit_name() -> String {
+    LAST_EDIT.lock().unwrap().as_ref().map(|s| s.0.clone()).unwrap_or_default()
+}
+
+/// A click on a listed text field is about to be tried: until it works, text and field keys are held back.
+fn note_field_click(action: &Action, direct: Option<usize>, elems: &[uia::Elem]) {
+    if let (Action::Click { .. }, Some(i)) = (action, direct) {
+        if matches!(elems[i].ctype, "Edit" | "ComboBox") {
+            let last = last_edit_name();
+            with_field_guard(|g| g.click_aimed(&elems[i].name, &last));
+        }
+    }
+}
 /// Windows scene from before a launch, open or focus action
 static PRE_SCENE: Mutex<Option<crate::target::Scene>> = Mutex::new(None);
 
@@ -2900,6 +2922,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                     }
                     _ => {}
                 }
+                note_field_click(&action, direct, &elems);
                 // a click that would pick a profile or account tile nobody named (even one missing from the element list): ask first
                 if chosen_profile.is_none() {
                     if let Action::Click { x, y, button, count, target } = &action {
@@ -3719,7 +3742,8 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                     }
                     last_pt = Some(end);
                 } else if matches!(action, Action::TypeText { .. }) {
-                    if let Some((x, y)) = uia::focused_center().or(last_pt) {
+                    let in_front = tgt.hwnd == 0 || winlist::root(apps::fg().0 as isize) == tgt.hwnd;
+                    if let Some((x, y)) = crate::clickguard::type_pointer(in_front, if in_front { uia::focused_center() } else { None }, if in_front { None } else { last_field_point() }, last_pt) {
                         em.send(AgentEvent::Pointer { x, y, kind: PointerKind::Type });
                     }
                 }
@@ -3738,6 +3762,18 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                             step_problem = true;
                             continue;
                         }
+                    }
+                }
+                // text and field keys are held back after a refused click on a text field (they would go into the old field)
+                if matches!(&action, Action::TypeText { .. }) || matches!(&action, Action::PressKeys { keys } if crate::clickguard::field_key(keys)) {
+                    let in_front = tgt.hwnd == 0 || winlist::root(apps::fg().0 as isize) == tgt.hwnd;
+                    let field = if in_front { uia::focused_probe().map(|p| p.1).unwrap_or_default() } else { last_edit_name() };
+                    if let Some(msg) = with_field_guard(|g| g.check(&field)) {
+                        em.log("Not typed: the click on the text field did not go through");
+                        em.send(AgentEvent::Action { step, desc: format!("{desc}: not sent (the click on the field did not go through)"), ok: false, ms: 0 });
+                        responses.push(fr(name, &msg, None));
+                        step_problem = true;
+                        continue;
                     }
                 }
                 let pre_toggle = direct.and_then(|i| uia::toggle_of(&elems[i]));
@@ -3815,6 +3851,13 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                 sess.note_action();
                 step_keys.push(short(&desc));
                 let ok = r.is_ok();
+                if ok {
+                    let tab = matches!(&action, Action::PressKeys { keys } if keys.trim().eq_ignore_ascii_case("tab"));
+                    let field_click = matches!((&action, direct), (Action::Click { .. }, Some(i)) if matches!(elems[i].ctype, "Edit" | "ComboBox"));
+                    if tab || field_click {
+                        with_field_guard(|g| g.clear());
+                    }
+                }
                 if let Action::TypeText { text, .. } = &action {
                     sess.note_type(text, ok);
                 }
