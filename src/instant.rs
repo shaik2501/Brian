@@ -15,6 +15,29 @@ pub enum Intent {
     Keys { keys: &'static str, label: &'static str },
     /// a Windows Settings page by name ("open the display settings"): opened through its ms-settings address, never by keys
     Settings(String),
+    /// a well-known place ("open downloads", "open the recycle bin"): File Explorer opens it, no model call
+    Place(String),
+}
+
+/// "open downloads", "open my documents folder", "recycle bin", "this pc".
+pub fn place_request(s: &str) -> Option<String> {
+    let l = s.trim().trim_end_matches(['.', '!', '?']).to_lowercase();
+    let mut r = l.as_str();
+    for pre in ["please ", "can you ", "could you "] {
+        r = r.strip_prefix(pre).unwrap_or(r);
+    }
+    let mut had_verb = false;
+    for pre in ["open up ", "open ", "show me ", "show ", "go to ", "take me to ", "bring up "] {
+        if let Some(x) = r.strip_prefix(pre) {
+            r = x;
+            had_verb = true;
+            break;
+        }
+    }
+    if !had_verb {
+        return None;
+    }
+    crate::apps::place_target(r).map(|k| k.to_string())
 }
 
 /// "open the display settings", "show bluetooth settings", "go to sound settings", "display settings".
@@ -45,10 +68,11 @@ impl Intent {
             Intent::Scroll { down } => format!("scroll {}", if *down { "down" } else { "up" }),
             Intent::Keys { label, .. } => label.to_string(),
             Intent::Settings(p) => format!("open {p} settings"),
+            Intent::Place(p) => format!("open {p}"),
         }
     }
     fn is_open_or_search(&self) -> bool {
-        matches!(self, Intent::OpenApp(_) | Intent::OpenSite { .. } | Intent::Search { .. } | Intent::Settings(_))
+        matches!(self, Intent::OpenApp(_) | Intent::OpenSite { .. } | Intent::Search { .. } | Intent::Settings(_) | Intent::Place(_))
     }
 }
 
@@ -242,6 +266,9 @@ fn parse_whole(s: &str) -> Option<Intent> {
 
     if let Some(p) = settings_request(s) {
         return Some(Intent::Settings(p));
+    }
+    if let Some(p) = place_request(s) {
+        return Some(Intent::Place(p));
     }
     // search forms
     // "search youtube for Q", "search on youtube for Q"
@@ -474,6 +501,7 @@ pub fn execute(it: &Intent, stopped: &dyn Fn() -> bool, pointer: &dyn Fn(i32, i3
             }
         }
         Intent::Settings(page) => crate::apps::open_item(None, Some(page)).map(|_| format!("opened the {page} settings")).map_err(e),
+        Intent::Place(p) => crate::apps::open_place(p).map_err(e),
         Intent::Keys { keys, label } => {
             let media = keys.starts_with("volume") || *keys == "playpause";
             if !media {
@@ -624,5 +652,19 @@ mod tests {
     fn urls() {
         assert_eq!(search_url("youtube", "a b&c"), "https://www.youtube.com/results?search_query=a+b%26c");
         assert_eq!(search_url("google", "x"), "https://www.google.com/search?q=x");
+    }
+}
+
+#[cfg(test)]
+mod place_tests {
+    use super::*;
+    #[test]
+    fn known_places_open_without_the_model() {
+        for (s, k) in [("open downloads", "downloads"), ("Open my downloads folder.", "downloads"), ("open the recycle bin", "recycle bin"), ("open this pc", "this pc"), ("show documents", "documents"), ("please open desktop", "desktop")] {
+            assert_eq!(place_request(s).as_deref(), Some(k), "{s}");
+            assert_eq!(parse(s).map(|p| p.intent), Some(Intent::Place(k.into())), "{s}");
+        }
+        assert_eq!(place_request("downloads"), None);
+        assert_eq!(place_request("open the first download link"), None);
     }
 }

@@ -93,7 +93,12 @@ pub fn scene() -> Scene {
     let fg = root(apps::fg().0 as isize);
     let focus = wins.iter().find(|w| w.id == fg && !w.brian).map(|w| w.id).or_else(|| apps::last_external().map(|h| root(h.0 as isize)));
     let playing = if mons.len() >= 2 { crate::playing::playing_apps() } else { Vec::new() };
-    Scene { wins, mons, cursor: (p.x, p.y), focus, work, scales, installed: installed_apps(), playing }
+    let hosted: Vec<(isize, String)> = if playing.is_empty() {
+        Vec::new()
+    } else {
+        wins.iter().filter(|w| w.exe.to_lowercase().ends_with("applicationframehost.exe")).filter_map(|w| crate::playing::hosted_exe(w.id).map(|e| (w.id, e))).collect()
+    };
+    Scene { wins, mons, cursor: (p.x, p.y), focus, work, scales, installed: installed_apps(), playing, hosted }
 }
 
 static INSTALLED: std::sync::OnceLock<std::sync::Arc<std::sync::Mutex<Vec<String>>>> = std::sync::OnceLock::new();
@@ -117,6 +122,15 @@ pub fn preload_installed() {
         v.dedup();
         *cell.lock().unwrap() = v;
     });
+}
+
+/// The installed-app names, loaded now (tests and tools; the app uses the background load).
+pub fn installed_now() -> Vec<String> {
+    let mut v = start_menu_names();
+    v.append(&mut packaged_app_names());
+    v.sort();
+    v.dedup();
+    v
 }
 
 fn installed_apps() -> Vec<String> {

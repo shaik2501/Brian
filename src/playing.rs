@@ -58,3 +58,87 @@ fn exe_stem(pid: u32) -> Option<String> {
         if name.is_empty() { None } else { Some(name) }
     }
 }
+
+/// The real app behind a Store-app frame window (ApplicationFrameHost): the process of its child CoreWindow, as an
+/// exe stem. None for a window that is not a frame or whose app cannot be found. Read only.
+pub fn hosted_exe(hwnd: isize) -> Option<String> {
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{EnumChildWindows, GetClassNameW, GetWindowThreadProcessId};
+    unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL {
+        let out = unsafe { &mut *(lp.0 as *mut Option<u32>) };
+        let mut buf = [0u16; 64];
+        let n = unsafe { GetClassNameW(h, &mut buf) } as usize;
+        if String::from_utf16_lossy(&buf[..n.min(64)]) == "Windows.UI.Core.CoreWindow" {
+            let mut pid = 0u32;
+            unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+            if pid != 0 {
+                *out = Some(pid);
+                return BOOL(0);
+            }
+        }
+        BOOL(1)
+    }
+    let mut pid: Option<u32> = None;
+    unsafe {
+        let _ = EnumChildWindows(Some(HWND(hwnd as *mut _)), Some(cb), LPARAM(&mut pid as *mut Option<u32> as isize));
+    }
+    exe_stem(pid?)
+}
+
+/// Is this window's app one of the playing ones? `hosted` is the real app behind each frame window; a frame
+/// window whose app is unknown counts as playing when some playing app has no window of its own.
+pub fn window_is_playing(stem: &str, id: isize, hosted: &[(isize, String)], playing: &[String], other_stems: &[String]) -> bool {
+    if playing.is_empty() {
+        return false;
+    }
+    if stem == "applicationframehost" {
+        return match hosted.iter().find(|(h, _)| *h == id) {
+            Some((_, real)) => playing.iter().any(|p| p == real),
+            None => playing.iter().any(|p| !other_stems.iter().any(|o| o == p)),
+        };
+    }
+    !stem.is_empty() && playing.iter().any(|p| p == stem)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn v(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+    #[test]
+    fn a_frame_window_matches_through_its_real_app() {
+        let hosted = vec![(7isize, "microsoft.media.player".to_string()), (8, "calculatorapp".to_string())];
+        let playing = v(&["microsoft.media.player"]);
+        assert!(window_is_playing("applicationframehost", 7, &hosted, &playing, &v(&["chrome"])));
+        assert!(!window_is_playing("applicationframehost", 8, &hosted, &playing, &v(&["chrome"])), "another Store app stays silent");
+    }
+    #[test]
+    fn an_unknown_frame_is_protected_when_a_store_app_plays() {
+        let playing = v(&["microsoft.media.player"]);
+        assert!(window_is_playing("applicationframehost", 9, &[], &playing, &v(&["chrome"])));
+        // the sound belongs to a visible app of its own: the frame is not blamed
+        assert!(!window_is_playing("applicationframehost", 9, &[], &v(&["chrome"]), &v(&["chrome"])));
+        assert!(!window_is_playing("applicationframehost", 9, &[], &[], &[]));
+    }
+    #[test]
+    fn plain_windows_match_by_exe() {
+        assert!(window_is_playing("vlc", 1, &[], &v(&["vlc"]), &v(&["vlc"])));
+        assert!(!window_is_playing("code", 1, &[], &v(&["vlc"]), &v(&["vlc"])));
+    }
+    /// Read only: lists the Store frame windows that are open now with the app behind each. Run with
+    /// `cargo test hosted_probe -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn hosted_probe() {
+        let s = crate::winlist::scene();
+        println!("playing: {:?}", s.playing);
+        for w in &s.wins {
+            println!("win '{}' exe={} frame_app={:?}", w.title.chars().take(40).collect::<String>(), w.exe.rsplit('\\').next().unwrap_or(""), hosted_exe(w.id));
+        }
+        for w in s.wins.iter().filter(|w| w.exe.to_lowercase().ends_with("applicationframehost.exe")) {
+            println!("frame '{}' -> {:?} protected={}", w.title, hosted_exe(w.id), crate::target::is_playing(&s, w));
+        }
+    }
+}

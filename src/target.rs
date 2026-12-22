@@ -57,6 +57,8 @@ pub struct Scene {
     pub installed: Vec<String>,
     /// apps (exe stems) making sound right now: their windows are being watched or listened to
     pub playing: Vec<String>,
+    /// the real app (exe stem) behind each Store-app frame window, by window id
+    pub hosted: Vec<(isize, String)>,
 }
 
 pub type Rect = (i32, i32, i32, i32);
@@ -337,8 +339,12 @@ pub fn protected(scene: &Scene) -> Vec<isize> {
 
 /// The window's app is making sound right now.
 pub fn is_playing(scene: &Scene, w: &Win) -> bool {
-    let a = w.app();
-    !a.is_empty() && scene.playing.iter().any(|p| *p == a)
+    if scene.playing.is_empty() {
+        return false;
+    }
+    let stem = w.exe.to_lowercase().rsplit(['\\', '/']).next().unwrap_or("").trim_end_matches(".exe").to_string();
+    let others: Vec<String> = scene.wins.iter().map(|x| x.exe.to_lowercase().rsplit(['\\', '/']).next().unwrap_or("").trim_end_matches(".exe").to_string()).filter(|s| s != "applicationframehost").collect();
+    crate::playing::window_is_playing(&stem, w.id, &scene.hosted, &scene.playing, &others)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -594,7 +600,7 @@ mod tests {
             cursor: (500, 500),
             focus: None,
             work: vec![],
-            scales: vec![], installed: vec![], playing: vec![],
+            scales: vec![], installed: vec![], playing: vec![], hosted: vec![],
             wins: vec![
                 w(1, "chrome", (100, 100, 1500, 900), 1, 50),   // main monitor, under the cursor
                 w(2, "chrome", (-1800, 100, -200, 900), 2, 90), // left monitor, used more recently
@@ -775,7 +781,7 @@ mod placement_tests {
             cursor: (900, 500),
             focus: Some(1),
             work: vec![],
-            scales: vec![], installed: vec![], playing: vec![],
+            scales: vec![], installed: vec![], playing: vec![], hosted: vec![],
             wins: vec![win(1, "outlook", (100, 100, 1800, 1000), 0, 100)], // the mail the user is writing
         }
     }
@@ -1012,6 +1018,9 @@ fn opens_unknown(cmd: &str, user_title: &str) -> bool {
     if !matches!(first.to_lowercase().as_str(), "open" | "launch" | "start" | "run") {
         return false;
     }
+    if crate::apps::place_target(&words[1..].iter().take_while(|x| !matches!(x.to_lowercase().as_str(), "and" | "then")).cloned().collect::<Vec<_>>().join(" ")).is_some() {
+        return false;
+    }
     let rest: Vec<&String> = words[1..].iter().take_while(|x| !matches!(x.to_lowercase().as_str(), "and" | "then" | "to" | "in" | "on" | "for" | "with" | "so")).collect();
     let Some(f) = rest.first() else { return false };
     if rest.len() > 3 {
@@ -1176,6 +1185,8 @@ pub struct TargetPlan {
     pub ask: Option<String>,
     /// a yes/no question to put on the normal question card; call again with `cover_ok` after yes
     pub cover: Option<String>,
+    /// "open X" where X is no app on this PC: ask whether to open it in the browser (the app's name)
+    pub not_found: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1207,6 +1218,14 @@ pub fn open_name(cmd: &str) -> Option<String> {
     }
     let name = rest.join(" ").trim_matches(|c: char| !c.is_alphanumeric()).to_string();
     let l = name.to_lowercase();
+    // known Windows places and Settings pages open straight away; ordinary words (file, page, mail ...) mean the
+    // name is not an app's: when in doubt the job goes on as before
+    const ORDINARY: &[&str] = &[
+        "folder", "folders", "file", "files", "page", "pages", "site", "sites", "website", "tab", "tabs", "window", "windows", "settings", "setting", "document", "documents", "doc", "docs", "photo", "photos", "video", "videos", "mail", "email", "emails", "browser", "calendar", "clock", "notes", "note", "store", "spreadsheet", "sheet", "report", "pdf", "image", "images", "picture", "pictures", "music", "song", "songs", "link", "links", "message", "messages", "chat", "bluetooth", "wifi", "wi-fi", "network", "display", "sound", "bin", "desktop", "downloads", "download", "recent", "latest", "last", "first", "next", "previous", "new",
+    ];
+    if crate::apps::place_target(&name).is_some() || crate::apps::settings_page_uri(&l).is_some() || l.split_whitespace().any(|w| ORDINARY.contains(&w)) {
+        return None;
+    }
     // sites and web addresses are opened in the browser, not looked up as apps
     if name.is_empty() || l.contains('.') || l.contains('/') || l.contains(':') || matches!(l.split(' ').next(), Some("the" | "a" | "an" | "my" | "this" | "that" | "it" | "new" | "another")) {
         return None;
@@ -1252,7 +1271,7 @@ pub fn plan_target(scene: &Scene, i: &PlanIn) -> TargetPlan {
     if let (Some(look), Some(name)) = (i.lookup, open_name(&i.cmd)) {
         let known = named_thing(&i.cmd, scene).is_some() || existing_window(&i.cmd, scene, None).is_some() || scene.installed.iter().any(|n| n.eq_ignore_ascii_case(&name)) || look(&name);
         if !known {
-            p.ask = Some(format!("I can't find an app called {name}. Open it in the browser instead?"));
+            p.not_found = Some(name);
             return p;
         }
     }
@@ -1446,7 +1465,7 @@ mod named_screen_tests {
     }
     #[test]
     fn a_named_screen_overrides_the_job_placement() {
-        let s = Scene { mons: vec![(0, 0, 1920, 1080), (-2560, 0, 0, 1440)], cursor: (900, 500), focus: Some(1), work: vec![], scales: vec![], installed: vec![], playing: vec![], wins: vec![w(1, "outlook", (100, 100, 1800, 1000), 0), w(2, "whatsapp", (300, 200, 1200, 900), 1), w(3, "notepad", (-2000, 100, -800, 800), 2)] };
+        let s = Scene { mons: vec![(0, 0, 1920, 1080), (-2560, 0, 0, 1440)], cursor: (900, 500), focus: Some(1), work: vec![], scales: vec![], installed: vec![], playing: vec![], hosted: vec![], wins: vec![w(1, "outlook", (100, 100, 1800, 1000), 0), w(2, "whatsapp", (300, 200, 1200, 900), 1), w(3, "notepad", (-2000, 100, -800, 800), 2)] };
         // without a screen the job goes to the other screen; with one, the named screen decides
         assert_eq!(classify_job("open WhatsApp", &s), Job::Separate);
         assert!(!names_screen("open WhatsApp", &s));
@@ -1464,7 +1483,7 @@ mod planner_tests {
     }
     /// main 1920x1080 with a 40 px taskbar, a second 2560x1440 screen on the left
     fn scene(wins: Vec<Win>) -> Scene {
-        Scene { mons: vec![(0, 0, 1920, 1080), (-2560, 0, 0, 1440)], work: vec![(0, 0, 1920, 1040), (-2560, 0, 0, 1400)], scales: vec![100, 150], installed: vec!["obsidian".into()], playing: vec![], cursor: (900, 500), focus: Some(1), wins }
+        Scene { mons: vec![(0, 0, 1920, 1080), (-2560, 0, 0, 1440)], work: vec![(0, 0, 1920, 1040), (-2560, 0, 0, 1400)], scales: vec![100, 150], installed: vec!["obsidian".into()], playing: vec![], hosted: vec![], cursor: (900, 500), focus: Some(1), wins }
     }
     fn inp(cmd: &str) -> PlanIn {
         PlanIn { cmd: cmd.into(), other_screen: true, ..Default::default() }
@@ -1576,7 +1595,7 @@ mod planner_tests {
     #[test]
     fn the_cover_question_continues_the_same_task_on_yes() {
         // one screen, the user's window fills it
-        let s = Scene { mons: vec![(0, 0, 1920, 1080)], work: vec![(0, 0, 1920, 1040)], scales: vec![100], installed: vec![], playing: vec![], cursor: (900, 500), focus: Some(1), wins: vec![win(1, "chrome", "Library - Google Chrome", (0, 0, 1920, 1040), 0)] };
+        let s = Scene { mons: vec![(0, 0, 1920, 1080)], work: vec![(0, 0, 1920, 1040)], scales: vec![100], installed: vec![], playing: vec![], hosted: vec![], cursor: (900, 500), focus: Some(1), wins: vec![win(1, "chrome", "Library - Google Chrome", (0, 0, 1920, 1040), 0)] };
         let p = plan_target(&s, &inp("open WhatsApp"));
         assert_eq!(p.cover.as_deref(), Some(COVER_QUESTION), "{p:?}");
         assert!(p.ask.is_none(), "it is a yes/no card, not the end of the task");
@@ -1602,10 +1621,10 @@ mod late_tests {
         Win { id, title: title.into(), exe: format!("C:\\Apps\\{exe}.exe"), rect, brian: false, overlay: false, shell: false, minimized: false, maximized: false, z, last_used: 1000 - z as u64 }
     }
     fn two(wins: Vec<Win>) -> Scene {
-        Scene { mons: vec![(0, 0, 1920, 1080), (-2560, 0, 0, 1440)], work: vec![(0, 0, 1920, 1040), (-2560, 0, 0, 1400)], scales: vec![100, 150], installed: vec![], playing: vec![], cursor: (900, 500), focus: Some(1), wins }
+        Scene { mons: vec![(0, 0, 1920, 1080), (-2560, 0, 0, 1440)], work: vec![(0, 0, 1920, 1040), (-2560, 0, 0, 1400)], scales: vec![100, 150], installed: vec![], playing: vec![], hosted: vec![], cursor: (900, 500), focus: Some(1), wins }
     }
     fn one(wins: Vec<Win>) -> Scene {
-        Scene { mons: vec![(0, 0, 1920, 1080)], work: vec![(0, 0, 1920, 1040)], scales: vec![100], installed: vec![], playing: vec![], cursor: (900, 500), focus: Some(1), wins }
+        Scene { mons: vec![(0, 0, 1920, 1080)], work: vec![(0, 0, 1920, 1040)], scales: vec![100], installed: vec![], playing: vec![], hosted: vec![], cursor: (900, 500), focus: Some(1), wins }
     }
     fn mail() -> Win {
         win(1, "chrome", "Practice mail - Google Chrome", (100, 100, 1800, 1000), 0)
@@ -1774,10 +1793,10 @@ mod cover_tests {
         Win { id, title: title.into(), exe: exe.into(), rect, brian: false, overlay: false, shell: false, minimized: false, maximized: max, z, last_used: 1000 - z as u64 }
     }
     fn two(wins: Vec<Win>, cursor: (i32, i32), playing: &[&str]) -> Scene {
-        Scene { mons: vec![(0, 0, 1920, 1080), (-2560, 0, 0, 1440)], work: vec![(0, 0, 1920, 1040), (-2560, 0, 0, 1400)], scales: vec![100, 100], installed: vec![], playing: playing.iter().map(|s| s.to_string()).collect(), cursor, focus: Some(1), wins }
+        Scene { mons: vec![(0, 0, 1920, 1080), (-2560, 0, 0, 1440)], work: vec![(0, 0, 1920, 1040), (-2560, 0, 0, 1400)], scales: vec![100, 100], installed: vec![], playing: playing.iter().map(|s| s.to_string()).collect(), hosted: vec![], cursor, focus: Some(1), wins }
     }
     fn one(wins: Vec<Win>, playing: &[&str]) -> Scene {
-        Scene { mons: vec![(0, 0, 1920, 1080)], work: vec![(0, 0, 1920, 1040)], scales: vec![100], installed: vec![], playing: playing.iter().map(|s| s.to_string()).collect(), cursor: (900, 500), focus: Some(1), wins }
+        Scene { mons: vec![(0, 0, 1920, 1080)], work: vec![(0, 0, 1920, 1040)], scales: vec![100], installed: vec![], playing: playing.iter().map(|s| s.to_string()).collect(), hosted: vec![], cursor: (900, 500), focus: Some(1), wins }
     }
     fn user_max() -> Win {
         win(1, "chrome.exe", "Mail - Chrome", (0, 0, 1920, 1040), 0, true)
@@ -1853,12 +1872,39 @@ mod cover_tests {
         let inp = PlanIn { cmd: "open Zorbtastic".into(), other_screen: true, any_screen: true, lookup: Some(|_| false), ..Default::default() };
         let p = plan_target(&s, &inp);
         assert!(p.cover.is_none());
-        assert_eq!(p.ask.as_deref(), Some("I can't find an app called Zorbtastic. Open it in the browser instead?"));
+        assert_eq!(p.not_found.as_deref(), Some("Zorbtastic"));
         // a known app still goes through placement
         let known = PlanIn { lookup: Some(|_| true), ..inp.clone() };
         assert!(plan_target(&s, &known).ask.is_none());
         assert_eq!(open_name("open Disney Hotstar and play"), Some("Disney Hotstar".into()));
         assert_eq!(open_name("open github.com"), None);
         assert_eq!(open_name("open the first link"), None);
+        assert_eq!(open_name("open downloads"), None);
+        assert_eq!(open_name("open recycle bin"), None);
+        assert_eq!(open_name("open my documents folder"), None);
+    }
+}
+
+#[cfg(test)]
+mod lookup_phrase_tests {
+    use super::*;
+    /// Runs the real lookup on this PC (PATH, registry, Start menu, installed list); opens nothing.
+    #[test]
+    fn everyday_phrases_are_not_called_missing_apps() {
+        let user = Win { id: 1, title: "Mail - Chrome".into(), exe: "C:\\Apps\\chrome.exe".into(), rect: (0, 0, 1920, 1040), brian: false, overlay: false, shell: false, minimized: false, maximized: true, z: 0, last_used: 1000 };
+        let s = Scene { mons: vec![(0, 0, 1920, 1080), (-2560, 0, 0, 1440)], work: vec![], scales: vec![], installed: crate::winlist::installed_now(), playing: vec![], hosted: vec![], cursor: (900, 500), focus: Some(1), wins: vec![user] };
+        let must_pass = [
+            "downloads", "my downloads", "the downloads folder", "documents", "my documents folder", "desktop", "pictures", "music", "videos", "recycle bin", "the recycle bin", "this pc", "file explorer", "mail", "email", "browser", "calendar", "clock", "notes", "store", "wifi settings", "bluetooth", "display settings", "control panel", "task manager", "terminal", "notepad", "calculator", "paint", "chrome", "edge", "word", "excel", "vs code", "youtube", "gmail", "whatsapp", "spotify", "prime video", "last file", "budget spreadsheet",
+        ];
+        let may_miss = ["hotstar", "disney hotstar", "flipkart", "zorbtastic"];
+        let missing = |p: &str| {
+            let i = PlanIn { cmd: format!("open {p}"), other_screen: true, any_screen: true, lookup: Some(crate::apps::app_known), ..Default::default() };
+            plan_target(&s, &i).not_found.is_some()
+        };
+        let bad: Vec<&str> = must_pass.iter().copied().filter(|p| missing(p)).collect();
+        let still: Vec<&str> = must_pass.iter().chain(may_miss.iter()).copied().filter(|p| missing(p)).collect();
+        println!("NOT-FOUND PHRASES: {still:?}");
+        assert!(bad.is_empty(), "everyday phrases called missing: {bad:?}");
+        assert!(missing("zorbtastic"));
     }
 }

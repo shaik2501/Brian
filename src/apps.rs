@@ -1053,3 +1053,36 @@ pub fn app_known(name: &str) -> bool {
     let l = l.trim_end_matches(".exe").to_string();
     find_on_path(&l).is_some() || app_paths(&l).is_some() || start_menu_match(&l).is_some() || alias(&l).is_some()
 }
+
+/// A well-known Windows place named by the user ("downloads", "my documents folder", "the recycle bin", "this pc").
+pub fn place_target(name: &str) -> Option<&'static str> {
+    let mut l = name.trim().trim_end_matches(['.', '!', '?']).to_lowercase();
+    for pre in ["the ", "my ", "your "] {
+        l = l.strip_prefix(pre).unwrap_or(&l).to_string();
+    }
+    let l = l.strip_suffix(" folder").unwrap_or(&l).trim().to_string();
+    Some(match l.as_str() {
+        "downloads" | "download" => "downloads",
+        "documents" | "document" => "documents",
+        "desktop" => "desktop",
+        "pictures" | "picture" => "pictures",
+        "music" => "music",
+        "videos" | "video" => "videos",
+        "recycle bin" | "recycling bin" | "bin" | "trash" => "recycle bin",
+        "this pc" | "this computer" | "computer" | "my computer" | "pc" => "this pc",
+        _ => return None,
+    })
+}
+
+/// Open one of those places in File Explorer (looked up through the Windows known-folder API).
+pub fn open_place(key: &str) -> Result<String> {
+    match key {
+        "recycle bin" => shell_open("shell:RecycleBinFolder")?,
+        "this pc" => shell_open("shell:MyComputerFolder")?,
+        k => {
+            let p = crate::files::known_folder(k).ok_or_else(|| anyhow!("I can't find your {k} folder"))?;
+            open_item(Some(p), None)?;
+        }
+    }
+    Ok(format!("opened {key}"))
+}

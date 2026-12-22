@@ -985,6 +985,8 @@ struct TargetCtx {
     cover_ok: bool,
     /// a forced window (test hook): never moved by the late placement
     no_late: bool,
+    /// added to the model's request after the user said yes to opening a missing app in the browser
+    browser_note: String,
 }
 
 /// What Brian remembers of the last field it clicked, to focus it again after the focus went back to the user.
@@ -1106,6 +1108,19 @@ fn decide_target(s: &Settings, sh: &Shared, em: &Emitter, cmd: &str) -> Result<T
             None => return Err(format!("{NO_ANSWER}Stopped by user")),
         }
     }
+    let mut browser_note = String::new();
+    if let Some(name) = plan.not_found.clone() {
+        // no such app: yes opens it in the browser and the rest of the command carries on; no ends the job
+        match ask_yes_no(sh, em, &format!("I can't find an app called {name}. Open it in the browser instead?")) {
+            Some(true) => {
+                inp.lookup = None;
+                plan = target::plan_target(&scene, &inp);
+                browser_note = format!("\n(There is no app called {name} on this PC. The user said yes to opening it in the browser: open it as a website (the well-known address, or a web search for it) and do the rest of the request there.)");
+            }
+            Some(false) => return Err(format!("{NO_ANSWER}Okay, I did not open it.")),
+            None => return Err(format!("{NO_ANSWER}Stopped by user")),
+        }
+    }
     if let Some(q) = plan.ask.clone() {
         return Err(q);
     }
@@ -1119,6 +1134,7 @@ fn decide_target(s: &Settings, sh: &Shared, em: &Emitter, cmd: &str) -> Result<T
         other_on: true,
         any_on: s.where_brian_works != "other",
         cover_ok: inp.cover_ok,
+        browser_note,
         no_late: inp.forced.is_some(),
         ..Default::default()
     };
@@ -1136,7 +1152,8 @@ fn decide_target(s: &Settings, sh: &Shared, em: &Emitter, cmd: &str) -> Result<T
         if let Some(w) = after.find(id) {
             c.rect = w.rect;
             let label = app_label(&w.app());
-            let line = match c.sep_mon.or_else(|| after.monitor_of(w)) {
+            // name the screen the window is really on (a browser may reopen where it was last, not where it was planned)
+            let line = match after.monitor_of(w).or(c.sep_mon) {
                 Some(m) if c.sep_mon.is_some() => target::working_line(&label, &after, m),
                 _ => format!("Working in {label}"),
             };
@@ -2152,16 +2169,16 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
         }
     };
     begin_working(&tgt, sh);
-    let mut instant_note = String::new();
+    let mut instant_note = tgt.browser_note.clone();
     let cmd = if let (true, Command::Text(t), true) = (s.instant_commands, &cmd, tgt.sep_mon.is_none()) {
         match try_instant(s, sh, em, t, &mut tgt) {
             Instant_::Handled => return Ok(()),
             Instant_::Partial(note, rest) => {
-                instant_note = note;
+                instant_note.push_str(&note);
                 Command::Text(rest)
             }
             Instant_::Failed(note) => {
-                instant_note = note;
+                instant_note.push_str(&note);
                 cmd
             }
             Instant_::None => cmd,
