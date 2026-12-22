@@ -1619,6 +1619,8 @@ impl BrianApp {
         crate::runlog::line(&format!("exit: {reason}"));
         self.agent.forget_recent();
         self.agent.memory().flush();
+        crate::mcp::disconnect_all();
+        crate::usage::flush();
         if self.busy {
             // stop the task first so no action is left half done: the agent checks between actions
             self.stop_task();

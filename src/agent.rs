@@ -2064,7 +2064,15 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
     };
     // order: safety (the system text) > the user's rules > the user's command > memory
     let rules_ctx = crate::rules::current().prompt_block();
-    first_parts.push(json!({"text": format!("{}\n{}{tabs_line}\n{} Step 1.{elem_text}", crate::rules::compose(&rules_ctx, &text, &mem_ctx), fg_line(&tgt), screen_line(sel, &frame))}));
+    // skills: loaded only when the command matches; the connectors they list are offered too
+    let all_skills = crate::skills::load_all();
+    let matched = crate::skills::matching(&text, &all_skills);
+    let skill_ctx = crate::skills::prompt_block(&matched);
+    let extra_conns: Vec<String> = matched.iter().flat_map(|k| k.connectors.clone()).collect();
+    crate::mcp::set_offer(&text, &extra_conns);
+    let composed = crate::rules::compose(&rules_ctx, &text, &mem_ctx);
+    let composed = if skill_ctx.is_empty() { composed } else { format!("{composed}\n{skill_ctx}") };
+    first_parts.push(json!({"text": format!("{}\n{}{tabs_line}\n{} Step 1.{elem_text}", composed, fg_line(&tgt), screen_line(sel, &frame))}));
     let mut contents: Vec<Value> = vec![json!({"role": "user", "parts": first_parts})];
 
     let mut steps = 0u32;
@@ -2272,6 +2280,72 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                     if !rule_gate(sh, em, &acts, &action.describe(), step, steps, t0) {
                         return Ok(());
                     }
+                }
+                if let Action::Mcp { name: xn, args: margs } = &action {
+                    // a connector tool: unknown or not offered, the user's rules, the tool's own switch, then a card
+                    let store = crate::mcp::load_store();
+                    let found = crate::mcp::resolve(xn).and_then(|(cid, tool)| store.connectors.iter().find(|c| c.id == cid).cloned().map(|c| (c, tool)));
+                    let Some((conn, tool)) = found else {
+                        responses.push(fr(name, "error: that connector tool is not available for this job", None));
+                        step_problem = true;
+                        continue;
+                    };
+                    let rule = crate::rules::Act::Tool { conn_id: conn.id.clone(), conn_name: conn.name.clone(), tool: tool.clone() };
+                    if !rule_gate(sh, em, &[rule], &action.describe(), step, steps, t0) {
+                        return Ok(());
+                    }
+                    let info = conn.tools.iter().find(|t| t.name == tool).cloned();
+                    let perm = info.as_ref().map(|t| conn.perm_of(t)).unwrap_or(crate::mcp::Perm::Ask);
+                    if perm == crate::mcp::Perm::Off {
+                        responses.push(fr(name, "error: the user turned this tool off", None));
+                        step_problem = true;
+                        continue;
+                    }
+                    let local_mode = s.vision_engine == "local";
+                    if perm == crate::mcp::Perm::Ask || (local_mode && conn.is_remote()) {
+                        let mut shown = margs.to_string();
+                        if shown.len() > 240 {
+                            shown = shown.chars().take(240).collect::<String>() + "...";
+                        }
+                        let warn = if local_mode && conn.is_remote() { " You are in local mode, and this connector is online: using it sends your request off this computer." } else { "" };
+                        let q = format!("Use {tool} from {}? {}{warn}\nWhat it gets: {shown}", conn.name, conn.privacy);
+                        match ask_yes_no(sh, em, &q) {
+                            Some(true) => {}
+                            Some(false) => {
+                                denied_done(em, steps, t0, &format!("Okay, I did not use {}.", conn.name));
+                                return Ok(());
+                            }
+                            None => {
+                                stopped_done(em, steps, t0);
+                                return Ok(());
+                            }
+                        }
+                    }
+                    em.log(format!("Connector tool: {} / {tool}", conn.name));
+                    let t1 = Instant::now();
+                    let res = match crate::mcp::client_for(&conn).await {
+                        Ok(cl) => cl.call_tool(&tool, margs.clone(), crate::mcp::CALL_TIMEOUT, &|| stopped(sh)).await,
+                        Err(e) => Err(e),
+                    };
+                    if stopped(sh) {
+                        stopped_done(em, steps, t0);
+                        return Ok(());
+                    }
+                    let (text, ok) = match res {
+                        Ok((t, is_err)) => {
+                            crate::mcp::keep_full(&format!("{} / {tool}", conn.name), &t);
+                            crate::mcp::mark_used(&conn.id);
+                            em.send(AgentEvent::Notice(crate::mcp::speak_summary(&conn.name, &t)));
+                            (crate::mcp::wrap_result(&conn.name, &tool, &t, is_err), !is_err)
+                        }
+                        Err(e) => (format!("error: the connector failed: {e}"), false),
+                    };
+                    em.send(AgentEvent::Action { step, desc: action.describe(), ok, ms: t1.elapsed().as_millis() });
+                    responses.push(fr(name, &text, None));
+                    if !ok {
+                        step_problem = true;
+                    }
+                    continue;
                 }
                 if let Action::Files { args: fargs } = &action {
                     let roots = crate::files::Roots::system(&s.file_roots);

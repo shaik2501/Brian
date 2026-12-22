@@ -665,11 +665,13 @@ pub enum Section {
     Bubble,
     Memory,
     Rules,
+    Connectors,
+    Skills,
     Advanced,
 }
 
 impl Section {
-    pub const ALL: [Section; 7] = [Section::General, Section::Voice, Section::Permissions, Section::Bubble, Section::Memory, Section::Rules, Section::Advanced];
+    pub const ALL: [Section; 9] = [Section::General, Section::Voice, Section::Permissions, Section::Bubble, Section::Memory, Section::Rules, Section::Connectors, Section::Skills, Section::Advanced];
     pub fn label(&self) -> &'static str {
         match self {
             Section::General => "General",
@@ -678,6 +680,8 @@ impl Section {
             Section::Bubble => "Bubble & cursor",
             Section::Memory => "Memory",
             Section::Rules => "Rules",
+            Section::Connectors => "Connectors",
+            Section::Skills => "Skills",
             Section::Advanced => "Advanced",
         }
     }
@@ -880,6 +884,8 @@ fn section_body(ui: &mut Ui, s: Section, c: &mut SettingsCtx, h: f32, acts: &mut
             Section::Bubble => bubble_section(ui, c, acts),
             Section::Memory => memory_section(ui, c, acts),
             Section::Rules => rules_section(ui, c),
+            Section::Connectors => crate::connpages::connectors_section(ui),
+            Section::Skills => crate::connpages::skills_section(ui),
             Section::Advanced => advanced(ui, c),
         }
     });

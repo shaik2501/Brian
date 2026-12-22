@@ -47,3 +47,6 @@ logs/
 /backups/
 /ui-preview-new/
 /ui-preview*/
+connectors.toml
+connector_keys.dat
+skills/

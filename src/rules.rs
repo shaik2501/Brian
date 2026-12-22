@@ -26,10 +26,12 @@ pub enum What {
     Pay,
     Files,
     Cloud,
+    /// a connector (MCP) tool
+    Tool,
 }
 
 impl What {
-    pub const ALL: [What; 8] = [What::Open, What::Click, What::Type, What::Goto, What::Send, What::Pay, What::Files, What::Cloud];
+    pub const ALL: [What; 9] = [What::Open, What::Click, What::Type, What::Goto, What::Send, What::Pay, What::Files, What::Cloud, What::Tool];
     pub fn label(&self) -> &'static str {
         match self {
             What::Open => "open an app",
@@ -40,6 +42,7 @@ impl What {
             What::Pay => "buy or pay",
             What::Files => "change files in a folder",
             What::Cloud => "send screenshots to the cloud model",
+            What::Tool => "use a connector tool",
         }
     }
     pub fn where_hint(&self) -> &'static str {
@@ -47,6 +50,7 @@ impl What {
             What::Goto => "a website, e.g. facebook.com",
             What::Files => "a folder, e.g. D:\\Work",
             What::Pay => "an app or website (empty = anywhere)",
+            What::Tool => "a connector or tool, e.g. firecrawl or firecrawl.scrape (empty = any)",
             _ => "an app, e.g. WhatsApp (empty = any app)",
         }
     }
@@ -81,6 +85,8 @@ impl Rule {
             (What::Files, _) => format!("change files in {}", if any { "any folder" } else { t }),
             (What::Cloud, true) => "send screenshots to the cloud model".into(),
             (What::Cloud, false) => format!("send screenshots of {t} to the cloud model"),
+            (What::Tool, true) => "use any connector tool".into(),
+            (What::Tool, false) => format!("use {t}"),
         };
         match self.effect {
             Effect::Never => format!("Never {body}"),
@@ -128,6 +134,18 @@ pub enum Act {
     /// paths that would be created, changed or moved
     Files { paths: Vec<PathBuf> },
     Cloud(Subject),
+    /// a connector tool: connector id and name, and the tool's own name
+    Tool { conn_id: String, conn_name: String, tool: String },
+}
+
+/// Does a rule target ("firecrawl", "firecrawl.scrape", "scrape") name this connector tool?
+pub fn tool_matches(target: &str, conn_id: &str, conn_name: &str, tool: &str) -> bool {
+    let t = target.trim().to_lowercase();
+    if t.is_empty() || t == "any" || t == "any tool" {
+        return true;
+    }
+    let (id, name, tl) = (conn_id.to_lowercase(), conn_name.to_lowercase(), tool.to_lowercase());
+    t == id || t == name || t == tl || t == format!("{id}.{tl}") || t == format!("{name}.{tl}") || t == crate::mcp::exposed_name(&id, tool).to_lowercase()
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -219,6 +237,7 @@ impl Rules {
             // already on a forbidden site: acting there counts as going there
             (What::Goto, Act::Click(s)) | (What::Goto, Act::Type(s)) | (What::Goto, Act::Send(s)) | (What::Goto, Act::Pay(s)) => !is_any(&r.target) && s.host.as_deref().is_some_and(|h| host_matches(&r.target, h)),
             (What::Files, Act::Files { paths }) => paths.iter().any(|p| in_folder(&r.target, p)),
+            (What::Tool, Act::Tool { conn_id, conn_name, tool }) => tool_matches(&r.target, conn_id, conn_name, tool),
             _ => false,
         }
     }
@@ -259,7 +278,7 @@ impl Rules {
                 What::Send => c.contains("send") || c.contains("submit") || c.contains("post") || c.contains("reply"),
                 What::Pay => c.contains("buy") || c.contains("pay") || c.contains("order") || c.contains("purchase"),
                 What::Files => c.contains("move") || c.contains("copy") || c.contains("rename") || c.contains("file"),
-                What::Cloud => true,
+                What::Cloud | What::Tool => true,
             };
             if mentioned && verb {
                 out.push(format!("{} ({})", r.text(), if r.effect == Effect::Never { "Brian would stop" } else { "Brian would ask first" }));
@@ -358,6 +377,12 @@ pub fn parse(text: &str) -> Option<(Effect, What, String)> {
     for p in ["open ", "launch ", "start "] {
         if let Some(x) = after(p) {
             return Some(if is_domain(&x) { (effect, What::Goto, x) } else { (effect, What::Open, x) });
+        }
+    }
+    for p in ["use the ", "use ", "call "] {
+        if let Some(x) = after(p) {
+            let x = x.trim_end_matches(" tool").trim_end_matches(" connector").trim().to_string();
+            return Some((effect, What::Tool, if matches!(x.as_str(), "any tool" | "any connector" | "connectors" | "any connector tool") { String::new() } else { x }));
         }
     }
     for p in ["type in ", "type into ", "write in ", "write into ", "type text in "] {
@@ -608,5 +633,30 @@ mod tests {
         std::fs::write(&p, "this is not toml [[[").unwrap();
         assert_eq!(load_from(&p).rules.len(), 1, "the backup is used");
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod tool_rule_tests {
+    use super::*;
+    fn act(conn: &str, tool: &str) -> Act {
+        Act::Tool { conn_id: conn.into(), conn_name: conn.into(), tool: tool.into() }
+    }
+    #[test]
+    fn never_use_a_connector_tool_blocks_it() {
+        let (e, w, t) = parse("never use firecrawl.scrape").unwrap();
+        assert_eq!((e, w), (Effect::Never, What::Tool));
+        let mut r = Rules::default();
+        r.add(e, w, &t);
+        assert!(matches!(r.check(&[act("firecrawl", "scrape")]), Verdict::Block(_)));
+        assert_eq!(r.check(&[act("firecrawl", "search")]), Verdict::Allow);
+        let mut all = Rules::default();
+        let (e, w, t) = parse("never use any connector").unwrap();
+        all.add(e, w, &t);
+        assert!(matches!(all.check(&[act("x", "y")]), Verdict::Block(_)));
+        let mut conn = Rules::default();
+        let (e, w, t) = parse("always ask before use windows-mcp").unwrap();
+        conn.add(e, w, &t);
+        assert!(matches!(conn.check(&[act("windows-mcp", "Click")]), Verdict::Ask(_)));
     }
 }

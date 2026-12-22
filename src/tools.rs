@@ -94,6 +94,8 @@ pub enum Action {
     AskUser { question: String },
     /// Copy, move, rename, list or find files directly (no clicking in Explorer). The arguments are checked in code.
     Files { args: Value },
+    /// a connector tool, by the name the model saw (mcp__id__tool)
+    Mcp { name: String, args: Value },
 }
 
 impl Action {
@@ -120,6 +122,7 @@ impl Action {
             Action::Remember { .. } => "remember".to_string(),
             Action::Plan { steps, .. } => format!("plan ({} steps)", steps.len()),
             Action::AskUser { question } => format!("ask: {question}"),
+            Action::Mcp { name, .. } => format!("connector tool {name}"),
             Action::Files { args } => format!("files {} {}", args["op"].as_str().unwrap_or(""), args["dest"].as_str().or(args["folder"].as_str()).or(args["path"].as_str()).unwrap_or("")),
         }
     }
@@ -173,6 +176,7 @@ pub fn parse_call(name: &str, a: &Value) -> Result<Action, String> {
         },
         "ask_user" => Action::AskUser { question: s(&a["question"]) },
         "files" => Action::Files { args: a.clone() },
+        other if other.starts_with("mcp__") => Action::Mcp { name: other.to_string(), args: a.clone() },
         other => return Err(format!("unknown tool '{other}'")),
     })
 }
@@ -181,7 +185,19 @@ fn p(t: &str, d: &str) -> Value {
     json!({"type": t, "description": d})
 }
 
+/// The built-in tools plus the connector tools offered for this job (at most 8, chosen by relevance).
 pub fn declarations() -> Value {
+    let mut v = base_declarations();
+    let extra = crate::mcp::offered_decls();
+    if !extra.is_empty() {
+        if let Some(a) = v[0]["functionDeclarations"].as_array_mut() {
+            a.extend(extra);
+        }
+    }
+    v
+}
+
+pub fn base_declarations() -> Value {
     let xy = |extra: Vec<(&str, Value)>, req: Vec<&str>| {
         let mut props = serde_json::Map::new();
         for (k, v) in extra {
