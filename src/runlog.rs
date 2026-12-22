@@ -1,4 +1,4 @@
-//! Run log: logs\brian.log beside the exe (rotated at ~1 MB, one old file kept).
+//! Run log: logs\brian.log beside the exe (rotated at 5 MB, one old file kept).
 //! Only fixed, non-sensitive lines are written: start, exit reason, panics (sanitised). Never commands,
 //! transcripts, screen text, e-mail contents or keys.
 
@@ -6,7 +6,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-const MAX_BYTES: u64 = 1_000_000;
+const MAX_BYTES: u64 = 5_000_000;
 static FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 pub fn log_dir() -> PathBuf {
@@ -57,6 +57,19 @@ pub fn write_line(path: &std::path::Path, text: &str, max: u64) {
     }
 }
 
+/// What the log line for a transcript says: the length always, the text only when the user turned that on.
+pub fn transcript_line(text: &str, with_text: bool) -> String {
+    if with_text {
+        format!("transcript {} chars: {}", text.chars().count(), crate::memory::secrets::redact(text))
+    } else {
+        format!("transcript {} chars", text.chars().count())
+    }
+}
+
+pub fn transcript(text: &str, with_text: bool) {
+    line(&transcript_line(text, with_text));
+}
+
 /// Make a panic message safe to store: no addresses, long tokens (keys) or free text beyond a short prefix.
 pub fn sanitize(msg: &str) -> String {
     let words: Vec<String> = msg
@@ -94,6 +107,13 @@ pub fn install_panic_hook() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transcripts_are_logged_by_length_unless_enabled() {
+        assert_eq!(transcript_line("open my bank", false), "transcript 12 chars");
+        assert!(transcript_line("open my bank", true).ends_with("open my bank"));
+        assert!(!transcript_line("key AIzaSyA1234567890abcdefghijklmnopqrstu", true).contains("AIzaSyA1234567890abcdefghijklmnopqrstu"));
+    }
 
     #[test]
     fn sanitize_redacts_and_truncates() {

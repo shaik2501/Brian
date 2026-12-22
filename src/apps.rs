@@ -349,6 +349,113 @@ fn start_menu_match(name: &str) -> Option<PathBuf> {
     best.map(|b| b.2)
 }
 
+// ---- Store / packaged apps (Get-StartApps), matched by name ----
+
+/// (display name, AppID) pairs of the Start menu apps, cached for ten minutes.
+static START_APPS: std::sync::Mutex<Option<(Instant, Vec<(String, String)>)>> = std::sync::Mutex::new(None);
+
+fn parse_start_apps(out: &str) -> Vec<(String, String)> {
+    out.lines()
+        .filter_map(|l| {
+            let (n, id) = l.rsplit_once('\t')?;
+            let (n, id) = (n.trim(), id.trim());
+            (!n.is_empty() && !id.is_empty()).then(|| (n.to_string(), id.to_string()))
+        })
+        .collect()
+}
+
+fn fetch_start_apps() -> Vec<(String, String)> {
+    use std::os::windows::process::CommandExt;
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", "Get-StartApps | ForEach-Object { $_.Name + \"`t\" + $_.AppID }"])
+        .creation_flags(0x0800_0000)
+        .output();
+    match out {
+        Ok(o) => parse_start_apps(&String::from_utf8_lossy(&o.stdout)),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn start_apps(refresh: bool) -> Vec<(String, String)> {
+    let mut g = START_APPS.lock().unwrap();
+    if !refresh {
+        if let Some((t, v)) = g.as_ref() {
+            if t.elapsed() < Duration::from_secs(600) && !v.is_empty() {
+                return v.clone();
+            }
+        }
+    }
+    let v = fetch_start_apps();
+    *g = Some((Instant::now(), v.clone()));
+    v
+}
+
+fn tokens(s: &str) -> Vec<String> {
+    s.to_lowercase().replace('+', " plus ").split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect()
+}
+
+/// Names people use that differ from the installed app's name. Only used when the target is installed.
+const STORE_ALIASES: &[(&str, &str)] = &[
+    ("hotstar", "disney"),
+    ("jiohotstar", "disney"),
+    ("disney hotstar", "disney"),
+    ("prime video", "prime video"),
+    ("amazon prime", "prime video"),
+    ("whatsapp", "whatsapp"),
+    ("spotify", "spotify"),
+    ("netflix", "netflix"),
+];
+
+/// Pick an installed app for a spoken name: exact, case-insensitive, then token overlap (punctuation stripped,
+/// "+" read as "plus"). The bool says the match was fuzzy (Brian says what it opened).
+fn match_app<'a>(want: &str, apps: &'a [(String, String)]) -> Option<(&'a (String, String), bool)> {
+    if let Some(a) = apps.iter().find(|a| a.0 == want) {
+        return Some((a, false));
+    }
+    let wl = want.to_lowercase();
+    if let Some(a) = apps.iter().find(|a| a.0.to_lowercase() == wl) {
+        return Some((a, false));
+    }
+    let wt = tokens(want);
+    if wt.is_empty() {
+        return None;
+    }
+    let mut q = vec![wt.clone()];
+    for (k, v) in STORE_ALIASES {
+        if wl == *k || wl.contains(k) {
+            q.push(tokens(v));
+        }
+    }
+    for want_t in q {
+        let mut best: Option<(&(String, String), usize)> = None;
+        for a in apps {
+            let at = tokens(&a.0);
+            let hits = want_t.iter().filter(|w| at.contains(w)).count();
+            // every token of the app name must be among the wanted ones, or the other way round
+            let covered = hits == at.len().min(want_t.len()) && hits > 0;
+            if covered && best.map_or(true, |b| hits > b.1 || (hits == b.1 && a.0.len() < b.0 .0.len())) {
+                best = Some((a, hits));
+            }
+        }
+        if let Some((a, _)) = best {
+            return Some((a, true));
+        }
+    }
+    None
+}
+
+fn launch_store_app(n: &str) -> Result<Option<String>> {
+    let mut apps = start_apps(false);
+    let mut m = match_app(n, &apps).map(|(a, f)| (a.clone(), f));
+    if m.is_none() {
+        apps = start_apps(true); // refreshed once on a miss
+        m = match_app(n, &apps).map(|(a, f)| (a.clone(), f));
+    }
+    let Some(((name, id), fuzzy)) = m else { return Ok(None) };
+    let r = open_and_wait(&format!(r"shell:AppsFolder\{id}"), &name.to_lowercase())?;
+    Ok(Some(if fuzzy { format!("Opening {name}; {r}") } else { r }))
+}
+
 pub fn launch_app(name: &str) -> Result<String> {
     let n = name.trim();
     if n.is_empty() {
@@ -365,7 +472,10 @@ pub fn launch_app(name: &str) -> Result<String> {
     } else if let Some(a) = alias(&l) {
         a.to_string()
     } else {
-        return Err(anyhow!("could not find an app named '{n}' (PATH, App Paths, Start Menu); try press_keys win + type_text instead"));
+        return match launch_store_app(n)? {
+            Some(r) => Ok(r),
+            None => Err(anyhow!("I can't find an app called {n}. Open it in the browser instead? (ask the user; do not guess another app)")),
+        };
     };
     let hint = if hint == "calculator" { "calc".to_string() } else { hint };
     open_and_wait(&target, &hint)
@@ -479,6 +589,7 @@ pub fn app_exact(name: &str) -> bool {
         return false;
     }
     find_on_path(&l).is_some()
+        || (START_APPS.lock().unwrap().as_ref().is_some_and(|(_, v)| match_app(&l, v).is_some_and(|m| !m.1)))
         || app_paths(&l).is_some()
         || alias(&l).is_some()
         || start_menu_match(&l).is_some_and(|p| p.file_stem().is_some_and(|s| s.to_string_lossy().to_lowercase() == l))
@@ -817,5 +928,39 @@ mod direct_tests {
         assert!(is_runnable(std::path::Path::new(r"D:\x\setup.EXE")) && is_runnable(std::path::Path::new("a.ps1")) && !is_runnable(std::path::Path::new("report.pdf")));
         assert!(open_item(Some(std::path::PathBuf::from(r"D:\definitely\missing")), None).is_err());
         assert!(open_item(None, Some("hack")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod store_tests {
+    use super::*;
+    fn apps() -> Vec<(String, String)> {
+        parse_start_apps("Disney+\tDisney.37853FC22B2CE_6rarf9sa4v8jt!App\nSpotify\tSpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify\nWhatsApp\t5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App\nCalculator\tMicrosoft.WindowsCalculator_8wekyb3d8bbwe!App\n")
+    }
+    #[test]
+    fn exact_and_case() {
+        let a = apps();
+        let (m, f) = match_app("Spotify", &a).unwrap();
+        assert!(m.1.contains("Spotify") && !f);
+        let (m, f) = match_app("whatsapp", &a).unwrap();
+        assert!(m.0 == "WhatsApp" && !f);
+    }
+    #[test]
+    fn fuzzy_disney_hotstar() {
+        let a = apps();
+        for q in ["Disney Hotstar", "disney plus", "hotstar", "JioHotstar", "Disney+"] {
+            let (m, _) = match_app(q, &a).unwrap_or_else(|| panic!("{q}"));
+            assert_eq!(m.0, "Disney+", "{q}");
+        }
+        assert!(match_app("Disney Hotstar", &a).unwrap().1, "fuzzy is announced");
+    }
+    #[test]
+    fn miss_and_no_alias_for_missing_apps() {
+        let a = apps();
+        assert!(match_app("Photoshop", &a).is_none());
+        assert!(match_app("", &a).is_none());
+        // netflix and prime video are aliases, but neither is installed here
+        assert!(match_app("netflix", &a).is_none());
+        assert!(match_app("prime video", &a).is_none());
     }
 }

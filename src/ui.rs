@@ -492,7 +492,12 @@ impl BrianApp {
         }
         let answering = std::mem::take(&mut self.answer_mode);
         let correcting = std::mem::take(&mut self.correction_mode);
-        match r.stop() {
+        let stopped = r.stop();
+        match &stopped {
+            Ok(w) => crate::runlog::line(&format!("recording {} bytes", w.len())),
+            Err(e) => crate::runlog::line(&format!("recording failed: {}", crate::runlog::sanitize(&e.to_string()))),
+        }
+        match stopped {
             Ok(wav) if answering => self.spawn_answer(wav),
             Ok(wav) if correcting && self.busy => self.spawn_correction(wav),
             Ok(_) if correcting => {}
@@ -1720,12 +1725,14 @@ impl eframe::App for BrianApp {
         for ev in events {
             match ev {
                 HotkeyEvent::TalkPressed => {
+                    crate::runlog::line("hotkey down");
                     if !self.key_talk && !matches!(self.pick, Pick::Capturing(_)) {
                         self.key_talk = true;
                         self.begin_talk();
                     }
                 }
                 HotkeyEvent::TalkReleased => {
+                    crate::runlog::line("hotkey up");
                     self.key_talk = false;
                     self.end_talk();
                 }

@@ -54,6 +54,8 @@ pub struct Settings {
     pub mic_preroll: bool,
     /// stop listening this many ms after you stop speaking (Silero VAD); 0 = only the key or the second click ends it
     pub vad_end_ms: u32,
+    /// write what you said into brian.log (off by default; only its length is logged otherwise)
+    pub log_transcripts: bool,
     pub bubble: bool,
     pub instant_commands: bool,
     pub local_verify: bool,
@@ -169,6 +171,7 @@ impl Default for Settings {
             whisper_language: "en".into(),
             mic_preroll: true,
             vad_end_ms: 500,
+            log_transcripts: false,
             bubble: false,
             instant_commands: true,
             local_verify: true,

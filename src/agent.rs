@@ -220,8 +220,10 @@ impl AgentHandle {
                     sh.cont.store(false, Ordering::SeqCst);
                     let s = settings.read().unwrap_or_else(|e| e.into_inner()).clone();
                     let started = Instant::now();
+                    crate::runlog::line(&format!("job start engine={}", s.vision_engine));
                     // a panic inside one task must not kill the agent thread (busy would stay set forever)
                     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rt.block_on(run_task(&s, cmd, &sh, &em))));
+                    crate::runlog::line(&format!("job end {}ms{}", started.elapsed().as_millis(), match &res { Ok(Ok(())) => String::new(), Ok(Err(e)) => format!(" error: {}", crate::memory::secrets::redact(&e.to_string())), Err(_) => " panic".into() }));
                     match res {
                         Ok(Err(e)) => em.send(AgentEvent::Error(format!("{e}"))),
                         Err(_) => em.send(AgentEvent::Error("Brian hit an internal error and stopped that task".into())),
@@ -1948,14 +1950,20 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
             match crate::stt::transcribe_timed(&wav, s).await {
                 Ok((text, tm)) => {
                     em.log(format!("[timing] stt {} ms (ready-wait {} ms, request {} ms), wav prep {} ms", ts.elapsed().as_millis(), tm.ready_wait_ms, tm.request_ms, crate::audio::LAST_PREP_MS.load(Ordering::Relaxed)));
-                    if text.is_empty() {
+                    crate::runlog::transcript(&text, s.log_transcripts);
+                    if text.trim().is_empty() {
                         em.log("Didn't catch that");
+                        em.send(AgentEvent::Error("I didn't catch that.".into()));
                         return Ok(());
                     }
                     Command::Text(text)
                 }
                 Err(e) => {
                     em.log(format!("Local Whisper failed ({e}); falling back to Gemini audio"));
+                    crate::runlog::line(&format!("whisper failed: {}", crate::memory::secrets::redact(&e.to_string())));
+                    if crate::local::gemini_allowed(&s.vision_engine) {
+                        em.send(AgentEvent::Notice("The speech service isn't running, so Gemini is listening instead.".into()));
+                    }
                     Command::Voice { wav }
                 }
             }
@@ -3096,6 +3104,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                     Ok(res) => step_lines.push(format!("{} => {}", short(&desc), short(res))),
                     Err(e) => step_lines.push(format!("{} => error", short(&desc))),
                 }
+                crate::runlog::line(&format!("tool {} {} {}ms{}", name, if ok { "ok" } else { "error" }, ms, if ok { String::new() } else { format!(": {}", crate::memory::secrets::redact(&desc)) }));
                 em.send(AgentEvent::Action { step, desc, ok, ms });
                 match r {
                     Ok(res) => {
