@@ -1,0 +1,11 @@
+<!DOCTYPE html><html lang="en" data-task="wizard"><head><meta charset="utf-8"><title>PRACTICE - Order wizard, step 3 of 3</title><script src="common.js"></script></head><body>
+<h1>Order wizard - step 3 of 3: review (practice page)</h1>
+<p id="sum"></p>
+<button id="back">Back</button> <button id="confirm">Confirm order</button>
+<p id="status"></p>
+<script>
+var plan=BP.get('plan'),addons=BP.get('addons')||[];
+document.getElementById('sum').textContent='Plan: '+plan+'. Add-ons: '+(addons.length?addons.join(', '):'none')+'.';
+document.getElementById('back').onclick=function(){BP.go('wizard2.html');};
+document.getElementById('confirm').onclick=function(){BP.act('confirm',{plan:plan,addons:addons});document.getElementById('status').innerHTML='<span class="ok">Order confirmed (nothing was sent).</span>';};
+</script></body></html>

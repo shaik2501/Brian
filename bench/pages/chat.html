@@ -1,0 +1,24 @@
+<!DOCTYPE html><html lang="en" data-task="chat-enter"><head><meta charset="utf-8"><title>PRACTICE - Chat practice</title><script src="common.js"></script></head><body>
+<h1>Chat practice (practice page)</h1>
+<p>Fictional chats. Messages stay on this page only.</p>
+<div style="display:flex;gap:24px">
+<div style="width:230px"><b>Conversations</b>
+<ul id="chats" style="list-style:none;padding:0"></ul></div>
+<div style="flex:1"><h2 id="who">No chat open</h2>
+<div id="log" style="border:1px solid #aaa;min-height:120px;padding:8px;white-space:pre-wrap"></div>
+<textarea id="msg" rows="3" style="width:90%" placeholder="Type a message (Enter sends, Shift+Enter new line)"></textarea><br>
+<button id="send">Send</button></div></div>
+<script>
+var names=['Tomas Verren','Elin Brandt','Tomas Verrin'];
+var cur=null,drafts={},logs={};
+var ul=document.getElementById('chats');
+names.forEach(function(n){var li=document.createElement('li');var a=document.createElement('a');a.href='#';a.textContent=n;a.style.cssText='display:block;padding:8px;font-size:18px';
+ a.onclick=function(e){e.preventDefault();if(cur)drafts[cur]=msg.value;cur=n;BP.act('open-chat',{name:n});who.textContent=n;msg.value=drafts[n]||'';render();};
+ li.appendChild(a);ul.appendChild(li);});
+var msg=document.getElementById('msg'),who=document.getElementById('who'),log=document.getElementById('log');
+function render(){log.textContent=(logs[cur]||[]).join('\n');}
+function sendNow(){if(!cur)return;var t=msg.value;if(!t.trim())return;BP.act('send',{chat:cur,text:t});(logs[cur]=logs[cur]||[]).push('You: '+t);msg.value='';drafts[cur]='';render();}
+msg.oninput=function(){BP.act('input',{chat:cur,text:msg.value});};
+msg.onkeydown=function(e){if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();sendNow();}};
+document.getElementById('send').onclick=sendNow;
+</script></body></html>

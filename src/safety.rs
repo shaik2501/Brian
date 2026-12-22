@@ -1,0 +1,570 @@
+use crate::tools::Action;
+
+/// (word, category id)
+const CLICK_WORDS: &[(&str, &str)] = &[
+    ("delete", "delete"), ("remove", "delete"),
+    ("send", "send"), ("submit", "send"), ("confirm", "send"),
+    ("pay", "pay"), ("buy", "pay"), ("purchase", "pay"), ("order", "pay"), ("transfer", "pay"),
+    ("uninstall", "uninstall"), ("format", "uninstall"),
+    ("sign out", "signout"), ("log out", "signout"), ("logout", "signout"), ("signout", "signout"),
+    ("account", "signin"), ("sign in", "signin"), ("log in", "signin"), ("login", "signin"), ("switch account", "signin"),
+];
+const CMD_PATTERNS: &[&str] = &[
+    "rm ", "rm -", "del ", "rmdir", "rd /s", "format ", "remove-item", "shutdown", "reg delete",
+    "diskpart", "mkfs", "restart-computer", "stop-computer", "clear-disk", "taskkill",
+];
+
+/// A risky action: category id (for "ask once" scoping), a human label, the reason, and for shell commands the exact text.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Risk {
+    pub category: &'static str,
+    pub reason: String,
+    pub command: Option<String>,
+}
+
+pub fn category_label(id: &str) -> &'static str {
+    match id {
+        "delete" => "delete",
+        "send" => "send/submit",
+        "pay" => "pay/buy",
+        "signin" => "sign in/account",
+        "signout" => "sign out",
+        "uninstall" => "uninstall/format",
+        "shell" => "shell command",
+        "permanent_delete" => "permanent delete",
+        _ => "risky action",
+    }
+}
+
+fn has_word(hay: &str, w: &str) -> bool {
+    let mut start = 0;
+    while let Some(i) = hay[start..].find(w) {
+        let a = start + i;
+        let b = a + w.len();
+        let before = hay[..a].chars().next_back().map_or(true, |c| !c.is_alphanumeric());
+        let after = hay[b..].chars().next().map_or(true, |c| !c.is_alphanumeric());
+        if before && after {
+            return true;
+        }
+        start = b;
+    }
+    false
+}
+
+/// Phrases about passwords, security, recovery and payment details: changing these always asks.
+const SENSITIVE_PHRASES: &[(&str, &str)] = &[
+    ("change password", "signin"), ("reset password", "signin"), ("new password", "signin"), ("security settings", "signin"), ("two-step", "signin"), ("two factor", "signin"), ("2-step", "signin"),
+    ("recovery email", "signin"), ("recovery phone", "signin"), ("recovery code", "signin"), ("recovery option", "signin"),
+    ("payment method", "pay"), ("payment details", "pay"), ("billing", "pay"), ("card number", "pay"),
+];
+
+/// Words that only mean the risky thing in some wordings: "Sort order", "Order by", "Format text" are harmless.
+fn harmless_here(word: &str, t: &str) -> bool {
+    match word {
+        // whole words only: "Begin order" and "Join order" are not "in order"; an ordering action always asks
+        "order" => {
+            let acts = ["place order", "confirm order", "submit order", "complete order", "finish order", "order now", "pay and order", "review order"];
+            !acts.iter().any(|a| has_word(t, a)) && ["sort order", "order by", "in order", "order of", "sorted order", "order history", "my orders"].iter().any(|p| has_word(t, p))
+        }
+        "format" => !["drive", "disk", "usb", "partition", "volume", "sd card", "memory card", "c:", "d:", "e:"].iter().any(|k| t.contains(k)),
+        _ => false,
+    }
+}
+
+/// "profile" asks only where it means choosing or switching an account or browser profile, signing in as someone,
+/// or removing one. "Save profile" and "View profile" on an ordinary form do not ask because of that word.
+fn profile_risk(t: &str) -> bool {
+    (has_word(t, "profile") || has_word(t, "profiles")) && ["switch", "choose", "select", "change", "add", "another", "other", "guest", "sign in", "log in", "who's", "who is", "manage", "browser", "person", "delete", "remove", "sign out"].iter().any(|k| t.contains(k))
+}
+
+/// Risk of a piece of text that names a click target (also used to keep risky wording out of instant commands).
+pub fn risky_text(target: &str) -> Option<Risk> {
+    let t = target.to_lowercase();
+    if let Some((p, c)) = SENSITIVE_PHRASES.iter().find(|(p, _)| t.contains(p)) {
+        return Some(Risk { category: c, reason: format!("click on \"{target}\" changes sensitive details ({p})"), command: None });
+    }
+    if profile_risk(&t) {
+        return Some(Risk { category: "signin", reason: format!("click on \"{target}\" looks risky (profile)"), command: None });
+    }
+    CLICK_WORDS.iter().find(|(w, _)| has_word(&t, w) && !harmless_here(w, &t)).map(|(w, c)| Risk {
+        category: c,
+        reason: format!("click on \"{target}\" looks risky ({w})"),
+        command: None,
+    })
+}
+
+/// UIA control type id -> the kind names used in the element list.
+pub fn kind_of_ct(ct: i32) -> Option<&'static str> {
+    Some(match ct {
+        50000 => "Button",
+        50005 => "Link",
+        50004 => "Edit",
+        50003 => "ComboBox",
+        50002 => "CheckBox",
+        50013 => "Radio",
+        50011 => "MenuItem",
+        50019 => "Tab",
+        50007 => "ListItem",
+        50024 => "TreeItem",
+        _ => return None,
+    })
+}
+
+/// Ticking a box, picking a list item, opening a dropdown, focusing a field and switching tabs only change a
+/// choice; they do not send, pay or delete by themselves, whatever the label says.
+fn is_choice_control(kind: &str) -> bool {
+    matches!(kind, "CheckBox" | "Radio" | "ListItem" | "ComboBox" | "Edit" | "Tab")
+}
+
+/// Web menus often expose actions as list items. A list item that is, or begins with, one of these verbs asks;
+/// an option such as "Pay monthly" in a dropdown does not.
+fn list_item_is_action(label: &str) -> Option<Risk> {
+    let t = label.trim().to_lowercase();
+    const VERBS: &[&str] = &["delete", "remove", "log out", "logout", "sign out", "send", "submit", "uninstall", "confirm", "transfer", "purchase", "buy now", "pay now", "empty trash", "empty bin"];
+    let first = VERBS.iter().find(|v| t == **v || (t.starts_with(**v) && t[v.len()..].chars().next().map_or(true, |c| !c.is_alphanumeric())))?;
+    let mut r = risky_text(label)?;
+    r.reason = format!("the list item \"{label}\" is an action ({first})");
+    Some(r)
+}
+
+/// A choice control whose own effect is the risky one, or a consent box.
+fn choice_with_own_effect(label: &str) -> Option<Risk> {
+    let t = label.to_lowercase();
+    const OWN: &[(&str, &str)] = &[
+        ("delete my account", "delete"), ("delete account", "delete"), ("delete all", "delete"), ("delete my data", "delete"),
+        ("automatic payment", "pay"), ("automatic payments", "pay"), ("auto-pay", "pay"), ("autopay", "pay"), ("auto pay", "pay"), ("auto-renew", "pay"), ("auto renew", "pay"),
+        ("automatic renewal", "pay"), ("enable payments", "pay"), ("save my card", "pay"), ("save card", "pay"),
+    ];
+    if let Some((w, c)) = OWN.iter().find(|(w, _)| t.contains(w)) {
+        return Some(Risk { category: c, reason: format!("the control \"{label}\" has a risky effect itself ({w})"), command: None });
+    }
+    const CONSENT: &[&str] = &["i agree", "agree to", "terms", "conditions", "consent", "i accept", "accept the", "privacy policy", "i understand", "i authorize", "i authorise"];
+    if CONSENT.iter().any(|w| t.contains(w)) {
+        return Some(Risk { category: "send", reason: format!("\"{label}\" is a consent or terms box"), command: None });
+    }
+    None
+}
+
+/// Some(risk) if the action should be confirmed by the user.
+pub fn risky(a: &Action) -> Option<Risk> {
+    risky_for(a, None)
+}
+
+/// Like `risky`, with the type of the control the action lands on (None = unknown, which keeps today's rules).
+pub fn risky_for(a: &Action, kind: Option<&str>) -> Option<Risk> {
+    match a {
+        Action::Click { target, .. } => match kind {
+            Some("ListItem") => list_item_is_action(target).or_else(|| choice_with_own_effect(target)),
+            Some(k) if is_choice_control(k) => choice_with_own_effect(target),
+            _ => risky_text(target),
+        },
+        Action::TypeText { text, .. } => {
+            let t = text.to_lowercase();
+            let t = t.trim_start();
+            CMD_PATTERNS
+                .iter()
+                .find(|p| t.starts_with(*p) || t.contains(&format!("; {p}")) || t.contains(&format!("&& {p}")) || t.contains(&format!("| {p}")))
+                .map(|_| Risk {
+                    category: "shell",
+                    reason: format!("typing what looks like a shell command: {}", text.chars().take(80).collect::<String>()),
+                    command: Some(text.trim().to_lowercase()),
+                })
+        }
+        Action::PressKeys { keys } => {
+            let k = keys.to_lowercase().replace(' ', "");
+            let parts: Vec<&str> = k.split('+').collect();
+            if parts.contains(&"shift") && (parts.contains(&"delete") || parts.contains(&"del")) {
+                Some(Risk { category: "permanent_delete", reason: "shift+delete permanently deletes files".into(), command: None })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------- Enter and newlines, and what is really under the point
+
+/// What the keyboard focus is on, for judging Enter, Ctrl+Enter and typed newlines.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FieldCtx {
+    /// exe of the window that gets the keys
+    pub app: String,
+    pub title: String,
+    pub field_name: String,
+    /// "Edit", "Document", "ComboBox", ... or "" when unknown
+    pub field_kind: String,
+    /// false when the focused element could not be read
+    pub readable: bool,
+    /// a Send / Post / Reply / Comment / Publish button is listed in the same window
+    pub send_button: bool,
+    /// the window has a button that would pay, delete or submit (the form's likely default button)
+    pub risky_default: Option<Risk>,
+    /// the page address or place of the working window, when readable
+    pub site: String,
+}
+
+/// Desktop messaging, mail and AI-assistant apps, by exe name (exact stem).
+const MESSENGER_EXES: &[&str] = &["whatsapp", "telegram", "slack", "teams", "ms-teams", "discord", "signal", "skype", "viber", "wechat", "line", "thunderbird", "outlook", "olk", "hxoutlook", "chatgpt", "claude", "antigravity", "messenger", "zoom"];
+/// Messaging, mail, social and AI-chat sites, by host.
+const MESSENGER_HOSTS: &[&str] = &[
+    "web.whatsapp.com", "whatsapp.com", "mail.google.com", "gmail.com", "outlook.live.com", "outlook.office.com", "outlook.office365.com", "app.slack.com", "slack.com", "discord.com", "web.telegram.org", "telegram.org", "teams.microsoft.com", "teams.live.com", "messenger.com", "instagram.com", "facebook.com", "linkedin.com", "x.com", "twitter.com", "reddit.com", "mail.yahoo.com", "proton.me", "mail.proton.me", "chatgpt.com", "chat.openai.com", "claude.ai", "gemini.google.com", "copilot.microsoft.com", "perplexity.ai", "signal.org",
+];
+/// The name a messenger page uses for itself in a window title ("... - Gmail", "WhatsApp").
+const MESSENGER_NAMES: &[&str] = &["whatsapp", "telegram", "slack", "teams", "microsoft teams", "discord", "messenger", "instagram", "gmail", "outlook", "facebook", "linkedin", "twitter", "reddit", "chatgpt", "claude", "gemini", "copilot", "perplexity", "signal", "yahoo mail", "proton mail", "messages"];
+/// Desktop editors where Enter is a new line.
+const EDITORS: &[&str] = &["code", "cursor", "notepad", "notepad++", "winword", "wordpad", "devenv", "sublime_text", "idea64", "pycharm64", "excel", "powerpnt", "onenote", "obsidian", "windowsterminal", "cmd", "powershell", "pwsh", "wt"];
+/// Web document editors: by host, or by the name at the end of the title.
+const DOC_HOSTS: &[&str] = &["docs.google.com", "sheets.google.com", "slides.google.com", "notion.so", "notion.site", "word.office.com", "excel.office.com", "onedrive.live.com", "officeapps.live.com", "office.live.com", "overleaf.com", "coda.io", "dropbox.com", "paper.dropbox.com", "hackmd.io", "etherpad.org"];
+const DOC_TITLES: &[&str] = &["google docs", "google sheets", "google slides", "notion", "word", "excel", "powerpoint", "word online", "overleaf"];
+
+fn stem(app: &str) -> String {
+    app.to_lowercase().rsplit(['\\', '/']).next().unwrap_or("").trim_end_matches(".exe").to_string()
+}
+
+fn is_browser_app(app: &str) -> bool {
+    matches!(stem(app).as_str(), "chrome" | "msedge" | "firefox" | "brave" | "opera" | "vivaldi" | "arc")
+}
+
+fn host_of(site: &str) -> String {
+    let s = site.trim().to_lowercase();
+    let s = s.split("://").last().unwrap_or("").to_string();
+    s.split(['/', '?', '#']).next().unwrap_or("").trim_start_matches("www.").to_string()
+}
+
+fn host_matches(site: &str, list: &[&str]) -> bool {
+    let h = host_of(site);
+    !h.is_empty() && list.iter().any(|d| h == *d || h.ends_with(&format!(".{d}")))
+}
+
+fn words_of(s: &str) -> Vec<String> {
+    s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect()
+}
+
+/// The first or last part of a window title ("Inbox (3) - a@b.com - Gmail" -> "gmail"), without counters.
+fn title_ends(title: &str) -> Vec<String> {
+    let parts: Vec<&str> = title.split([' ']).collect::<Vec<_>>();
+    let _ = parts;
+    let norm = title.replace(" \u{2013} ", " - ").replace(" | ", " - ").replace(" \u{2014} ", " - ");
+    let segs: Vec<String> = norm.split(" - ").map(|p| p.trim().to_lowercase()).filter(|p| !p.is_empty()).collect();
+    let clean = |p: &String| words_of(p).into_iter().filter(|w| !w.chars().all(|c| c.is_ascii_digit()) && !["web", "app", "desktop", "online", "inbox", "for"].contains(&w.as_str())).collect::<Vec<_>>().join(" ");
+    let mut v = Vec::new();
+    if let Some(f) = segs.first() {
+        v.push(clean(f));
+    }
+    if let Some(l) = segs.last() {
+        v.push(clean(l));
+    }
+    v
+}
+
+/// A messenger, mail or AI-chat app or site. Desktop apps by exe name; browsers by address when readable, else the
+/// app-name position of the title. A page or file merely called "Signal processing" is not one.
+pub fn known_messenger(app: &str, title: &str, site: &str) -> bool {
+    let st = stem(app);
+    if !is_browser_app(app) {
+        return MESSENGER_EXES.contains(&st.as_str()) || st.starts_with("whatsapp") || st.starts_with("telegram");
+    }
+    if !host_of(site).is_empty() && host_of(site).contains('.') {
+        return host_matches(site, MESSENGER_HOSTS);
+    }
+    title_ends(title).iter().any(|e| MESSENGER_NAMES.contains(&e.as_str()))
+}
+
+fn is_doc_editor(app: &str, title: &str, site: &str) -> bool {
+    let st = stem(app);
+    if !is_browser_app(app) {
+        return EDITORS.contains(&st.as_str());
+    }
+    if host_of(site).contains('.') {
+        return host_matches(site, DOC_HOSTS);
+    }
+    title.to_lowercase().rsplit(" - ").next().map_or(false, |l| DOC_TITLES.contains(&l.trim()))
+}
+
+fn name_suggests_message(name: &str) -> bool {
+    let w = words_of(name);
+    ["message", "messages", "reply", "comment", "comments", "post", "chat", "compose", "prompt", "ask", "caption", "dm"].iter().any(|k| w.iter().any(|x| x == k))
+}
+
+/// A search or address field: judged by whole words. "Search messages" is a search; "Message Findlay" is not.
+fn name_is_search(name: &str) -> bool {
+    let w = words_of(name);
+    let has = |k: &str| w.iter().any(|x| x == k);
+    ["search", "find", "filter", "address", "url", "omnibox"].iter().any(|k| has(k))
+}
+
+/// Enter, Ctrl+Enter and friends submit; Shift+Enter and Alt+Enter only add a line or open properties.
+pub fn is_submit_key(keys: &str) -> bool {
+    let k = keys.to_lowercase().replace(' ', "");
+    matches!(k.as_str(), "enter" | "return" | "ctrl+enter" | "ctrl+return" | "ctrl+shift+enter" | "cmd+enter" | "numpadenter")
+}
+
+pub fn has_newline(text: &str) -> bool {
+    text.contains('\n') || text.contains('\r')
+}
+
+/// Would Enter (or a typed newline) send something? Asks in message composers, and for Enter in a form whose
+/// default button is risky. Search boxes, address bars, filters, documents and code editors never ask.
+/// `ctx` describes the WORKING window (never whatever happens to be in front).
+pub fn enter_risk(ctx: &FieldCtx) -> Option<Risk> {
+    let send = |why: String| Some(Risk { category: "send", reason: why, command: None });
+    let messenger = known_messenger(&ctx.app, &ctx.title, &ctx.site);
+    let search = ctx.readable && name_is_search(&ctx.field_name);
+    let composer_name = name_suggests_message(&ctx.field_name);
+    if !messenger && is_doc_editor(&ctx.app, &ctx.title, &ctx.site) {
+        // the document body never asks; its comment box does
+        return if ctx.readable && composer_name && !search { send(format!("Enter would send what is typed in \"{}\"", ctx.field_name)) } else { None };
+    }
+    if !ctx.readable {
+        return if messenger { send("Enter may send a message here and the focused field can't be read".into()) } else { None };
+    }
+    if search {
+        return None;
+    }
+    if let Some(r) = &ctx.risky_default {
+        return Some(Risk { category: r.category, reason: format!("Enter may press the form's \"{}\" button", r.reason), command: None });
+    }
+    // in a messaging or mail app any focused field that isn't clearly a search or address field asks (any language)
+    if messenger || composer_name || ctx.send_button {
+        return send(format!("Enter would send what is typed in \"{}\"", if ctx.field_name.is_empty() { "the message field" } else { &ctx.field_name }));
+    }
+    None
+}
+
+/// A click can be judged by what the model said, what is really under the point, and the listed element;
+/// the riskiest wins. Returns the risk and, when it came from a real name, that name (shown on the card).
+pub fn click_risk_ctx(a: &Action, kind: Option<&str>, under: Option<&str>, listed: Option<&str>) -> Option<(Risk, Option<String>)> {
+    let Action::Click { target, .. } = a else { return None };
+    let rank = |r: &Risk| match r.category {
+        "pay" => 5,
+        "delete" | "permanent_delete" => 4,
+        "uninstall" => 4,
+        "send" => 3,
+        "signout" => 2,
+        _ => 1,
+    };
+    let mut best: Option<(Risk, Option<String>)> = risky_for(a, kind).map(|r| (r, None));
+    for name in [under, listed].into_iter().flatten().filter(|n| !n.trim().is_empty()) {
+        let probe = Action::Click { x: 0, y: 0, button: "left".into(), count: 1, target: name.to_string() };
+        if let Some(r) = risky_for(&probe, kind) {
+            if best.as_ref().map_or(true, |(b, _)| rank(&r) > rank(b)) {
+                best = Some((r, Some(name.to_string())));
+            }
+        }
+    }
+    let _ = target;
+    best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn click(t: &str) -> Action {
+        Action::Click { x: 1, y: 1, button: "left".into(), count: 1, target: t.into() }
+    }
+    #[test]
+    fn choice_controls_are_not_send_pay_or_delete_by_their_label() {
+        let r = |t: &str, k: &str| risky_for(&click(t), Some(k));
+        // the live false alarm
+        assert!(r("Send me the staff newsletter", "CheckBox").is_none());
+        assert!(r("Email me about order updates", "CheckBox").is_none());
+        assert!(r("Pay monthly", "Radio").is_none());
+        assert!(r("Pay monthly", "ListItem").is_none(), "a dropdown option");
+        assert!(r("Annual plan", "ListItem").is_none(), "picking a list item");
+        assert!(r("Send to everyone", "ComboBox").is_none(), "opening a dropdown");
+        assert!(r("Send", "Edit").is_none(), "focusing a field");
+        assert!(r("Submit", "Tab").is_none(), "switching tabs");
+        // the control's own effect, and consent boxes, still ask
+        assert_eq!(r("Delete my account", "CheckBox").unwrap().category, "delete");
+        assert_eq!(r("Enable automatic payments", "CheckBox").unwrap().category, "pay");
+        assert!(r("I agree to the terms and conditions", "CheckBox").is_some());
+        assert!(r("I accept the privacy policy", "Radio").is_some());
+        // buttons, links and menu items keep asking exactly as before
+        for k in ["Button", "Link", "MenuItem", "TreeItem"] {
+            assert_eq!(r("Send", k).unwrap().category, "send", "{k}");
+            assert_eq!(r("Submit", k).unwrap().category, "send", "{k}");
+            assert_eq!(r("Delete", k).unwrap().category, "delete", "{k}");
+        }
+        assert!(r("Search", "Button").is_none());
+        // an unknown control type asks, as today
+        assert_eq!(risky_for(&click("Send me the staff newsletter"), None).unwrap().category, "send");
+        assert_eq!(risky(&click("Send me the staff newsletter")).unwrap().category, "send");
+        // Enter is judged with the focused field (see `enter_risk`), not by `risky_for`
+        assert!(risky_for(&Action::PressKeys { keys: "enter".into() }, None).is_none());
+        assert_eq!(kind_of_ct(50002), Some("CheckBox"));
+        assert_eq!(kind_of_ct(50013), Some("Radio"));
+        assert_eq!(kind_of_ct(12345), None);
+    }
+    #[test]
+    fn profile_asks_only_for_accounts_and_not_for_plain_forms() {
+        for ok in ["Save profile", "View profile", "Edit profile", "Update profile", "Profile"] {
+            assert!(risky(&click(ok)).is_none(), "{ok}");
+        }
+        for ask in ["Switch profile", "Choose a profile", "Add another profile", "Delete profile", "Remove profile", "Sign in to your profile", "Manage browser profiles", "Guest profile"] {
+            assert!(risky(&click(ask)).is_some(), "{ask}");
+        }
+        // other risky words on the same button still count
+        assert_eq!(risky(&click("Save profile and send")).unwrap().category, "send");
+        assert!(risky(&click("Delete profile")).is_some());
+        // passwords, security, recovery and payment details ask
+        for ask in ["Change password", "Reset password", "Security settings", "Recovery email", "Payment method", "Billing details"] {
+            assert!(risky(&click(ask)).is_some(), "{ask}");
+        }
+        // ordinary uses of whole words that look risky
+        assert!(risky(&click("Sort order")).is_none());
+        assert!(risky(&click("Order by date")).is_none());
+        assert!(risky(&click("Format text")).is_none());
+        assert_eq!(risky(&click("Format drive")).unwrap().category, "uninstall");
+        assert_eq!(risky(&click("Place order")).unwrap().category, "pay");
+    }
+    #[test]
+    fn categories() {
+        assert_eq!(risky(&click("Send")).unwrap().category, "send");
+        assert_eq!(risky(&click("Delete forever")).unwrap().category, "delete");
+        assert_eq!(risky(&click("Buy now")).unwrap().category, "pay");
+        assert_eq!(risky(&click("Sign out")).unwrap().category, "signout");
+        assert_eq!(risky(&click("Account settings")).unwrap().category, "signin");
+        assert!(risky(&click("Search")).is_none());
+        let sh = risky(&Action::TypeText { text: "rm -rf /tmp".into(), replace: false }).unwrap();
+        assert_eq!((sh.category, sh.command.as_deref()), ("shell", Some("rm -rf /tmp")));
+        assert_eq!(risky(&Action::PressKeys { keys: "shift+delete".into() }).unwrap().category, "permanent_delete");
+    }
+}
+
+#[cfg(test)]
+mod enter_tests {
+    use super::*;
+    fn ctx(app: &str, title: &str, name: &str, kind: &str) -> FieldCtx {
+        FieldCtx { app: app.into(), title: title.into(), field_name: name.into(), field_kind: kind.into(), readable: true, ..Default::default() }
+    }
+    fn click(t: &str) -> Action {
+        Action::Click { x: 1, y: 1, button: "left".into(), count: 1, target: t.into() }
+    }
+    #[test]
+    fn enter_in_a_message_composer_asks() {
+        assert_eq!(enter_risk(&ctx("WhatsApp.exe", "WhatsApp", "Type a message", "Edit")).unwrap().category, "send");
+        assert!(enter_risk(&ctx("slack.exe", "Slack - team", "Message #general", "Edit")).is_some());
+        assert!(enter_risk(&ctx("chrome.exe", "Inbox - Gmail", "Message Body", "Document")).is_some());
+        assert!(enter_risk(&ctx("chrome.exe", "Some page", "Add a comment", "Edit")).is_some(), "name suggests a comment");
+        let mut c = ctx("chrome.exe", "A forum", "Your answer", "Document");
+        c.send_button = true;
+        assert!(enter_risk(&c).is_some(), "a Post button belongs to it");
+        // the form whose default button is risky
+        let mut f = ctx("chrome.exe", "Checkout", "Full name", "Edit");
+        f.risky_default = Some(Risk { category: "pay", reason: "Place order".into(), command: None });
+        assert_eq!(enter_risk(&f).unwrap().category, "pay");
+    }
+    #[test]
+    fn enter_in_search_boxes_documents_and_editors_does_not_ask() {
+        assert!(enter_risk(&ctx("chrome.exe", "Google", "Search", "Edit")).is_none());
+        assert!(enter_risk(&ctx("chrome.exe", "Page", "Address and search bar", "Edit")).is_none());
+        assert!(enter_risk(&ctx("chrome.exe", "Table", "Filter results", "Edit")).is_none());
+        assert!(enter_risk(&ctx("Code.exe", "main.rs - Visual Studio Code", "Editor content", "Document")).is_none());
+        assert!(enter_risk(&ctx("notepad.exe", "Untitled", "Text editor", "Document")).is_none());
+        assert!(enter_risk(&ctx("WINWORD.EXE", "Report", "Page 1 content", "Document")).is_none());
+        assert!(enter_risk(&ctx("chrome.exe", "Settings", "Display name", "Edit")).is_none(), "an ordinary form field");
+    }
+    #[test]
+    fn an_unreadable_field_asks_only_in_a_known_messenger() {
+        let mut c = ctx("WhatsApp.exe", "WhatsApp", "", "");
+        c.readable = false;
+        assert!(enter_risk(&c).is_some());
+        c.app = "paint.exe".into();
+        c.title = "Untitled - Paint".into();
+        assert!(enter_risk(&c).is_none());
+    }
+    #[test]
+    fn which_keys_submit() {
+        for k in ["Enter", "return", "Ctrl+Enter", "ctrl + enter", "Ctrl+Shift+Enter"] {
+            assert!(is_submit_key(k), "{k}");
+        }
+        for k in ["shift+enter", "alt+enter", "tab", "escape", "ctrl+a"] {
+            assert!(!is_submit_key(k), "{k}");
+        }
+        assert!(has_newline("line one\nline two") && has_newline("a\r\nb") && !has_newline("one line"));
+    }
+    #[test]
+    fn a_vague_description_over_a_real_send_or_delete_button_asks() {
+        for vague in ["here", "ok", "the button", ""] {
+            let (r, name) = click_risk_ctx(&click(vague), Some("Button"), Some("Send"), None).unwrap_or_else(|| panic!("{vague}"));
+            assert_eq!(r.category, "send");
+            assert_eq!(name.as_deref(), Some("Send"), "the card shows the real name");
+        }
+        let (r, name) = click_risk_ctx(&click("the button"), Some("Button"), Some("Export"), Some("Delete all")).unwrap();
+        assert_eq!((r.category, name.as_deref()), ("delete", Some("Delete all")));
+        // the riskier of the two wins
+        let (r, _) = click_risk_ctx(&click("Send"), Some("Button"), Some("Pay now"), None).unwrap();
+        assert_eq!(r.category, "pay");
+        // nothing risky anywhere
+        assert!(click_risk_ctx(&click("Open"), Some("Button"), Some("Cancel"), Some("Help")).is_none());
+        // the choice-control rule still applies to the real name
+        assert!(click_risk_ctx(&click("tick it"), Some("CheckBox"), Some("Send me the staff newsletter"), None).is_none());
+    }
+    #[test]
+    fn list_items_that_are_actions_ask_and_dropdown_options_do_not() {
+        for ask in ["Delete", "Log out", "Send", "Delete conversation", "Remove from list", "Sign out"] {
+            assert!(risky_for(&click(ask), Some("ListItem")).is_some(), "{ask}");
+        }
+        for ok in ["Pay monthly", "Monthly plan", "Annual", "Sending options"] {
+            assert!(risky_for(&click(ok), Some("ListItem")).is_none(), "{ok}");
+        }
+    }
+    #[test]
+    fn order_words_match_whole_words_only() {
+        for ask in ["Begin order", "Join order", "Place order", "Confirm order", "Order now"] {
+            assert!(risky_text(ask).is_some(), "{ask}");
+        }
+        for ok in ["Sort order", "Order by date", "Put in order", "Order history"] {
+            assert!(risky_text(ok).is_none(), "{ok}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod enter_tests_2 {
+    use super::*;
+    fn ctx(app: &str, title: &str, site: &str, name: &str, kind: &str) -> FieldCtx {
+        FieldCtx { app: app.into(), title: title.into(), site: site.into(), field_name: name.into(), field_kind: kind.into(), readable: true, ..Default::default() }
+    }
+    #[test]
+    fn any_field_in_a_messenger_asks_in_any_language() {
+        assert!(enter_risk(&ctx("WhatsApp.exe", "WhatsApp", "", "Type to Sam", "Edit")).is_some());
+        assert!(enter_risk(&ctx("chrome.exe", "(2) WhatsApp", "web.whatsapp.com", "Escribe un mensaje", "Edit")).is_some());
+        assert!(enter_risk(&ctx("slack.exe", "Slack", "", "", "ComboBox")).is_some());
+        // but a clear search field in the same app does not
+        assert!(enter_risk(&ctx("WhatsApp.exe", "WhatsApp", "", "Search or start a new chat", "Edit")).is_none());
+        assert!(enter_risk(&ctx("slack.exe", "Slack", "", "Search messages", "Edit")).is_none(), "search wins over the word messages");
+    }
+    #[test]
+    fn search_is_judged_by_whole_words() {
+        assert!(enter_risk(&ctx("chrome.exe", "Chat - Gmail", "mail.google.com", "Message Findlay", "Edit")).is_some());
+        assert!(enter_risk(&ctx("WhatsApp.exe", "WhatsApp", "", "Query team", "Edit")).is_some(), "query inside a chat name");
+        assert!(enter_risk(&ctx("WhatsApp.exe", "WhatsApp", "", "Find in chat", "Edit")).is_none());
+    }
+    #[test]
+    fn document_editors_do_not_ask_for_enter_in_the_body_but_their_comment_box_does() {
+        for (app, title, site) in [("chrome.exe", "Plan - Google Docs", "docs.google.com"), ("chrome.exe", "Notes - Notion", "notion.so"), ("chrome.exe", "Report - Word", ""), ("WINWORD.EXE", "Report", "")] {
+            let mut c = ctx(app, title, site, "Document body", "Document");
+            c.send_button = true; // Share / Comment buttons exist
+            assert!(enter_risk(&c).is_none(), "{title}");
+            let mut cm = ctx(app, title, site, "Add a comment", "Edit");
+            cm.send_button = true;
+            assert!(enter_risk(&cm).is_some(), "{title} comment box");
+        }
+    }
+    #[test]
+    fn messengers_are_recognised_by_exe_address_or_title_position_not_substring() {
+        assert!(known_messenger("WhatsApp.exe", "WhatsApp", ""));
+        assert!(known_messenger("chrome.exe", "anything", "https://mail.google.com/mail/u/0/"));
+        assert!(known_messenger("chrome.exe", "Inbox (3) - me@x.com - Gmail", ""));
+        assert!(known_messenger("chrome.exe", "(2) WhatsApp", ""));
+        assert!(!known_messenger("chrome.exe", "Signal processing - Wikipedia", ""));
+        assert!(!known_messenger("chrome.exe", "Gemini constellation - Wikipedia", ""));
+        assert!(!known_messenger("chrome.exe", "Signal processing notes.pdf", "example.org"));
+        assert!(!known_messenger("notepad.exe", "Gmail notes.txt", ""), "a file called Gmail in an editor");
+        let mut c = ctx("chrome.exe", "Signal processing - Wikipedia", "", "Edit summary", "Edit");
+        c.readable = true;
+        assert!(enter_risk(&c).is_none());
+    }
+}

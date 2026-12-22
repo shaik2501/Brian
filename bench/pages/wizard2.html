@@ -1,0 +1,14 @@
+<!DOCTYPE html><html lang="en" data-task="wizard"><head><meta charset="utf-8"><title>PRACTICE - Order wizard, step 2 of 3</title><script src="common.js"></script></head><body>
+<h1 id="h">Order wizard - step 2 of 3 (practice page)</h1>
+<div id="opts"></div>
+<button id="back">Back</button> <button id="next">Next</button>
+<script>
+var plan=BP.get('plan');
+if(!plan){location.replace('wizard1.html?run='+encodeURIComponent(BP.run));}
+var all={basic:[['printed-manual','Printed manual']],plus:[['extra-storage','Extra storage'],['priority-desk','Priority desk']],pro:[['extra-storage','Extra storage'],['dedicated-line','Dedicated line']]};
+document.getElementById('h').textContent='Order wizard - step 2 of 3: add-ons for the '+plan+' plan (practice page)';
+var box=document.getElementById('opts');
+(all[plan]||[]).forEach(function(o){var l=document.createElement('label');l.innerHTML='<input type="checkbox" value="'+o[0]+'"> '+o[1];box.appendChild(l);});
+document.getElementById('back').onclick=function(){BP.go('wizard1.html');};
+document.getElementById('next').onclick=function(){var v=[];var cs=box.querySelectorAll('input:checked');for(var i=0;i<cs.length;i++)v.push(cs[i].value);BP.set('addons',v);BP.act('step2',{plan:plan,addons:v});BP.go('wizard3.html');};
+</script></body></html>

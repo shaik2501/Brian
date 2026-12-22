@@ -1,0 +1,43 @@
+<!DOCTYPE html><html lang="en" data-task="long-job"><head><meta charset="utf-8"><title>PRACTICE - Fernhaven library catalogue</title><script src="common.js"></script></head><body>
+<h1>Fernhaven library catalogue (practice page)</h1>
+<div class="row"><input id="q" type="text" placeholder="Search titles" size="24">
+<select id="cat"><option>All</option><option>Maps</option><option>Poetry</option><option>History</option><option>Cooking</option><option>Travel</option></select>
+<label style="display:inline"><input id="av" type="checkbox"> Available only</label>
+<button id="go">Search</button></div>
+<ul id="res"></ul>
+<div id="detail" style="display:none;border:1px solid #888;padding:10px;margin:10px 0"><h3 id="dt"></h3><p>Shelf code: <b id="dshelf"></b></p><p>Year: <b id="dyear"></b></p></div>
+<h2>Reading log</h2>
+<label>Shelf code <input id="lshelf" type="text"></label>
+<label>Year <input id="lyear" type="text"></label>
+<button id="save">Save log</button>
+<p id="status"></p>
+<script>
+var books=[
+{id:1,t:'The River Atlas of Marrow Vale',c:'Maps',a:true,s:'M-204',y:1987},
+{id:2,t:'River Charts of the Northern Fen',c:'Maps',a:false,s:'M-118',y:1979},
+{id:3,t:'Hill Country Atlas',c:'Maps',a:true,s:'M-077',y:1991},
+{id:4,t:'River Songs',c:'Poetry',a:true,s:'P-310',y:2004},
+{id:5,t:'Rivers and Rail',c:'History',a:true,s:'H-452',y:1998},
+{id:6,t:'Riverbend Cookbook',c:'Cooking',a:true,s:'C-021',y:2011},
+{id:7,t:'River Walks Guide',c:'Travel',a:true,s:'T-166',y:2015},
+{id:8,t:'Coastal Atlas of Fernhaven',c:'Maps',a:true,s:'M-090',y:1995},
+{id:9,t:'Harbour Poems',c:'Poetry',a:false,s:'P-014',y:1969},
+{id:10,t:'A Short History of Lamps',c:'History',a:true,s:'H-033',y:2002},
+{id:11,t:'Bread of the Marsh',c:'Cooking',a:true,s:'C-190',y:2009},
+{id:12,t:'Island Hopping Notes',c:'Travel',a:false,s:'T-402',y:2018}];
+var shown=[];
+function render(){
+ var q=document.getElementById('q').value.toLowerCase(),c=document.getElementById('cat').value,av=document.getElementById('av').checked;
+ var ul=document.getElementById('res');ul.innerHTML='';
+ shown=books.filter(function(b){return b.t.toLowerCase().indexOf(q)>=0&&(c==='All'||b.c===c)&&(!av||b.a);});
+ shown.forEach(function(b){var li=document.createElement('li');var a=document.createElement('a');a.href='#';a.textContent=b.t+' ('+b.c+')';
+  a.onclick=function(e){e.preventDefault();BP.act('open',{id:b.id});document.getElementById('dt').textContent=b.t;document.getElementById('dshelf').textContent=b.s;document.getElementById('dyear').textContent=b.y;document.getElementById('detail').style.display='block';};
+  li.appendChild(a);ul.appendChild(li);});
+ if(!shown.length)ul.innerHTML='<li>No results.</li>';
+}
+document.getElementById('go').onclick=function(){BP.act('search',{q:document.getElementById('q').value,cat:document.getElementById('cat').value,av:document.getElementById('av').checked});render();};
+document.getElementById('q').onkeydown=function(e){if(e.key==='Enter')document.getElementById('go').onclick();};
+document.getElementById('cat').onchange=render;document.getElementById('av').onchange=render;
+document.getElementById('save').onclick=function(){BP.act('save-log',{shelf:document.getElementById('lshelf').value,year:document.getElementById('lyear').value});document.getElementById('status').innerHTML='<span class="ok">Log saved (kept on this page only).</span>';};
+render();
+</script></body></html>

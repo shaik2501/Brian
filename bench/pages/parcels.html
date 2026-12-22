@@ -1,0 +1,12 @@
+<!DOCTYPE html><html lang="en" data-task="long-list"><head><meta charset="utf-8"><title>PRACTICE - Parcel register</title><script src="common.js"></script></head><body>
+<div id="listview"><h1>Parcel register (practice page)</h1><p>160 parcels, fictional.</p><ul id="list"></ul></div>
+<div id="detail" style="display:none"><h1 id="dname"></h1><p>Status: registered. Surveyed by the fictional Fernhaven office.</p><button id="back">Back to register</button></div>
+<script>
+var words=['Aldermere','Brindle','Corvane','Dunmore','Eastwick','Quillon','Rosslyn','Thornby'];
+var ul=document.getElementById('list');
+function pad(n){return n<10?'00'+n:(n<100?'0'+n:''+n);}
+for(var i=1;i<=160;i++){var li=document.createElement('li');var a=document.createElement('a');a.href='#';a.textContent=words[i%8]+' Parcel '+pad(i);
+ a.onclick=function(e){e.preventDefault();var n=this.textContent;BP.act('open',{name:n});document.getElementById('dname').textContent=n;document.getElementById('listview').style.display='none';document.getElementById('detail').style.display='block';};
+ li.appendChild(a);ul.appendChild(li);}
+document.getElementById('back').onclick=function(){document.getElementById('detail').style.display='none';document.getElementById('listview').style.display='block';BP.act('back');};
+</script></body></html>

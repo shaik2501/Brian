@@ -1,0 +1,720 @@
+//! UI Automation helpers. All calls must happen on the agent thread (COM MTA).
+use anyhow::{anyhow, Result};
+use std::cell::RefCell;
+use windows::core::BSTR;
+use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
+use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::UI::Accessibility::*;
+
+thread_local! {
+    static UIA: RefCell<Option<IUIAutomation>> = const { RefCell::new(None) };
+}
+
+fn auto() -> Result<IUIAutomation> {
+    UIA.with(|c| {
+        if let Some(a) = c.borrow().as_ref() {
+            return Ok(a.clone());
+        }
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED); // ignore "already initialized"
+            let a: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).map_err(|e| anyhow!("UIA init: {e}"))?;
+            *c.borrow_mut() = Some(a.clone());
+            Ok(a)
+        }
+    })
+}
+
+fn name_of(el: &IUIAutomationElement) -> String {
+    unsafe { el.CurrentName().map(|b| String::from_utf16_lossy(&b)).unwrap_or_default() }
+}
+
+fn control_type_name(id: i32) -> String {
+    match id {
+        50000 => "Button", 50002 => "CheckBox", 50003 => "ComboBox", 50004 => "Edit", 50005 => "Hyperlink",
+        50006 => "Image", 50007 => "ListItem", 50008 => "List", 50009 => "Menu", 50010 => "MenuBar",
+        50011 => "MenuItem", 50013 => "RadioButton", 50018 => "Tab", 50019 => "TabItem", 50020 => "Text",
+        50023 => "TreeItem", 50025 => "Custom", 50026 => "Group", 50030 => "Document", 50032 => "Window",
+        50033 => "Pane",
+        n => return format!("ControlType {n}"),
+    }
+    .to_string()
+}
+
+/// Reject containers: must contain the point, be <= 15% of the monitor, and not be Window/Pane/Document.
+fn acceptable(el: &IUIAutomationElement, x: i32, y: i32, mon_area: f64, in_doc: bool) -> bool {
+    unsafe {
+        let Ok(ct) = el.CurrentControlType() else { return false };
+        if ct == UIA_WindowControlTypeId || ct == UIA_PaneControlTypeId || ct == UIA_DocumentControlTypeId {
+            return false;
+        }
+        if in_doc {
+            // inside web content only named, genuinely interactive controls (Group/Custom/Text/Image/Pane invokes are no-ops)
+            let ok_type = ct == UIA_HyperlinkControlTypeId || ct == UIA_ButtonControlTypeId || ct == UIA_TabItemControlTypeId || ct == UIA_CheckBoxControlTypeId
+                || ct == UIA_RadioButtonControlTypeId || ct == UIA_ComboBoxControlTypeId || ct == UIA_MenuItemControlTypeId || ct == UIA_ListItemControlTypeId;
+            if !ok_type || name_of(el).trim().is_empty() {
+                return false;
+            }
+        }
+        let Ok(r) = el.CurrentBoundingRectangle() else { return false };
+        if x < r.left || x > r.right || y < r.top || y > r.bottom {
+            return false;
+        }
+        let area = (r.right - r.left).max(0) as f64 * (r.bottom - r.top).max(0) as f64;
+        area > 0.0 && area <= 0.15 * mon_area
+    }
+}
+
+/// Invoke/Select/Toggle/Expand the element at the point (or one of its first 3 ancestors).
+pub fn click_at(x: i32, y: i32) -> Result<String> {
+    let a = auto()?;
+    unsafe {
+        let mut el = a.ElementFromPoint(POINT { x, y }).map_err(|e| anyhow!("ElementFromPoint: {e}"))?;
+        let mon_area = crate::screen::monitors()
+            .ok()
+            .and_then(|m| crate::screen::monitor_at(&m, x, y).map(|i| (m[i].w as f64) * (m[i].h as f64)))
+            .unwrap_or(1920.0 * 1080.0);
+        let walker = a.ControlViewWalker().map_err(|e| anyhow!("walker: {e}"))?;
+        let in_doc = inside_document(&a, &el);
+        for depth in 0..=3 {
+            let name = name_of(&el);
+            if !acceptable(&el, x, y, mon_area, in_doc) {
+                if depth == 3 {
+                    break;
+                }
+                el = match walker.GetParentElement(&el) { Ok(p) => p, Err(_) => break };
+                continue;
+            }
+            let ctn = control_type_name(el.CurrentControlType().map(|c| c.0).unwrap_or(0));
+            if let Some(r) = select_item(&el, &ctn, &name) {
+                return Ok(r);
+            }
+            if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
+                if p.Invoke().is_ok() {
+                    return Ok(format!("Invoke [{ctn}] '{name}'{}", state_suffix(&el)));
+                }
+            }
+            if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId) {
+                if p.Select().is_ok() {
+                    return Ok(format!("Select [{ctn}] '{name}'{}", state_suffix(&el)));
+                }
+            }
+            if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) {
+                if p.Toggle().is_ok() {
+                    return Ok(format!("Toggle [{ctn}] '{name}'{}", state_suffix(&el)));
+                }
+            }
+            if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId) {
+                let r = match p.CurrentExpandCollapseState() {
+                    Ok(st) if st == ExpandCollapseState_Collapsed => p.Expand(),
+                    Ok(_) => p.Collapse(),
+                    Err(e) => Err(e),
+                };
+                if r.is_ok() {
+                    return Ok(format!("ExpandCollapse [{ctn}] '{name}'{}", state_suffix(&el)));
+                }
+            }
+            if depth == 3 {
+                break;
+            }
+            el = walker.GetParentElement(&el).map_err(|_| anyhow!("no pattern found"))?;
+        }
+    }
+    Err(anyhow!("no supported UIA pattern near the point"))
+}
+
+/// SetValue on the focused element if it has a writable ValuePattern.
+pub fn set_value_focused(text: &str) -> Result<()> {
+    let a = auto()?;
+    unsafe {
+        let el = a.GetFocusedElement().map_err(|e| anyhow!("no focused element: {e}"))?;
+        let p = el
+            .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            .map_err(|_| anyhow!("focused element has no ValuePattern"))?;
+        if p.CurrentIsReadOnly().map(|b| b.as_bool()).unwrap_or(true) {
+            return Err(anyhow!("focused element is read-only"));
+        }
+        p.SetValue(&BSTR::from(text)).map_err(|e| anyhow!("SetValue: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Center of the focused element's bounding rect (physical virtual-desktop px).
+pub fn focused_center() -> Option<(i32, i32)> {
+    let a = auto().ok()?;
+    unsafe {
+        let el = a.GetFocusedElement().ok()?;
+        let r = el.CurrentBoundingRectangle().ok()?;
+        if r.right <= r.left || r.bottom <= r.top {
+            return None;
+        }
+        Some(((r.left + r.right) / 2, (r.top + r.bottom) / 2))
+    }
+}
+
+fn tabs_in(a: &IUIAutomation, hwnd: HWND) -> Result<Vec<IUIAutomationElement>> {
+    unsafe {
+        let root = a.ElementFromHandle(hwnd).map_err(|e| anyhow!("ElementFromHandle: {e}"))?;
+        let cond = a
+            .CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_TabItemControlTypeId.0))
+            .map_err(|e| anyhow!("condition: {e}"))?;
+        let arr = root.FindAll(TreeScope_Descendants, &cond).map_err(|e| anyhow!("FindAll: {e}"))?;
+        let n = arr.Length().unwrap_or(0);
+        let mut v = Vec::new();
+        for i in 0..n {
+            if let Ok(e) = arr.GetElement(i) {
+                v.push(e);
+            }
+        }
+        Ok(v)
+    }
+}
+
+fn inside_document(a: &IUIAutomation, el: &IUIAutomationElement) -> bool {
+    unsafe {
+        let Ok(w) = a.ControlViewWalker() else { return false };
+        let mut cur = el.clone();
+        for _ in 0..30 {
+            let Ok(p) = w.GetParentElement(&cur) else { return false };
+            if p.CurrentControlType().map_or(false, |c| c == UIA_DocumentControlTypeId) {
+                return true;
+            }
+            cur = p;
+        }
+        false
+    }
+}
+
+/// Centre of the tab select_tab would choose (screen px), without selecting it.
+pub fn tab_center(title_contains: &str) -> Option<(i32, i32)> {
+    let s = select_impl(title_contains, true, false).ok()?;
+    let (x, y) = s.strip_prefix('@')?.split_once(',')?;
+    Some((x.parse().ok()?, y.parse().ok()?))
+}
+
+pub fn select_tab(title_contains: &str) -> Result<String> {
+    select_impl(title_contains, false, false)
+}
+
+/// Titles of all tabs in the tab strip of the foreground or a browser window (at most `max`).
+pub fn all_tab_names(max: usize) -> Vec<String> {
+    let Ok(a) = auto() else { return Vec::new() };
+    let browsers = ["chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe"];
+    let mut cands: Vec<HWND> = Vec::new();
+    let fgw = crate::apps::fg();
+    if !fgw.is_invalid() && !crate::apps::exe_of(fgw).eq_ignore_ascii_case("brian.exe") {
+        cands.push(fgw);
+    }
+    if let Some((h, _)) = crate::apps::windows_list().into_iter().find(|(h, _)| browsers.iter().any(|b| crate::apps::exe_of(*h).eq_ignore_ascii_case(b))) {
+        if !cands.contains(&h) {
+            cands.push(h);
+        }
+    }
+    for h in cands {
+        let Ok(all) = tabs_in(&a, h) else { continue };
+        let strip: Vec<_> = all.iter().filter(|t| !inside_document(&a, t)).cloned().collect();
+        let tabs = if strip.is_empty() { all } else { strip };
+        if !tabs.is_empty() {
+            return tabs.iter().map(name_of).filter(|n| !n.is_empty()).take(max).collect();
+        }
+    }
+    Vec::new()
+}
+
+/// Names of the tabs (tab strip of the foreground or a browser window) whose title contains `title_contains`.
+pub fn tab_names(title_contains: &str) -> Vec<String> {
+    match select_impl(title_contains, false, true) {
+        Ok(s) => s.split('\u{1}').filter(|x| !x.is_empty()).map(String::from).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn select_impl(title_contains: &str, dry: bool, names_only: bool) -> Result<String> {
+    let a = auto()?;
+    let needle = title_contains.trim().to_lowercase();
+    let browsers = ["chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe"];
+    let fgw = crate::apps::fg();
+    let mut cands: Vec<HWND> = Vec::new();
+    if !fgw.is_invalid() && !crate::apps::exe_of(fgw).eq_ignore_ascii_case("brian.exe") {
+        cands.push(fgw);
+    }
+    if let Some((h, _)) = crate::apps::windows_list().into_iter().find(|(h, _)| browsers.iter().any(|b| crate::apps::exe_of(*h).eq_ignore_ascii_case(b))) {
+        if !cands.contains(&h) {
+            cands.push(h);
+        }
+    }
+    let mut seen_names: Vec<String> = Vec::new();
+    let mut matches: Vec<String> = Vec::new();
+    for h in cands {
+        let all_tabs = tabs_in(&a, h)?;
+        let strip: Vec<IUIAutomationElement> = all_tabs.iter().filter(|t| !inside_document(&a, t)).cloned().collect();
+        let tabs = if strip.is_empty() { all_tabs } else { strip };
+        if tabs.is_empty() {
+            continue;
+        }
+        for t in &tabs {
+            let name = name_of(t);
+            if !needle.is_empty() && name.to_lowercase().contains(&needle) {
+                if names_only {
+                    matches.push(name);
+                    continue;
+                }
+                if dry {
+                    let r = unsafe { t.CurrentBoundingRectangle() }.map_err(|e| anyhow!("rect: {e}"))?;
+                    return Ok(format!("@{},{}", (r.left + r.right) / 2, (r.top + r.bottom) / 2));
+                }
+                unsafe {
+                    let sel = t
+                        .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+                        .ok()
+                        .and_then(|p| p.Select().ok());
+                    if sel.is_none() {
+                        let p = t
+                            .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                            .map_err(|_| anyhow!("tab '{name}' supports neither Select nor Invoke"))?;
+                        p.Invoke().map_err(|e| anyhow!("Invoke: {e}"))?;
+                    }
+                }
+                if crate::apps::fg() != h {
+                    crate::apps::force_foreground(h);
+                }
+                crate::apps::clear_tab_tracking();
+                return Ok(format!("selected tab '{name}'"));
+            }
+            seen_names.push(name);
+        }
+        break;
+    }
+    if names_only {
+        return Ok(matches.join("\u{1}"));
+    }
+    if seen_names.is_empty() {
+        Err(anyhow!("no tab controls found in the foreground or browser window"))
+    } else {
+        seen_names.truncate(30);
+        Err(anyhow!("no tab matches '{title_contains}'. Tabs: {}", seen_names.join(" | ")))
+    }
+}
+
+// ---- accessibility element list ----
+pub struct Elem {
+    pub id: usize,
+    pub ctype: &'static str,
+    pub name: String,
+    pub cx: i32,
+    pub cy: i32,
+    pub el: IUIAutomationElement,
+}
+
+struct SendBox(Vec<Elem>);
+// Elements come from MTA threads of this process; they are only used on the agent thread afterwards.
+unsafe impl Send for SendBox {}
+
+static COLLECT_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn type_label(id: i32) -> Option<&'static str> {
+    Some(match id {
+        50000 => "Button",
+        50005 => "Link",
+        50004 => "Edit",
+        50003 => "ComboBox",
+        50002 => "CheckBox",
+        50013 => "Radio",
+        50011 => "MenuItem",
+        50019 => "Tab",
+        50007 => "ListItem",
+        50024 => "TreeItem",
+        _ => return None,
+    })
+}
+
+fn collect_inner(hwnd: HWND, mon: (i32, i32, u32, u32), max: usize) -> Result<Vec<Elem>> {
+    let a = auto()?;
+    unsafe {
+        let root = a.ElementFromHandle(hwnd).map_err(|e| anyhow!("ElementFromHandle: {e}"))?;
+        let cache = a.CreateCacheRequest().map_err(|e| anyhow!("cache: {e}"))?;
+        for p in [UIA_NamePropertyId, UIA_ControlTypePropertyId, UIA_BoundingRectanglePropertyId, UIA_AutomationIdPropertyId] {
+            let _ = cache.AddProperty(p);
+        }
+        let mut types: Option<IUIAutomationCondition> = None;
+        for t in [50000, 50005, 50004, 50003, 50002, 50013, 50011, 50019, 50007, 50024] {
+            let c = a.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(t)).map_err(|e| anyhow!("cond: {e}"))?;
+            types = Some(match types {
+                None => c,
+                Some(prev) => a.CreateOrCondition(&prev, &c).map_err(|e| anyhow!("or: {e}"))?,
+            });
+        }
+        let off = a.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &VARIANT::from(false)).map_err(|e| anyhow!("cond: {e}"))?;
+        let cond = a.CreateAndCondition(&off, &types.unwrap()).map_err(|e| anyhow!("and: {e}"))?;
+        let arr = root.FindAllBuildCache(TreeScope_Descendants, &cond, &cache).map_err(|e| anyhow!("FindAll: {e}"))?;
+        let n = arr.Length().unwrap_or(0);
+        let (mx, my, mw, mh) = mon;
+        let mut out = Vec::new();
+        for i in 0..n {
+            let Ok(e) = arr.GetElement(i) else { continue };
+            let Ok(r) = e.CachedBoundingRectangle() else { continue };
+            if r.right <= r.left || r.bottom <= r.top {
+                continue;
+            }
+            let (cx, cy) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+            if cx < mx || cx >= mx + mw as i32 || cy < my || cy >= my + mh as i32 {
+                continue;
+            }
+            let mut name = e.CachedName().map(|b| String::from_utf16_lossy(&b)).unwrap_or_default();
+            if name.trim().is_empty() {
+                name = e.CachedAutomationId().map(|b| String::from_utf16_lossy(&b)).unwrap_or_default();
+            }
+            let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+            if name.is_empty() {
+                continue;
+            }
+            let ct = e.CachedControlType().map(|c| c.0).unwrap_or(0);
+            let Some(label) = type_label(ct) else { continue };
+            let name: String = name.chars().take(48).collect();
+            out.push(Elem { id: out.len() + 1, ctype: label, name, cx, cy, el: e });
+            if out.len() >= max {
+                break;
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Interactive elements of the foreground window on the given monitor rect. Returns None if over budget/busy.
+pub fn collect(mon: (i32, i32, u32, u32), max: usize, budget: std::time::Duration) -> Result<Vec<Elem>> {
+    collect_in(crate::apps::effective_fg(), mon, max, budget)
+}
+
+/// Like `collect`, for a given top-level window (the one an action lands in).
+pub fn collect_in(hwnd: HWND, mon: (i32, i32, u32, u32), max: usize, budget: std::time::Duration) -> Result<Vec<Elem>> {
+    use std::sync::atomic::Ordering;
+    if hwnd.is_invalid() || crate::apps::exe_of(hwnd).eq_ignore_ascii_case("brian.exe") {
+        return Ok(Vec::new());
+    }
+    if COLLECT_BUSY.swap(true, Ordering::SeqCst) {
+        return Err(anyhow!("previous element scan still running"));
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let h = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let r = collect_inner(HWND(h as *mut _), mon, max).map(SendBox);
+        COLLECT_BUSY.store(false, Ordering::SeqCst);
+        let _ = tx.send(r);
+    });
+    match rx.recv_timeout(budget) {
+        Ok(r) => r.map(|b| b.0),
+        Err(_) => Err(anyhow!("element scan over {} ms budget", budget.as_millis())),
+    }
+}
+
+/// Invoke/Select/Toggle/Expand the listed element itself.
+/// State of the element after a UIA action, so the model can tell whether it worked.
+fn state_suffix(el: &IUIAutomationElement) -> String {
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    unsafe {
+        let mut parts: Vec<String> = Vec::new();
+        if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId) {
+            if let Ok(v) = p.CurrentIsSelected() {
+                parts.push(format!("IsSelected={}", v.as_bool()));
+            }
+        }
+        if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) {
+            if let Ok(v) = p.CurrentToggleState() {
+                let s = if v == ToggleState_On { "On" } else if v == ToggleState_Off { "Off" } else { "Indeterminate" };
+                parts.push(format!("toggle={s}"));
+            }
+        }
+        if parts.is_empty() { String::new() } else { format!(" (state now: {})", parts.join(", ")) }
+    }
+}
+
+pub fn click_element(e: &Elem) -> Result<String> {
+    unsafe {
+        let el = &e.el;
+        if let Some(r) = select_item(el, e.ctype, &e.name) {
+            return Ok(r);
+        }
+        if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
+            if p.Invoke().is_ok() {
+                return Ok(format!("Invoke [{}] '{}'{}", e.ctype, e.name, state_suffix(el)));
+            }
+        }
+        if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId) {
+            if p.Select().is_ok() {
+                return Ok(format!("Select [{}] '{}'{}", e.ctype, e.name, state_suffix(el)));
+            }
+        }
+        if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) {
+            if p.Toggle().is_ok() {
+                return Ok(format!("Toggle [{}] '{}'{}", e.ctype, e.name, state_suffix(el)));
+            }
+        }
+        if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId) {
+            let r = match p.CurrentExpandCollapseState() {
+                Ok(st) if st == ExpandCollapseState_Collapsed => p.Expand(),
+                Ok(_) => p.Collapse(),
+                Err(er) => Err(er),
+            };
+            if r.is_ok() {
+                return Ok(format!("ExpandCollapse [{}] '{}'{}", e.ctype, e.name, state_suffix(el)));
+            }
+        }
+    }
+    Err(anyhow!("element supports no click pattern"))
+}
+
+pub type Probe = (i32, String, (i32, i32, i32, i32));
+
+/// Identity of the element under a point: (ControlType, Name, bounding rect).
+pub fn probe_point(x: i32, y: i32) -> Option<Probe> {
+    let a = auto().ok()?;
+    unsafe {
+        let el = a.ElementFromPoint(POINT { x, y }).ok()?;
+        let ct = el.CurrentControlType().ok()?.0;
+        let r = el.CurrentBoundingRectangle().ok()?;
+        Some((ct, name_of(&el), (r.left, r.top, r.right, r.bottom)))
+    }
+}
+
+pub fn same_probe(a: &Probe, b: &Probe) -> bool {
+    a.0 == b.0
+        && a.1 == b.1
+        && (a.2 .0 - b.2 .0).abs() <= 4
+        && (a.2 .1 - b.2 .1).abs() <= 4
+        && (a.2 .2 - b.2 .2).abs() <= 4
+        && (a.2 .3 - b.2 .3).abs() <= 4
+}
+
+/// Address-bar text of a browser window (Chrome/Edge/Brave/Firefox), if readable.
+pub fn browser_url(hwnd: HWND) -> Option<String> {
+    let a = auto().ok()?;
+    unsafe {
+        let root = a.ElementFromHandle(hwnd).ok()?;
+        let cond = a.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_EditControlTypeId.0)).ok()?;
+        let arr = root.FindAll(TreeScope_Descendants, &cond).ok()?;
+        for i in 0..arr.Length().unwrap_or(0) {
+            let Ok(e) = arr.GetElement(i) else { continue };
+            let name = name_of(&e).to_lowercase();
+            let aid = e.CurrentAutomationId().map(|b| String::from_utf16_lossy(&b)).unwrap_or_default();
+            if name.contains("address") || aid == "urlbar-input" || name.contains("search or enter") {
+                if let Ok(p) = e.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
+                    if let Ok(v) = p.CurrentValue() {
+                        let s = String::from_utf16_lossy(&v);
+                        if !s.trim().is_empty() {
+                            return Some(s);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn clickable_ct(ct: i32) -> bool {
+    // Button, Hyperlink, CheckBox, ComboBox, Edit, RadioButton, MenuItem, TabItem, ListItem, TreeItem, SplitButton
+    matches!(ct, 50000 | 50005 | 50002 | 50003 | 50004 | 50013 | 50011 | 50019 | 50007 | 50024 | 50031)
+}
+
+/// The real control under a point: the element there, or its nearest clickable ancestor when the element is a
+/// Document, Pane, Group, Window, Image or Text. None when there is no clickable control (a canvas, an unexposed page).
+pub fn probe_clickable(x: i32, y: i32) -> Option<Probe> {
+    let a = auto().ok()?;
+    unsafe {
+        let mut el = a.ElementFromPoint(POINT { x, y }).ok()?;
+        let w = a.ControlViewWalker().ok()?;
+        for _ in 0..6 {
+            let ct = el.CurrentControlType().ok()?.0;
+            if clickable_ct(ct) {
+                let r = el.CurrentBoundingRectangle().ok()?;
+                return Some((ct, name_of(&el), (r.left, r.top, r.right, r.bottom)));
+            }
+            el = w.GetParentElement(&el).ok()?;
+        }
+        None
+    }
+}
+
+/// The focused element as (control type, name, rect), for judging Enter and for the recheck after Allow.
+pub fn focused_probe() -> Option<Probe> {
+    let a = auto().ok()?;
+    unsafe {
+        let el = a.GetFocusedElement().ok()?;
+        let ct = el.CurrentControlType().ok()?.0;
+        let r = el.CurrentBoundingRectangle().ok()?;
+        Some((ct, name_of(&el), (r.left, r.top, r.right, r.bottom)))
+    }
+}
+
+/// The text in the focused field (what Enter would send), if it can be read.
+pub fn focused_text() -> Option<String> {
+    let a = auto().ok()?;
+    unsafe {
+        let el = a.GetFocusedElement().ok()?;
+        let p = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).ok()?;
+        let v = p.CurrentValue().ok()?;
+        Some(String::from_utf16_lossy(&v))
+    }
+}
+
+/// Texts of the headings in a window ("heading" controls: h1..h6 on web pages), shortest list first. Empty when
+/// none can be read.
+pub fn headings(hwnd: HWND) -> Vec<String> {
+    let Ok(a) = auto() else { return vec![] };
+    unsafe {
+        let Ok(root) = a.ElementFromHandle(hwnd) else { return vec![] };
+        let Ok(cond) = a.CreatePropertyCondition(UIA_LocalizedControlTypePropertyId, &VARIANT::from(BSTR::from("heading"))) else { return vec![] };
+        let Ok(arr) = root.FindAll(TreeScope_Descendants, &cond) else { return vec![] };
+        let mut v = Vec::new();
+        for i in 0..arr.Length().unwrap_or(0).min(20) {
+            if let Ok(e) = arr.GetElement(i) {
+                let n = name_of(&e);
+                if !n.trim().is_empty() {
+                    v.push(n);
+                }
+            }
+        }
+        v
+    }
+}
+
+/// Put the keyboard focus back on a field that had it before its window lost the focus.
+pub fn refocus(name: &str, el: &IUIAutomationElement) {
+    let cur = focused_probe().map(|p| p.1).unwrap_or_default();
+    if name.is_empty() || cur != name {
+        unsafe {
+            let _ = el.SetFocus();
+        }
+    }
+}
+
+/// The focused field when it is editable (an Edit or ComboBox), by name, to focus it again later.
+pub fn focused_edit() -> Option<(String, IUIAutomationElement)> {
+    let a = auto().ok()?;
+    unsafe {
+        let el = a.GetFocusedElement().ok()?;
+        let ct = el.CurrentControlType().ok()?.0;
+        if ct == 50004 || ct == 50003 {
+            return Some((name_of(&el), el));
+        }
+        None
+    }
+}
+
+/// What the focused field holds and how a date field is built (its segment names in order).
+pub struct FieldRead {
+    pub value: String,
+    pub segments: Vec<String>,
+    /// the name of the focused element (the segment being edited in a date field)
+    pub own_name: String,
+    pub password: bool,
+}
+
+fn read_value(el: &IUIAutomationElement) -> String {
+    unsafe {
+        el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            .ok()
+            .and_then(|p| p.CurrentValue().ok())
+            .map(|v| String::from_utf16_lossy(&v))
+            .unwrap_or_default()
+    }
+}
+
+fn children_names(w: &IUIAutomationTreeWalker, el: &IUIAutomationElement) -> Vec<String> {
+    let mut v = Vec::new();
+    unsafe {
+        let mut c = w.GetFirstChildElement(el).ok();
+        while let Some(e) = c {
+            v.push(name_of(&e));
+            if v.len() > 10 {
+                break;
+            }
+            c = w.GetNextSiblingElement(&e).ok();
+        }
+    }
+    v
+}
+
+/// Read the focused field back (value, date segments). Local and cheap.
+pub fn focused_field() -> Option<FieldRead> {
+    let a = auto().ok()?;
+    unsafe {
+        let el = a.GetFocusedElement().ok()?;
+        let password = el.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false);
+        let walker = a.ControlViewWalker().ok()?;
+        let mut value = read_value(&el);
+        let mut segments = children_names(&walker, &el);
+        if let Ok(p) = walker.GetParentElement(&el) {
+            let kids = children_names(&walker, &p);
+            if kids.iter().any(|n| crate::fields::seg_word(n).is_some()) {
+                segments = kids;
+                let pv = read_value(&p);
+                if !pv.is_empty() {
+                    value = pv;
+                }
+            }
+        }
+        Some(FieldRead { value, segments, own_name: name_of(&el), password })
+    }
+}
+
+/// Select a list option (never toggle it): already selected -> say so; then close the combo box it belongs to.
+fn select_item(el: &IUIAutomationElement, ctn: &str, name: &str) -> Option<String> {
+    if ctn != "ListItem" {
+        return None;
+    }
+    unsafe {
+        let p = el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId).ok()?;
+        if p.CurrentIsSelected().map(|b| b.as_bool()).unwrap_or(false) {
+            collapse_parent_combo(el);
+            return Some(format!("already selected [ListItem] '{name}'; nothing changed"));
+        }
+        p.Select().ok()?;
+        let st = state_suffix(el);
+        collapse_parent_combo(el);
+        Some(format!("Select [ListItem] '{name}'{st}"))
+    }
+}
+
+fn collapse_parent_combo(el: &IUIAutomationElement) {
+    let Ok(a) = auto() else { return };
+    unsafe {
+        let Ok(w) = a.ControlViewWalker() else { return };
+        let mut cur = el.clone();
+        for _ in 0..4 {
+            let Ok(p) = w.GetParentElement(&cur) else { return };
+            if let Ok(ec) = p.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId) {
+                if ec.CurrentExpandCollapseState().map(|s| s != ExpandCollapseState_Collapsed).unwrap_or(false) {
+                    let _ = ec.Collapse();
+                }
+                return;
+            }
+            cur = p;
+        }
+    }
+}
+
+/// The visible text of a chat window (text elements, in order) and whether a stop/busy control is shown.
+/// The text is data for local watching; it is never logged.
+pub fn chat_snapshot(hwnd: HWND) -> (String, bool) {
+    let Ok(a) = auto() else { return (String::new(), false) };
+    unsafe {
+        let Ok(root) = a.ElementFromHandle(hwnd) else { return (String::new(), false) };
+        let Ok(cond) = a.CreateTrueCondition() else { return (String::new(), false) };
+        let Ok(arr) = root.FindAll(TreeScope_Descendants, &cond) else { return (String::new(), false) };
+        let (mut text, mut busy) = (String::new(), false);
+        for i in 0..arr.Length().unwrap_or(0).min(1500) {
+            let Ok(e) = arr.GetElement(i) else { continue };
+            let ct = e.CurrentControlType().map(|c| c.0).unwrap_or(0);
+            let n = name_of(&e);
+            if ct == 50000 && crate::chatjob::is_busy_name(&n) {
+                busy = true;
+            }
+            if ct == 50020 && !n.trim().is_empty() {
+                text.push_str(&n);
+                text.push('\n');
+            }
+        }
+        (text, busy)
+    }
+}

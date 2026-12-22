@@ -1,0 +1,755 @@
+//! Window / app helpers: foreground info, open_url, launch_app, focus_window.
+use anyhow::{anyhow, Result};
+use std::{collections::HashMap, path::{Path, PathBuf}, thread::sleep, time::{Duration, Instant}};
+use windows::core::PCWSTR;
+use windows::core::BOOL;
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, MAX_PATH};
+use windows::Win32::System::Registry::*;
+use windows::Win32::System::Threading::*;
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+pub fn title_of(h: HWND) -> String {
+    let mut buf = [0u16; 512];
+    let n = unsafe { GetWindowTextW(h, &mut buf) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+pub fn exe_of(h: HWND) -> String {
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        if pid == 0 {
+            return String::new();
+        }
+        let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return String::new() };
+        let mut buf = [0u16; MAX_PATH as usize * 2];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(p, PROCESS_NAME_FORMAT(0), windows::core::PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+        let _ = CloseHandle(p);
+        if !ok {
+            return String::new();
+        }
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        Path::new(&path).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default()
+    }
+}
+
+pub fn is_frame_host(exe: &str) -> bool {
+    exe.eq_ignore_ascii_case("ApplicationFrameHost.exe")
+}
+
+/// The app's name for display and for finding it ("calculator.exe" for a Store app's window): taken from the title,
+/// so it is never used to grant anything. Decisions use `perms::place_of`, which uses the package identity.
+pub fn exe_display(h: HWND) -> String {
+    let e = exe_of(h);
+    if is_frame_host(&e) {
+        let first = title_of(h).split(" - ").next().unwrap_or("").trim().to_lowercase();
+        if !first.is_empty() {
+            return format!("{first}.exe");
+        }
+    }
+    e
+}
+
+fn family_of_pid(pid: u32) -> Option<String> {
+    use windows::Win32::Foundation::WIN32_ERROR;
+    use windows::Win32::Storage::Packaging::Appx::GetPackageFamilyName;
+    unsafe {
+        let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut len = 0u32;
+        let _ = GetPackageFamilyName(p, &mut len, None);
+        let mut out = None;
+        if len > 1 {
+            let mut buf = vec![0u16; len as usize];
+            let r = GetPackageFamilyName(p, &mut len, Some(windows::core::PWSTR(buf.as_mut_ptr())));
+            if r == WIN32_ERROR(0) {
+                out = Some(String::from_utf16_lossy(&buf[..(len as usize).saturating_sub(1)]).to_lowercase());
+            }
+        }
+        let _ = CloseHandle(p);
+        out.filter(|s| !s.is_empty())
+    }
+}
+
+/// The package family name of a window's app: the same for a Store app's frame window and for its inner CoreWindow
+/// (the frame is hosted by ApplicationFrameHost; the app's own process owns the CoreWindow child). None for an
+/// ordinary program, or when it cannot be read.
+pub fn package_family(h: HWND) -> Option<String> {
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        let mut cands = vec![pid];
+        if is_frame_host(&exe_of(h)) {
+            struct Ctx(Vec<u32>, u32);
+            unsafe extern "system" fn cb(c: HWND, lp: LPARAM) -> BOOL {
+                unsafe {
+                    let ctx = &mut *(lp.0 as *mut Ctx);
+                    let mut p = 0u32;
+                    GetWindowThreadProcessId(c, Some(&mut p));
+                    if p != 0 && p != ctx.1 && !ctx.0.contains(&p) {
+                        ctx.0.push(p);
+                    }
+                }
+                true.into()
+            }
+            let mut ctx = Ctx(Vec::new(), pid);
+            let _ = EnumChildWindows(Some(h), Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
+            cands = ctx.0;
+        }
+        cands.into_iter().filter(|p| *p != 0).find_map(family_of_pid)
+    }
+}
+
+pub fn fg() -> HWND {
+    unsafe { GetForegroundWindow() }
+}
+
+/// (title, exe) of the foreground window.
+pub fn foreground_info() -> (String, String) {
+    let h = fg();
+    (title_of(h), exe_of(h))
+}
+
+pub fn foreground_line() -> String {
+    let h = effective_fg();
+    let (t, e) = (title_of(h), exe_of(h));
+    format!("Foreground: '{t}' ({})", if e.is_empty() { "unknown" } else { &e })
+}
+
+fn is_normal_window(h: HWND) -> bool {
+    unsafe {
+        if !IsWindowVisible(h).as_bool() {
+            return false;
+        }
+        let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+        if ex & WS_EX_TOOLWINDOW.0 != 0 {
+            return false;
+        }
+        if GetWindow(h, GW_OWNER).map(|o| !o.is_invalid()).unwrap_or(false) {
+            return false;
+        }
+        !title_of(h).trim().is_empty()
+    }
+}
+
+/// Visible top-level windows in z-order (top first).
+pub fn windows_list() -> Vec<(HWND, String)> {
+    unsafe extern "system" fn cb(h: HWND, l: LPARAM) -> BOOL {
+        let v = &mut *(l.0 as *mut Vec<HWND>);
+        v.push(h);
+        BOOL(1)
+    }
+    let mut hs: Vec<HWND> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut hs as *mut Vec<HWND> as isize));
+    }
+    hs.into_iter().filter(|h| is_normal_window(*h)).map(|h| (h, title_of(h))).collect()
+}
+
+pub fn force_foreground(h: HWND) -> bool {
+    unsafe {
+        if IsIconic(h).as_bool() {
+            let _ = ShowWindow(h, SW_RESTORE);
+        }
+        if fg() == h {
+            return true;
+        }
+        let cur = GetCurrentThreadId();
+        let fgw = fg();
+        let fg_tid = GetWindowThreadProcessId(fgw, None);
+        let attached = fg_tid != 0 && fg_tid != cur && AttachThreadInput(cur, fg_tid, true).as_bool();
+        let _ = BringWindowToTop(h);
+        let _ = SetForegroundWindow(h);
+        if attached {
+            let _ = AttachThreadInput(cur, fg_tid, false);
+        }
+        if fg() != h {
+            // synthetic Alt tap unlocks SetForegroundWindow
+            let _ = crate::input::press_keys("alt");
+            let _ = SetForegroundWindow(h);
+            let _ = BringWindowToTop(h);
+        }
+        sleep(Duration::from_millis(60));
+        fg() == h
+    }
+}
+
+pub fn focus_window(title_contains: &str) -> Result<String> {
+    let needle = title_contains.trim().to_lowercase();
+    if needle.is_empty() {
+        return Err(anyhow!("empty title_contains"));
+    }
+    let list = windows_list();
+    let found = list
+        .iter()
+        .find(|(_, t)| t.to_lowercase().contains(&needle))
+        .or_else(|| list.iter().find(|(h, _)| exe_of(*h).to_lowercase().contains(&needle)));
+    match found {
+        Some((h, t)) => {
+            let ok = force_foreground(*h);
+            let (ft, fe) = foreground_info();
+            if ok {
+                Ok(format!("focused '{t}'; foreground now '{ft}' ({fe})"))
+            } else {
+                Err(anyhow!("could not bring '{t}' to the foreground; foreground is '{ft}' ({fe})"))
+            }
+        }
+        None => Err(anyhow!("no visible window with title containing '{title_contains}'")),
+    }
+}
+
+fn shell_open(target: &str) -> Result<()> {
+    let t = wide(target);
+    let r = unsafe { ShellExecuteW(None, windows::core::w!("open"), PCWSTR(t.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
+    if r.0 as isize <= 32 {
+        return Err(anyhow!("ShellExecute failed (code {}) for '{target}'", r.0 as isize));
+    }
+    Ok(())
+}
+
+/// Launch then make sure the new/changed window is in front. Returns final foreground description.
+fn open_and_wait(target: &str, hint: &str) -> Result<String> {
+    let before: HashMap<isize, String> = windows_list().into_iter().map(|(h, t)| (h.0 as isize, t)).collect();
+    let fg0 = fg();
+    let fg_title0 = title_of(fg0);
+    shell_open(target)?;
+    let start = Instant::now();
+    let hint_l = hint.to_lowercase();
+    let mut candidate: Option<HWND> = None;
+    while start.elapsed() < Duration::from_secs(5) {
+        sleep(Duration::from_millis(100));
+        let cur = fg();
+        if cur != fg0 || title_of(cur) != fg_title0 {
+            if exe_of(cur) != "brian.exe" {
+                candidate = Some(cur);
+                break;
+            }
+        }
+        for (h, t) in windows_list() {
+            let k = h.0 as isize;
+            if before.get(&k).map_or(true, |old| *old != t) {
+                candidate = Some(h);
+                break;
+            }
+        }
+        if candidate.is_some() {
+            break;
+        }
+        if start.elapsed() > Duration::from_millis(2000) && !hint_l.is_empty() {
+            if let Some((h, _)) = windows_list().into_iter().find(|(h, t)| t.to_lowercase().contains(&hint_l) || exe_of(*h).to_lowercase().contains(&hint_l)) {
+                candidate = Some(h);
+                break;
+            }
+        }
+    }
+    if let Some(h) = candidate {
+        if fg() != h {
+            force_foreground(h);
+        }
+    }
+    let (t, e) = foreground_info();
+    let note = if candidate.is_none() { " (no new window detected)" } else { "" };
+    Ok(format!("foreground now '{t}' ({e}){note}"))
+}
+
+fn alias(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "calculator" | "calc" => "calc.exe",
+        "notepad" => "notepad.exe",
+        "paint" | "mspaint" => "mspaint.exe",
+        "file explorer" | "explorer" | "files" => "explorer.exe",
+        "task manager" | "taskmgr" => "taskmgr.exe",
+        "cmd" | "command prompt" => "cmd.exe",
+        "settings" => "ms-settings:",
+        "snipping tool" => "snippingtool.exe",
+        _ => return None,
+    })
+}
+
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    let cands: Vec<String> = if name.contains('.') { vec![name.to_string()] } else { vec![format!("{name}.exe"), format!("{name}.com")] };
+    for dir in std::env::split_paths(&path) {
+        for c in &cands {
+            let p = dir.join(c);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn reg_default(root: HKEY, sub: &str) -> Option<String> {
+    let s = wide(sub);
+    let mut buf = [0u16; 1024];
+    let mut size = (buf.len() * 2) as u32;
+    let r = unsafe {
+        RegGetValueW(root, PCWSTR(s.as_ptr()), PCWSTR::null(), RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut size))
+    };
+    if r.0 != 0 {
+        return None;
+    }
+    let n = (size as usize / 2).saturating_sub(1);
+    let v = String::from_utf16_lossy(&buf[..n]).trim_matches('"').to_string();
+    if v.is_empty() { None } else { Some(v) }
+}
+
+fn app_paths(name: &str) -> Option<String> {
+    let exe = if name.to_lowercase().ends_with(".exe") { name.to_string() } else { format!("{name}.exe") };
+    let sub = format!("Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\{exe}");
+    reg_default(HKEY_LOCAL_MACHINE, &sub).or_else(|| reg_default(HKEY_CURRENT_USER, &sub))
+}
+
+fn collect_lnks(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
+    if depth > 4 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            collect_lnks(&p, depth + 1, out);
+        } else if p.extension().map_or(false, |x| x.eq_ignore_ascii_case("lnk")) {
+            out.push(p);
+        }
+    }
+}
+
+fn start_menu_match(name: &str) -> Option<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(p) = std::env::var("ProgramData") {
+        roots.push(PathBuf::from(p).join(r"Microsoft\Windows\Start Menu\Programs"));
+    }
+    if let Ok(p) = std::env::var("APPDATA") {
+        roots.push(PathBuf::from(p).join(r"Microsoft\Windows\Start Menu\Programs"));
+    }
+    let mut all = Vec::new();
+    for r in roots {
+        collect_lnks(&r, 0, &mut all);
+    }
+    let q = name.to_lowercase();
+    let mut best: Option<(u32, usize, PathBuf)> = None;
+    for p in all {
+        let stem = p.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+        if stem.contains("uninstall") {
+            continue;
+        }
+        let score = if stem == q { 0 } else if stem.starts_with(&q) { 1 } else if stem.contains(&q) { 2 } else if q.contains(&stem) && stem.len() > 3 { 3 } else { continue };
+        let cand = (score, stem.len(), p);
+        if best.as_ref().map_or(true, |b| (cand.0, cand.1) < (b.0, b.1)) {
+            best = Some(cand);
+        }
+    }
+    best.map(|b| b.2)
+}
+
+pub fn launch_app(name: &str) -> Result<String> {
+    let n = name.trim();
+    if n.is_empty() {
+        return Err(anyhow!("empty app name"));
+    }
+    let l = n.to_lowercase();
+    let hint = l.trim_end_matches(".exe").to_string();
+    let target: String = if let Some(p) = find_on_path(&l) {
+        p.to_string_lossy().to_string()
+    } else if let Some(p) = app_paths(&l) {
+        p
+    } else if let Some(p) = start_menu_match(&l) {
+        p.to_string_lossy().to_string()
+    } else if let Some(a) = alias(&l) {
+        a.to_string()
+    } else {
+        return Err(anyhow!("could not find an app named '{n}' (PATH, App Paths, Start Menu); try press_keys win + type_text instead"));
+    };
+    let hint = if hint == "calculator" { "calc".to_string() } else { hint };
+    open_and_wait(&target, &hint)
+}
+
+/// Center of the foreground window's rect, unless it is Brian itself, the desktop or the taskbar.
+pub fn foreground_center() -> Option<(i32, i32)> {
+    use windows::Win32::Foundation::RECT;
+    let h = fg();
+    if h.is_invalid() {
+        return None;
+    }
+    if exe_of(h).eq_ignore_ascii_case("brian.exe") {
+        return None;
+    }
+    let mut cls = [0u16; 128];
+    let n = unsafe { GetClassNameW(h, &mut cls) };
+    let class = String::from_utf16_lossy(&cls[..n.max(0) as usize]);
+    if matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+        return None;
+    }
+    let mut r = RECT::default();
+    unsafe { GetWindowRect(h, &mut r) }.ok()?;
+    if r.left <= -30000 || r.right <= r.left {
+        return None;
+    }
+    Some(((r.left + r.right) / 2, (r.top + r.bottom) / 2))
+}
+
+// ---- tab tracking: which browser tab did Brian open/navigate in this task ----
+static TRACKED_TAB: std::sync::Mutex<Option<(isize, String)>> = std::sync::Mutex::new(None);
+
+pub fn reset_tab_tracking() {
+    *TRACKED_TAB.lock().unwrap() = None;
+}
+
+/// Brian's tab may retitle itself while loading; adopt the new title while its window is still in front.
+pub fn refresh_tab_tracking() {
+    let mut g = TRACKED_TAB.lock().unwrap();
+    if let Some((h, t)) = g.as_mut() {
+        let cur = fg();
+        if cur.0 as isize == *h {
+            *t = title_of(cur);
+        }
+    }
+}
+
+pub fn clear_tab_tracking() {
+    reset_tab_tracking();
+}
+
+fn track_now() {
+    let h = fg();
+    *TRACKED_TAB.lock().unwrap() = Some((h.0 as isize, title_of(h)));
+}
+
+fn is_blank_tab(title: &str) -> bool {
+    let l = title.trim().to_lowercase();
+    l.is_empty() || l.starts_with("new tab") || l.starts_with("about:blank") || l == "google chrome" || l == "microsoft edge" || l == "mozilla firefox"
+}
+
+fn wait_title_change(t0: &str) {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(5) {
+        sleep(Duration::from_millis(100));
+        if start.elapsed() > Duration::from_millis(400) && title_of(fg()) != t0 {
+            break;
+        }
+    }
+}
+
+pub fn open_url(url: &str, new_tab: Option<bool>) -> Result<String> {
+    let u = url.trim();
+    let l = u.to_lowercase();
+    if !(l.starts_with("http://") || l.starts_with("https://")) || u.contains(char::is_whitespace) {
+        return Err(anyhow!("open_url only accepts http/https URLs without spaces"));
+    }
+    let (title, exe) = foreground_info();
+    let browsers = ["chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe"];
+    if browsers.iter().any(|b| exe.eq_ignore_ascii_case(b)) {
+        let h = fg();
+        let mine = TRACKED_TAB.lock().unwrap().as_ref().map_or(false, |(th, tt)| *th == h.0 as isize && *tt == title);
+        let reuse = match new_tab {
+            Some(nt) => !nt,
+            None => is_blank_tab(&title) || mine,
+        };
+        let t0 = title.clone();
+        if !reuse {
+            crate::input::press_keys("ctrl+t")?;
+            sleep(Duration::from_millis(250));
+        }
+        crate::input::press_keys("ctrl+l")?;
+        sleep(Duration::from_millis(80));
+        crate::input::type_text(u, 0)?;
+        crate::input::press_keys("enter")?;
+        wait_title_change(&t0);
+        track_now();
+        let (t, e) = foreground_info();
+        return Ok(format!("{} ; foreground now '{t}' ({e})", if reuse { "navigated current tab" } else { "opened in a new tab" }));
+    }
+    let r = open_and_wait(u, "");
+    track_now();
+    r
+}
+
+/// True only for a confident match of an installed app: exe on PATH, App Paths entry, a known alias,
+/// or a Start Menu shortcut named exactly like `name`.
+pub fn app_exact(name: &str) -> bool {
+    let l = name.trim().to_lowercase();
+    if l.is_empty() {
+        return false;
+    }
+    find_on_path(&l).is_some()
+        || app_paths(&l).is_some()
+        || alias(&l).is_some()
+        || start_menu_match(&l).is_some_and(|p| p.file_stem().is_some_and(|s| s.to_string_lossy().to_lowercase() == l))
+}
+
+/// Exe name of the top-level window under a screen point ("" if none).
+pub fn exe_at_point(x: i32, y: i32) -> String {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, WindowFromPoint, GA_ROOT};
+    unsafe {
+        let h = WindowFromPoint(POINT { x, y });
+        if h.is_invalid() {
+            return String::new();
+        }
+        let r = GetAncestor(h, GA_ROOT);
+        exe_of(if r.is_invalid() { h } else { r })
+    }
+}
+
+// ---- the window the user was in before Brian ----
+
+static LAST_EXT: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+pub fn class_of(h: HWND) -> String {
+    let mut b = [0u16; 128];
+    let n = unsafe { GetClassNameW(h, &mut b) } as usize;
+    String::from_utf16_lossy(&b[..n.min(b.len())])
+}
+
+/// A window the user could have been working in: not Brian itself (bubble, cursor, call bar included) and not the shell.
+pub fn eligible_external(exe: &str, class: &str) -> bool {
+    if exe.is_empty() || exe.eq_ignore_ascii_case("brian.exe") {
+        return false;
+    }
+    !matches!(
+        class,
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "NotifyIconOverflowWindow" | "TopLevelWindowForOverflowXamlIsland" | "XamlExplorerHostIslandWindow"
+    )
+}
+
+/// Most recent eligible entry of a foreground history (oldest first).
+pub fn pick_last_external(history: &[(isize, String, String)]) -> Option<isize> {
+    history.iter().rev().find(|(_, exe, class)| eligible_external(exe, class)).map(|(h, _, _)| *h)
+}
+
+/// Poll the foreground window and remember the last eligible one.
+pub fn start_foreground_tracker() {
+    let _ = std::thread::Builder::new().name("brian-fg-track".into()).spawn(|| loop {
+        let h = fg();
+        if !h.is_invalid() && eligible_external(&exe_of(h), &class_of(h)) && is_normal_window(h) {
+            LAST_EXT.store(h.0 as isize, std::sync::atomic::Ordering::Relaxed);
+        }
+        sleep(Duration::from_millis(150));
+    });
+}
+
+pub fn last_external() -> Option<HWND> {
+    let v = LAST_EXT.load(std::sync::atomic::Ordering::Relaxed);
+    if v == 0 {
+        return None;
+    }
+    let h = HWND(v as *mut _);
+    unsafe { IsWindow(Some(h)).as_bool().then_some(h) }
+}
+
+/// Make sure a non-Brian window is in front: the current foreground if it already is one, else the last
+/// external window (focused and confirmed). Err when there is none.
+pub fn restore_external() -> Result<HWND> {
+    let cur = fg();
+    if !cur.is_invalid() && eligible_external(&exe_of(cur), &class_of(cur)) {
+        return Ok(cur);
+    }
+    let h = last_external().ok_or_else(|| anyhow!("no previous window to return to"))?;
+    force_foreground(h);
+    for _ in 0..8 {
+        if fg() == h {
+            return Ok(h);
+        }
+        sleep(Duration::from_millis(75));
+    }
+    Err(anyhow!("could not bring the previous window to the front"))
+}
+
+// ---- where an action lands ----
+
+/// One top-level window for place resolution, listed front to back.
+#[derive(Clone, Debug)]
+pub struct Win {
+    pub h: isize,
+    pub exe: String,
+    pub own: bool,
+    pub rect: (i32, i32, i32, i32),
+}
+
+/// The frontmost window that contains the point and is not one of Brian's own (any brian.exe window counts as Brian's).
+pub fn pick_at(wins: &[Win], x: i32, y: i32) -> Option<&Win> {
+    wins.iter().find(|w| !w.own && !w.exe.eq_ignore_ascii_case("brian.exe") && !w.exe.is_empty() && x >= w.rect.0 && x < w.rect.2 && y >= w.rect.1 && y < w.rect.3)
+}
+
+/// Visible top-level windows front to back (minimized, cloaked-by-size and zero-sized windows left out).
+pub fn windows_front_to_back() -> Vec<Win> {
+    use windows::Win32::Foundation::RECT;
+    unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL {
+        let v = &mut *(lp.0 as *mut Vec<Win>);
+        if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
+            return BOOL(1);
+        }
+        let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+        // click-through overlays (Brian's cursor, other tools) never receive input
+        if ex & WS_EX_TRANSPARENT.0 != 0 && ex & WS_EX_LAYERED.0 != 0 {
+            return BOOL(1);
+        }
+        let mut r = RECT::default();
+        if GetWindowRect(h, &mut r).is_err() || r.right <= r.left || r.bottom <= r.top {
+            return BOOL(1);
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        v.push(Win { h: h.0 as isize, exe: exe_of(h), own: pid == GetCurrentProcessId(), rect: (r.left, r.top, r.right, r.bottom) });
+        BOOL(1)
+    }
+    let mut v: Vec<Win> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut v as *mut Vec<Win> as isize));
+    }
+    v
+}
+
+/// The top-level window an action at this screen point would land in, never one of Brian's.
+pub fn window_at_point(x: i32, y: i32) -> Option<HWND> {
+    let w = windows_front_to_back();
+    pick_at(&w, x, y).map(|w| HWND(w.h as *mut _))
+}
+
+/// The window that will receive keys or typing: the foreground one, or when that is Brian, the last real app
+/// (brought forward first so a key press can never go to Brian). None when there is no such window.
+pub fn input_window() -> Option<HWND> {
+    let cur = fg();
+    if !cur.is_invalid() && eligible_external(&exe_of(cur), &class_of(cur)) {
+        return Some(cur);
+    }
+    restore_external().ok()
+}
+
+static WORK_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// The window the running task works in (0 = none): element lists and addresses are read from it even when the
+/// user's own window is in front.
+pub fn set_work_window(h: isize) {
+    WORK_WINDOW.store(h, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// The foreground window, or the last real app when Brian itself is in front (for what Gemini is told).
+pub fn effective_fg() -> HWND {
+    let w = WORK_WINDOW.load(std::sync::atomic::Ordering::SeqCst);
+    if w != 0 && unsafe { IsWindow(Some(HWND(w as *mut _))).as_bool() } {
+        return HWND(w as *mut _);
+    }
+    let cur = fg();
+    if !cur.is_invalid() && !exe_of(cur).eq_ignore_ascii_case("brian.exe") {
+        return cur;
+    }
+    last_external().unwrap_or(cur)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn e(h: isize, exe: &str, class: &str) -> (isize, String, String) {
+        (h, exe.into(), class.into())
+    }
+    fn w(h: isize, exe: &str, own: bool, rect: (i32, i32, i32, i32)) -> Win {
+        Win { h, exe: exe.into(), own, rect }
+    }
+    #[test]
+    fn place_resolution_skips_brians_windows() {
+        // front to back: Brian's cursor overlay, speech box, main window, then Chrome behind them all
+        let wins = vec![
+            w(1, "brian.exe", true, (0, 0, 1920, 1080)),
+            w(2, "brian.exe", true, (50, 300, 400, 420)),
+            w(3, "Brian.exe", false, (0, 0, 560, 720)),
+            w(4, "chrome.exe", false, (0, 0, 1920, 1080)),
+            w(5, "notepad.exe", false, (600, 0, 900, 300)),
+        ];
+        assert_eq!(pick_at(&wins, 84, 346).map(|x| x.h), Some(4));
+        assert_eq!(pick_at(&wins, 700, 100).map(|x| x.h), Some(4)); // chrome is in front of notepad here
+        let wins2 = vec![w(5, "notepad.exe", false, (600, 0, 900, 300)), w(4, "chrome.exe", false, (0, 0, 1920, 1080))];
+        assert_eq!(pick_at(&wins2, 700, 100).map(|x| x.h), Some(5));
+        // only Brian under the point: no place at all
+        let only = vec![w(1, "brian.exe", true, (0, 0, 100, 100))];
+        assert!(pick_at(&only, 10, 10).is_none());
+        // outside every window
+        assert!(pick_at(&wins, 5000, 5000).is_none());
+    }
+    #[test]
+    fn eligibility() {
+        assert!(eligible_external("chrome.exe", "Chrome_WidgetWin_1"));
+        assert!(eligible_external("explorer.exe", "CabinetWClass"));
+        assert!(!eligible_external("brian.exe", "BrianBubble"));
+        assert!(!eligible_external("Brian.exe", "Window"));
+        assert!(!eligible_external("explorer.exe", "Shell_TrayWnd"));
+        assert!(!eligible_external("explorer.exe", "Progman"));
+        assert!(!eligible_external("", "x"));
+    }
+    #[test]
+    fn picks_last_external_skipping_brian_and_shell() {
+        let h = vec![e(1, "notepad.exe", "Notepad"), e(2, "chrome.exe", "Chrome_WidgetWin_1"), e(3, "explorer.exe", "Shell_TrayWnd"), e(4, "brian.exe", "x")];
+        assert_eq!(pick_last_external(&h), Some(2));
+        assert_eq!(pick_last_external(&[e(4, "brian.exe", "x")]), None);
+        assert_eq!(pick_last_external(&[]), None);
+    }
+}
+
+// ---- "is this URL already open?" helpers ----
+
+/// Normalised page key: no scheme, no www., no fragment, no trailing slash, lowercase.
+pub fn url_key(u: &str) -> String {
+    let u = u.trim();
+    let u = u.split_once("://").map_or(u, |x| x.1);
+    let u = u.split('#').next().unwrap_or(u);
+    let u = u.trim_start_matches("www.").trim_end_matches('/');
+    u.to_lowercase()
+}
+
+/// For a site-root URL (https://www.youtube.com/), the site's label ("youtube"); None for deeper paths.
+pub fn root_site_label(u: &str) -> Option<String> {
+    let k = url_key(u);
+    if k.contains('/') || k.contains('?') {
+        return None;
+    }
+    let parts: Vec<&str> = k.split('.').collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let l = parts[parts.len() - 2];
+    (l.len() >= 3).then(|| l.to_string())
+}
+
+/// If `url` is already open: Some(message) when the current tab is exactly it, or the tab to select when
+/// exactly one open tab title matches a site-root URL.
+pub enum Existing {
+    Current,
+    Tab(String),
+}
+
+pub fn existing_page(url: &str, current_url: Option<&str>, tab_titles: &[String]) -> Option<Existing> {
+    if current_url.is_some_and(|c| url_key(c) == url_key(url)) {
+        return Some(Existing::Current);
+    }
+    let label = root_site_label(url)?;
+    let m: Vec<&String> = tab_titles.iter().filter(|t| t.to_lowercase().contains(&label)).collect();
+    if m.len() == 1 { Some(Existing::Tab(m[0].clone())) } else { None }
+}
+
+#[cfg(test)]
+mod url_tests {
+    use super::*;
+    #[test]
+    fn keys() {
+        assert_eq!(url_key("https://www.YouTube.com/"), "youtube.com");
+        assert_eq!(url_key("youtube.com/shorts#x"), "youtube.com/shorts");
+        assert_eq!(root_site_label("https://www.youtube.com/").as_deref(), Some("youtube"));
+        assert_eq!(root_site_label("https://www.youtube.com/results?q=a"), None);
+    }
+    #[test]
+    fn existing() {
+        let tabs = vec!["Inbox - Gmail".to_string(), "Cats - YouTube".to_string()];
+        assert!(matches!(existing_page("https://youtube.com", Some("https://www.youtube.com/"), &tabs), Some(Existing::Current)));
+        assert!(matches!(existing_page("https://www.youtube.com/", Some("https://mail.google.com"), &tabs), Some(Existing::Tab(t)) if t == "Cats - YouTube"));
+        assert!(existing_page("https://www.youtube.com/watch?v=1", Some("https://mail.google.com"), &tabs).is_none());
+        let two = vec!["A - YouTube".to_string(), "B - YouTube".to_string()];
+        assert!(existing_page("https://www.youtube.com/", None, &two).is_none());
+    }
+}

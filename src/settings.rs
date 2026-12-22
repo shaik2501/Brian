@@ -1,0 +1,313 @@
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+fn empty_string() -> String {
+    String::new()
+}
+
+const OLD_DEFAULT_MAX_STEPS: u32 = 25;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub api_key: String,
+    pub model: String,
+    pub thinking: String,
+    pub max_steps: u32,
+    /// total time limit of one task, in seconds
+    pub max_total_secs: u64,
+    /// pause before the next action while the user uses the real mouse or keyboard
+    pub pause_on_input: bool,
+    /// use the strongest free model for a round or two when a step keeps failing
+    pub smart_when_stuck: bool,
+    /// a separate job (another app, site or chat) runs on the other screen, away from the user's window
+    pub work_on_other_screen: bool,
+    pub screenshot_max_width: u32,
+    pub jpeg_quality: u8,
+    pub settle_ms: u64,
+    pub type_delay_ms: u64,
+    pub push_to_talk: String,
+    pub stop_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_risky: Option<bool>,
+    #[serde(default = "empty_string")]
+    pub permission_mode: String,
+    pub mic_device: String,
+    pub always_on_top_while_running: bool,
+    pub reduce_motion: bool,
+    pub request_timeout_s: u64,
+    pub fallback_models: Vec<String>,
+    pub max_settle_ms: u64,
+    pub hedge_after_ms: u64,
+    pub monitor: String,
+    pub rpm_limit: u32,
+    pub cursor_mode: String,
+    pub element_list: bool,
+    pub history_steps: usize,
+    pub warm_up: bool,
+    pub adaptive_thinking: bool,
+    pub streaming: bool,
+    pub stt: String,
+    pub whisper_dir: String,
+    pub whisper_model: String,
+    pub whisper_language: String,
+    pub mic_preroll: bool,
+    pub bubble: bool,
+    pub instant_commands: bool,
+    pub local_verify: bool,
+    pub bubble_pos: Option<(i32, i32)>,
+    pub allowed: Vec<crate::perms::Allowed>,
+    pub pointer_lead_ms: u64,
+    pub hide_note_shown: bool,
+    pub voice_on: bool,
+    pub voice_name: String,
+    pub voice_speed: f32,
+    pub voice_volume: f32,
+    pub voice_reactions: bool,
+    pub kokoro_dir: String,
+    /// "gemini" (default), "local" (Holo3.1 on this computer), or "gemini_then_local" (local only when Gemini fails)
+    pub vision_engine: String,
+    pub local_model: String,
+    /// how the local model writes coordinates: "norm1000" (relative, default) or "pixels"
+    pub local_coords: String,
+    pub ollama_exe: String,
+    pub ollama_models_dir: String,
+    pub local_idle_secs: u64,
+    /// context window asked from Ollama on every request (its default 4096 would cut Brian's prompt)
+    pub local_ctx: u32,
+    /// the limits shown on the Usage page (Google sets them per project; AI Studio shows the real ones)
+    pub usage_rpm: u32,
+    pub usage_rpd: u32,
+    /// "light" (default), "dark" or "system"
+    pub appearance: String,
+    pub sidebar_collapsed: bool,
+    /// the places the files tool may use (known folder names or paths); protected places are refused regardless
+    pub file_roots: Vec<String>,
+    /// how long Ollama keeps the local model loaded ("15m")
+    pub local_keep_alive: String,
+    /// "auto" (leave the field out; the model decides), "on" or "off" (off removes the tool call, so avoid it)
+    pub local_think_mode: String,
+    /// width of the screenshot sent to the local model
+    pub local_image_width: u32,
+    /// a shorter system prompt for the local model only
+    pub local_short_prompt: bool,
+    /// start a Brian-owned Ollama with flash attention and a q8 KV cache
+    pub local_fast_server: bool,
+    /// Memory: on by default; facts come only from what the user says to Brian; memory is never permission
+    pub memory_on: bool,
+    pub memory_episodes: bool,
+    pub extract_facts: bool,
+    /// the embedding server for memory (loopback only); "" means keyword and graph recall only
+    pub embed_url: String,
+    pub embed_api: String,
+    pub embed_model: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            api_key: String::new(),
+            model: "gemini-3.1-flash-lite".into(),
+            thinking: "minimal".into(),
+            max_steps: 60,
+            max_total_secs: 600,
+            pause_on_input: true,
+            smart_when_stuck: true,
+            work_on_other_screen: true,
+            screenshot_max_width: 1280,
+            jpeg_quality: 70,
+            settle_ms: 250,
+            type_delay_ms: 5,
+            push_to_talk: "F9".into(),
+            stop_key: "Escape".into(),
+            confirm_risky: None,
+            permission_mode: "ask".into(),
+            allowed: Vec::new(),
+            mic_device: String::new(),
+            always_on_top_while_running: true,
+            reduce_motion: false,
+            request_timeout_s: 15,
+            fallback_models: vec!["gemini-flash-lite-latest".into(), "gemini-3.5-flash".into(), "gemini-flash-latest".into()],
+            max_settle_ms: 2500,
+            hedge_after_ms: 5000,
+            monitor: "follow".into(),
+            rpm_limit: 15,
+            cursor_mode: "own".into(),
+            vision_engine: "gemini".into(),
+            local_model: "holo3.1-4b".into(),
+            local_coords: "norm1000".into(),
+            ollama_exe: "D:\\OllamaModels\\ollama.exe".into(),
+            ollama_models_dir: "D:\\OllamaModels".into(),
+            local_idle_secs: 300,
+            local_ctx: 8192,
+            usage_rpm: 15,
+            usage_rpd: 500,
+            appearance: "light".into(),
+            sidebar_collapsed: false,
+            file_roots: crate::files::default_roots(),
+            local_keep_alive: "15m".into(),
+            local_think_mode: "auto".into(),
+            local_image_width: 896,
+            local_short_prompt: false,
+            local_fast_server: true,
+            memory_on: true,
+            memory_episodes: true,
+            extract_facts: true,
+            embed_url: "http://127.0.0.1:11434".into(),
+            embed_api: "ollama".into(),
+            embed_model: "embeddinggemma".into(),
+            element_list: true,
+            history_steps: 4,
+            warm_up: true,
+            adaptive_thinking: true,
+            streaming: false,
+            stt: "whisper".into(),
+            whisper_dir: "D:\\SetUp-files\\Whisper".into(),
+            whisper_model: "ggml-large-v3-turbo-q5_0.bin".into(),
+            whisper_language: "en".into(),
+            mic_preroll: true,
+            bubble: false,
+            instant_commands: true,
+            local_verify: true,
+            bubble_pos: None,
+            pointer_lead_ms: 120,
+            hide_note_shown: false,
+            voice_on: true,
+            voice_name: "af_heart".into(),
+            voice_speed: 1.0,
+            voice_volume: 1.0,
+            voice_reactions: true,
+            kokoro_dir: r"D:\SetUp-files\Kokoro".into(),
+        }
+    }
+}
+
+impl Settings {
+    pub fn path() -> PathBuf {
+        let mut p = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("brian.exe"));
+        p.set_file_name("settings.toml");
+        p
+    }
+
+    /// Parse and migrate: a missing permission_mode follows the old confirm_risky (false = bypass, else ask).
+    pub fn from_toml(s: &str) -> Option<Settings> {
+        let mut v: Settings = toml::from_str(s).ok()?;
+        if v.permission_mode.is_empty() {
+            v.permission_mode = if v.confirm_risky == Some(false) { "bypass" } else { "ask" }.into();
+        }
+        v.confirm_risky = None;
+        // only settings still at the old default of 25 steps move to the new default
+        if v.max_steps == OLD_DEFAULT_MAX_STEPS {
+            v.max_steps = 60;
+        }
+        v.allowed.retain(|a| !crate::perms::is_self_exe(&a.place) && !crate::perms::is_shared_host_place(&a.place));
+        Some(v)
+    }
+
+    /// Did the user ever choose an engine (is the key in the settings file)?
+    pub fn engine_is_explicit() -> bool {
+        std::fs::read_to_string(Self::path()).map(|t| t.contains("vision_engine")).unwrap_or(false)
+    }
+
+    pub fn mode(&self) -> crate::perms::PermMode {
+        crate::perms::PermMode::from_str(&self.permission_mode)
+    }
+
+    pub fn load() -> Settings {
+        std::fs::read_to_string(Self::path())
+            .ok()
+            .and_then(|s| Self::from_toml(&s))
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) -> anyhow::Result<()> {
+        let s = toml::to_string_pretty(self)?;
+        std::fs::write(Self::path(), s)?;
+        Ok(())
+    }
+
+    /// field -> env GEMINI_API_KEY -> %USERPROFILE%\.config\deskdive\env
+    pub fn resolve_api_key(&self) -> Option<String> {
+        let k = self.api_key.trim();
+        if !k.is_empty() {
+            return Some(k.to_string());
+        }
+        if let Ok(k) = std::env::var("GEMINI_API_KEY") {
+            let k = k.trim().to_string();
+            if !k.is_empty() {
+                return Some(k);
+            }
+        }
+        let home = std::env::var("USERPROFILE").ok()?;
+        let p = PathBuf::from(home).join(".config").join("deskdive").join("env");
+        let txt = std::fs::read_to_string(p).ok()?;
+        for line in txt.lines() {
+            let line = line.trim().trim_start_matches("export ").trim();
+            if let Some(v) = line.strip_prefix("GEMINI_API_KEY=") {
+                let v = v.trim().trim_matches('"').trim_matches('\'').trim();
+                if !v.is_empty() {
+                    return Some(v.to_string());
+                }
+            }
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::perms::PermMode;
+    #[test]
+    fn migration() {
+        assert_eq!(Settings::from_toml("").unwrap().mode(), PermMode::Ask);
+        assert_eq!(Settings::from_toml("confirm_risky = true").unwrap().mode(), PermMode::Ask);
+        assert_eq!(Settings::from_toml("confirm_risky = false").unwrap().mode(), PermMode::Bypass);
+        assert_eq!(Settings::from_toml("permission_mode = \"remember\"").unwrap().mode(), PermMode::Remember);
+        assert_eq!(Settings::from_toml("permission_mode = \"bypass\"\nconfirm_risky = true").unwrap().mode(), PermMode::Bypass);
+        assert_eq!(Settings::from_toml("permission_mode = \"wat\"").unwrap().mode(), PermMode::Ask);
+        assert_eq!(Settings::default().mode(), PermMode::Ask);
+    }
+    #[test]
+    fn old_call_settings_still_load() {
+        let old = "push_to_talk = \"F8\"\nbubble = true\ncall_name_mode = \"always\"\ncall_auto_mute_min = 5\ncall_end_silence_ms = 900\ncall_bar_pos = [100, 200]\n";
+        let s = Settings::from_toml(old).expect("old file with call_* keys must load");
+        assert_eq!(s.push_to_talk, "F8");
+        assert!(s.bubble);
+        let again = toml::to_string_pretty(&s).unwrap();
+        assert!(!again.contains("call_"), "call keys are dropped on the next save");
+    }
+    #[test]
+    fn max_steps_migrates_only_from_the_old_default() {
+        assert_eq!(Settings::from_toml("max_steps = 25\n").unwrap().max_steps, 60);
+        assert_eq!(Settings::from_toml("max_steps = 40\n").unwrap().max_steps, 40);
+        assert_eq!(Settings::from_toml("max_steps = 10\n").unwrap().max_steps, 10);
+        let d = Settings::from_toml("").unwrap();
+        assert_eq!((d.max_steps, d.max_total_secs, d.pause_on_input, d.smart_when_stuck), (60, 600, true, true));
+        assert_eq!(Settings::from_toml("max_total_secs = 120\npause_on_input = false\n").unwrap().max_total_secs, 120);
+    }
+    #[test]
+    fn old_settings_load_with_or_without_the_tray_note_flag() {
+        let old = Settings::from_toml("permission_mode = \"ask\"\n").unwrap();
+        assert!(!old.hide_note_shown, "never shown: the tray note is still due");
+        let seen = Settings::from_toml("hide_note_shown = true\n").unwrap();
+        assert!(seen.hide_note_shown);
+        assert!(!crate::tray::note_due(seen.hide_note_shown, true));
+    }
+    #[test]
+    fn stored_brian_entries_are_dropped_on_load() {
+        let t = "permission_mode = \"remember\"\n[[allowed]]\ncategory = \"send\"\nplace = \"brian.exe\"\ncommand = \"\"\n[[allowed]]\ncategory = \"send\"\nplace = \"mail.google.com\"\ncommand = \"\"\n";
+        let s = Settings::from_toml(t).unwrap();
+        assert_eq!(s.allowed.len(), 1);
+        assert_eq!(s.allowed[0].place, "mail.google.com");
+    }
+    #[test]
+    fn allowed_roundtrip() {
+        let mut s = Settings::default();
+        s.allowed.push(crate::perms::Allowed { category: "send".into(), place: "a.com".into(), command: String::new() });
+        let t = toml::to_string_pretty(&s).unwrap();
+        let b = Settings::from_toml(&t).unwrap();
+        assert_eq!(b.allowed, s.allowed);
+        assert_eq!(b.permission_mode, "ask");
+    }
+}

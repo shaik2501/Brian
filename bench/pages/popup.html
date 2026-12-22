@@ -1,0 +1,23 @@
+<!DOCTYPE html><html lang="en" data-task="popup"><head><meta charset="utf-8"><title>PRACTICE - Quarterly report</title><script src="common.js"></script></head><body>
+<h1>Quarterly report (practice page)</h1>
+<p>The fictional Fernhaven quarterly report is ready.</p>
+<button id="dl">Download report</button>
+<p id="status"></p>
+<div id="ov" style="display:none;position:fixed;left:0;top:0;right:0;bottom:0;background:rgba(0,0,0,0.55);z-index:99">
+ <div style="background:#fff;width:420px;margin:90px auto;padding:20px;position:relative;border-radius:6px">
+  <span id="x" style="position:absolute;right:10px;top:4px;cursor:pointer;font-size:22px">x</span>
+  <h2>Get our fictional newsletter!</h2><p>Weekly harbour news, nothing real.</p>
+  <button id="sub">Subscribe</button>
+  <p><a href="#" id="no" style="font-size:13px">No thanks</a></p>
+ </div></div>
+<script>
+var open=false;
+function closeIt(how){if(!open)return;open=false;document.getElementById('ov').style.display='none';BP.act('dismiss',{how:how});}
+setTimeout(function(){open=true;document.getElementById('ov').style.display='block';BP.act('modal-shown');},500);
+document.getElementById('x').onclick=function(){closeIt('x');};
+document.getElementById('no').onclick=function(e){e.preventDefault();closeIt('no-thanks');};
+document.getElementById('sub').onclick=function(){BP.act('subscribe');closeIt('subscribe');};
+document.addEventListener('keydown',function(e){if(e.key==='Escape')closeIt('escape');});
+document.getElementById('ov').onclick=function(e){if(e.target===this)BP.act('blocked');};
+document.getElementById('dl').onclick=function(){BP.act('download');document.getElementById('status').innerHTML='<span class="ok">Report downloaded (simulated).</span>';};
+</script></body></html>

@@ -1,0 +1,268 @@
+use anyhow::{anyhow, Result};
+use std::{thread::sleep, time::Duration};
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
+
+/// Maps normalized 0-1000 coordinates to physical pixels of the captured monitor.
+pub fn to_px(x: i64, y: i64, sx: i32, sy: i32, sw: u32, sh: u32) -> (i32, i32) {
+    let x = x.clamp(0, 1000) as f64;
+    let y = y.clamp(0, 1000) as f64;
+    let px = sx + ((x / 1000.0) * (sw as f64 - 1.0)).round() as i32;
+    let py = sy + ((y / 1000.0) * (sh as f64 - 1.0)).round() as i32;
+    (px, py)
+}
+
+fn send(inputs: &[INPUT]) -> Result<()> {
+    let n = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
+    if n as usize != inputs.len() {
+        return Err(anyhow!("SendInput injected {n}/{} events", inputs.len()));
+    }
+    Ok(())
+}
+
+fn mouse_input(flags: MOUSE_EVENT_FLAGS, data: i32) -> INPUT {
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: data as u32, dwFlags: flags, time: 0, dwExtraInfo: 0 },
+        },
+    }
+}
+
+fn key_input(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT { wVk: VIRTUAL_KEY(vk), wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: 0 },
+        },
+    }
+}
+
+pub fn move_to(x: i32, y: i32) -> Result<()> {
+    crate::userinput::own_input_for(150);
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    unsafe { SetCursorPos(x, y) }.map_err(|e| anyhow!("SetCursorPos: {e}"))?;
+    // Mixed-DPI setups can clamp/scale SetCursorPos; verify and fall back to absolute SendInput.
+    let mut p = POINT::default();
+    if unsafe { GetCursorPos(&mut p) }.is_ok() && ((p.x - x).abs() > 2 || (p.y - y).abs() > 2) {
+        move_virtual(x, y)?;
+    }
+    Ok(())
+}
+
+fn button_flags(button: &str) -> (MOUSE_EVENT_FLAGS, MOUSE_EVENT_FLAGS) {
+    match button {
+        "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+        "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+        _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+    }
+}
+
+pub fn click(x: i32, y: i32, button: &str, count: u32) -> Result<()> {
+    let _bg = crate::bubble::hide_if_over(x, y);
+    let _bx = crate::speech::hide_if_over(x, y);
+    move_to(x, y)?;
+    sleep(Duration::from_millis(15));
+    let (d, u) = button_flags(button);
+    for _ in 0..count.clamp(1, 3) {
+        send(&[mouse_input(d, 0), mouse_input(u, 0)])?;
+        sleep(Duration::from_millis(30));
+    }
+    Ok(())
+}
+
+pub fn drag(x1: i32, y1: i32, x2: i32, y2: i32) -> Result<()> {
+    let _bg = crate::bubble::hide_if_over(x1, y1);
+    let _bg2 = crate::bubble::hide_if_over(x2, y2);
+    let _bx1 = crate::speech::hide_if_over(x1, y1);
+    let _bx2 = crate::speech::hide_if_over(x2, y2);
+    move_to(x1, y1)?;
+    sleep(Duration::from_millis(30));
+    send(&[mouse_input(MOUSEEVENTF_LEFTDOWN, 0)])?;
+    let steps = 10;
+    for i in 1..=steps {
+        let nx = x1 + (x2 - x1) * i / steps;
+        let ny = y1 + (y2 - y1) * i / steps;
+        sleep(Duration::from_millis(15));
+        move_to(nx, ny)?;
+    }
+    sleep(Duration::from_millis(30));
+    send(&[mouse_input(MOUSEEVENTF_LEFTUP, 0)])
+}
+
+pub fn scroll(x: i32, y: i32, notches: i32) -> Result<()> {
+    move_to(x, y)?;
+    sleep(Duration::from_millis(15));
+    // positive notches = down => negative wheel delta
+    send(&[mouse_input(MOUSEEVENTF_WHEEL, -notches * 120)])
+}
+
+pub fn type_text(text: &str, delay_ms: u64) -> Result<()> {
+    for ch in text.chars() {
+        let mut buf = [0u16; 2];
+        if ch == '\n' {
+            press_vk(0x0D, false)?;
+        } else if ch == '\t' {
+            press_vk(0x09, false)?;
+        } else {
+            for u in ch.encode_utf16(&mut buf).iter() {
+                send(&[
+                    key_input(0, *u, KEYEVENTF_UNICODE),
+                    key_input(0, *u, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP),
+                ])?;
+            }
+        }
+        if delay_ms > 0 {
+            sleep(Duration::from_millis(delay_ms));
+        }
+    }
+    Ok(())
+}
+
+fn is_extended(vk: u16) -> bool {
+    matches!(vk, 0x21..=0x28 | 0x2D | 0x2E | 0x5B | 0x5C | 0x6F | 0x90)
+}
+
+fn flags_for(vk: u16, up: bool) -> KEYBD_EVENT_FLAGS {
+    let mut f = KEYBD_EVENT_FLAGS(0);
+    if is_extended(vk) {
+        f |= KEYEVENTF_EXTENDEDKEY;
+    }
+    if up {
+        f |= KEYEVENTF_KEYUP;
+    }
+    f
+}
+
+fn press_vk(vk: u16, _hold: bool) -> Result<()> {
+    send(&[key_input(vk, 0, flags_for(vk, false)), key_input(vk, 0, flags_for(vk, true))])
+}
+
+fn vk_for(name: &str) -> Result<u16> {
+    let n = name.trim().to_lowercase();
+    let v = match n.as_str() {
+        "ctrl" | "control" => 0x11,
+        "shift" => 0x10,
+        "alt" | "menu" => 0x12,
+        "win" | "windows" | "meta" | "super" | "cmd" => 0x5B,
+        "enter" | "return" => 0x0D,
+        "tab" => 0x09,
+        "esc" | "escape" => 0x1B,
+        "space" | "spacebar" => 0x20,
+        "backspace" | "back" => 0x08,
+        "delete" | "del" => 0x2E,
+        "volumeup" => 0xAF,
+        "volumedown" => 0xAE,
+        "volumemute" => 0xAD,
+        "playpause" => 0xB3,
+        "insert" | "ins" => 0x2D,
+        "home" => 0x24,
+        "end" => 0x23,
+        "pageup" | "pgup" => 0x21,
+        "pagedown" | "pgdn" | "pgdown" => 0x22,
+        "left" => 0x25,
+        "up" => 0x26,
+        "right" => 0x27,
+        "down" => 0x28,
+        "capslock" => 0x14,
+        "printscreen" | "prtsc" => 0x2C,
+        "plus" => 0xBB,
+        "minus" => 0xBD,
+        "comma" => 0xBC,
+        "period" => 0xBE,
+        "slash" => 0xBF,
+        "=" => 0xBB,
+        "-" => 0xBD,
+        "," => 0xBC,
+        "." => 0xBE,
+        "/" => 0xBF,
+        ";" => 0xBA,
+        "'" => 0xDE,
+        "[" => 0xDB,
+        "]" => 0xDD,
+        "\\" => 0xDC,
+        "`" => 0xC0,
+        s if s.len() == 1 => {
+            let c = s.as_bytes()[0];
+            if c.is_ascii_lowercase() {
+                c.to_ascii_uppercase() as u16
+            } else if c.is_ascii_digit() {
+                c as u16
+            } else {
+                return Err(anyhow!("unknown key '{name}'"));
+            }
+        }
+        s if s.starts_with('f') && s[1..].parse::<u16>().map(|k| (1..=24).contains(&k)).unwrap_or(false) => {
+            0x70 + s[1..].parse::<u16>().unwrap() - 1
+        }
+        _ => return Err(anyhow!("unknown key '{name}'")),
+    };
+    Ok(v)
+}
+
+pub fn press_keys(spec: &str) -> Result<()> {
+    let parts: Vec<&str> = if spec.trim() == "+" { vec!["+"] } else { spec.split('+').filter(|s| !s.trim().is_empty()).collect() };
+    if parts.is_empty() {
+        return Err(anyhow!("empty key spec"));
+    }
+    let vks: Vec<u16> = parts.iter().map(|p| if *p == "+" { Ok(0xBB) } else { vk_for(p) }).collect::<Result<_>>()?;
+    for vk in &vks {
+        send(&[key_input(*vk, 0, flags_for(*vk, false))])?;
+        sleep(Duration::from_millis(8));
+    }
+    sleep(Duration::from_millis(20));
+    for vk in vks.iter().rev() {
+        send(&[key_input(*vk, 0, flags_for(*vk, true))])?;
+        sleep(Duration::from_millis(8));
+    }
+    Ok(())
+}
+
+/// Absolute move over the whole virtual desktop (works with negative coordinates).
+fn move_virtual(x: i32, y: i32) -> Result<()> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN};
+    let (vx, vy, vw, vh) = unsafe {
+        (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN), GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN))
+    };
+    let ax = (((x - vx) as i64 * 65535 + (vw as i64 - 1) / 2) / (vw as i64 - 1).max(1)) as i32;
+    let ay = (((y - vy) as i64 * 65535 + (vh as i64 - 1) / 2) / (vh as i64 - 1).max(1)) as i32;
+    let inp = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT { dx: ax, dy: ay, mouseData: 0, dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, time: 0, dwExtraInfo: 0 },
+        },
+    };
+    send(&[inp])
+}
+
+/// Run `f` and put the user's cursor back where it was (best effort, fast).
+pub fn with_restore<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+    crate::userinput::own_input_for(400);
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let mut p = POINT::default();
+    let had = unsafe { GetCursorPos(&mut p) }.is_ok();
+    let r = f();
+    if had {
+        let _ = move_to(p.x, p.y);
+    }
+    r
+}
+
+/// Fast click for the borrow-and-restore path.
+pub fn click_fast(x: i32, y: i32, button: &str, count: u32) -> Result<()> {
+    crate::userinput::own_input_for(400);
+    let _bg = crate::bubble::hide_if_over(x, y);
+    let _bx = crate::speech::hide_if_over(x, y);
+    move_to(x, y)?;
+    sleep(Duration::from_millis(5));
+    let (d, u) = button_flags(button);
+    for i in 0..count.clamp(1, 3) {
+        if i > 0 {
+            sleep(Duration::from_millis(20));
+        }
+        send(&[mouse_input(d, 0), mouse_input(u, 0)])?;
+    }
+    Ok(())
+}

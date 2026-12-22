@@ -1,0 +1,49 @@
+# Build output
+/target/
+/target-dev/
+**/target/
+*.exe
+*.pdb
+*.dll
+*.bak
+*.bak.*
+*.bak[0-9]*
+*.tmp
+
+# Personal data and secrets: never commit
+settings.toml
+settings*.toml
+rules.toml
+*.env
+.env*
+/target/release/memory/
+memory.db
+*.sqlite
+*.sqlite3
+history.jsonl
+history*.json*
+usage.json
+fileops.jsonl
+*.log
+logs/
+
+# Models and large downloads
+*.gguf
+*.onnx
+*.bin
+*.safetensors
+*.pt
+
+# Benchmark output, logs and downloads (may contain screenshots and paths)
+/bench/exe/
+/bench/results/
+/bench/dl/
+/bench/holo/img/
+/bench/holo/*.out.txt
+/bench/holo/*.err.txt
+/bench/holo/speed-results.jsonl
+
+# Old source copies and preview pictures
+/backups/
+/ui-preview-new/
+/ui-preview*/

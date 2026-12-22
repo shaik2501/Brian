@@ -1,0 +1,12 @@
+<!DOCTYPE html><html lang="en" data-task="notes"><head><meta charset="utf-8"><title>PRACTICE - Harbour notes</title><script src="common.js"></script></head><body>
+<h1>Harbour notes (practice page)</h1>
+<h2>Article: A day in Fernhaven</h2>
+<p>Fernhaven is a small harbour town with one bakery and two lighthouses. Most visitors arrive by the morning boat and leave before dark. The ferry timetable changes on the first Monday of every month. Locals say the best view is from the north pier at sunrise. Dogs are welcome on the beach all year.</p>
+<h2>My note</h2>
+<textarea id="note" rows="4" cols="60"></textarea><br>
+<button id="save">Save note</button>
+<p id="status"></p>
+<script>
+document.getElementById('note').oninput=function(){BP.act('note-input',{text:this.value});};
+document.getElementById('save').onclick=function(){BP.act('save-note',{text:document.getElementById('note').value});document.getElementById('status').innerHTML='<span class="ok">Note saved (kept on this page only).</span>';};
+</script></body></html>

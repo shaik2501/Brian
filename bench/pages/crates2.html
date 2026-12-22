@@ -1,0 +1,9 @@
+<!DOCTYPE html><html lang="en" data-task="read-sum"><head><meta charset="utf-8"><title>PRACTICE - Crate figures: warehouse</title><script src="common.js"></script></head><body>
+<h1>Warehouse figures (practice page)</h1>
+<ul><li>Crates in storage: 17</li><li>Crates damaged: 5</li><li>Crates returned last year: 9</li></ul>
+<label>Total <input id="total" type="text" size="8"></label>
+<p><a href="crates1.html">Dock figures</a></p>
+<script>
+var t=document.getElementById('total');
+t.oninput=function(){BP.act('total',{value:t.value});};
+</script></body></html>

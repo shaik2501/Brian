@@ -1,0 +1,11 @@
+<!DOCTYPE html><html lang="en" data-task="wizard"><head><meta charset="utf-8"><title>PRACTICE - Order wizard, step 1 of 3</title><script src="common.js"></script></head><body>
+<h1>Order wizard - step 1 of 3: choose a plan (practice page)</h1>
+<label><input type="radio" name="plan" value="basic"> Basic</label>
+<label><input type="radio" name="plan" value="plus"> Plus</label>
+<label><input type="radio" name="plan" value="pro"> Pro</label>
+<button id="next" disabled>Next</button>
+<script>
+var rs=document.querySelectorAll('input[name=plan]');
+for(var i=0;i<rs.length;i++){rs[i].onchange=function(){document.getElementById('next').disabled=false;};}
+document.getElementById('next').onclick=function(){var c=document.querySelector('input[name=plan]:checked');BP.set('plan',c.value);BP.set('addons',[]);BP.act('step1',{plan:c.value});BP.go('wizard2.html');};
+</script></body></html>

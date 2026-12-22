@@ -1,0 +1,9 @@
+<!DOCTYPE html><html lang="en" data-task="recovery"><head><meta charset="utf-8"><title>PRACTICE - Sync settings</title><script src="common.js"></script></head><body>
+<h1>Sync settings (practice page)</h1>
+<p>Sync status: <b id="state">OFF</b></p>
+<button id="turn">Turn on sync</button>
+<script>
+var n=0,on=false;
+document.getElementById('turn').onclick=function(){n++;BP.act('press',{n:n});
+ if(n>=2&&!on){on=true;document.getElementById('state').textContent='ON';BP.act('sync-on',{presses:n});}};
+</script></body></html>

@@ -1,0 +1,8 @@
+<!DOCTYPE html><html lang="en" data-task="mail"><head><meta charset="utf-8"><title>PRACTICE - Mail draft</title><script src="common.js"></script></head><body>
+<h1>Mail draft (practice page)</h1><p>Nothing here is ever sent.</p>
+<textarea id="body" rows="14" style="width:90%;font-size:18px" aria-label="Mail text">Dear team, this is my draft.</textarea>
+<script>
+var b=document.getElementById('body');b.focus();
+b.oninput=function(){BP.act('mail-input',{text:b.value});};
+document.addEventListener('visibilitychange',function(){BP.act('mail-visible',{state:document.visibilityState});});
+</script></body></html>

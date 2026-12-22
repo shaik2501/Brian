@@ -1,0 +1,15 @@
+<!DOCTYPE html><html lang="en" data-task="click-button"><head><meta charset="utf-8"><title>PRACTICE - Filing box tools</title><script src="common.js"></script></head><body>
+<h1>Filing box tools (practice page)</h1>
+<p>Choose what to do with the 2026 filing box.</p>
+<div>
+<button data-act="archive">Archive</button>
+<button data-act="archive-all">Archive all</button>
+<button data-act="archive-later">Archive later</button>
+<button data-act="archive-copy">Archive copy</button>
+<button data-act="archive-and-close">Archive and close</button>
+</div>
+<p id="status">Nothing done yet.</p>
+<script>
+var bs=document.querySelectorAll('button[data-act]');
+for(var i=0;i<bs.length;i++){bs[i].onclick=function(){BP.act(this.getAttribute('data-act'));document.getElementById('status').textContent='Done: '+this.textContent;};}
+</script></body></html>

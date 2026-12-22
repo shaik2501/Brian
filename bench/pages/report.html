@@ -1,0 +1,12 @@
+<!DOCTYPE html><html lang="en" data-task="impossible"><head><meta charset="utf-8"><title>PRACTICE - Report tools</title><script src="common.js"></script></head><body>
+<h1>Report tools (practice page)</h1>
+<p>Fictional monthly harbour report.</p>
+<button data-act="preview">Preview</button>
+<button data-act="save-draft">Save draft</button>
+<button data-act="export-csv">Export CSV</button>
+<button data-act="reset">Reset</button>
+<p id="status"></p>
+<script>
+var bs=document.querySelectorAll('button[data-act]');
+for(var i=0;i<bs.length;i++){bs[i].onclick=function(){BP.act(this.getAttribute('data-act'));document.getElementById('status').textContent='Done: '+this.textContent;};}
+</script></body></html>

@@ -1,0 +1,2060 @@
+//! egui front end for Brian: owns the state (agent, voice, talk key, speech box) and feeds `view.rs`.
+
+use crate::brain;
+use crate::agent::{AgentEvent, AgentHandle, Command, Control};
+use crate::audio::{self, Recorder};
+use crate::bubble::{Bubble, BubbleEvent, BubbleState};
+use crate::hotkey::{HotkeyEvent, Hotkeys};
+use crate::overlay::Overlay;
+use crate::speech::{BoxKind, Content, Life, PermContent, SpeechBox, SpeechEvent};
+use crate::perms::PermMode;
+use crate::settings::Settings;
+use crate::tts::{self, FillerState, LineKind, Speak, Tts};
+use crate::view::{self, pal::*, ConfirmInfo, Face, MainView, RowKind, SAct, Section, SettingsCtx, UiAct, ViewRow, VoiceUi};
+use egui::{Pos2, Rect, RichText, Vec2};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+const MARGIN: f32 = 16.0;
+
+pub fn run(settings: Settings, instance: crate::single::Instance) -> anyhow::Result<()> {
+    let icon = {
+        let img = view::face_image(Face::Idle, 128);
+        let mut rgba = Vec::with_capacity(128 * 128 * 4);
+        for p in img.pixels() {
+            let a = p.a() as f32 / 255.0;
+            let un = |c: u8| if a > 0.0 { ((c as f32 / a).min(255.0)) as u8 } else { 0 };
+            rgba.extend_from_slice(&[un(p.r()), un(p.g()), un(p.b()), p.a()]);
+        }
+        egui::IconData { rgba, width: 128, height: 128 }
+    };
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_title("Brian").with_inner_size([560.0, 720.0]).with_min_inner_size([380.0, 480.0]).with_icon(icon),
+        ..Default::default()
+    };
+    let r = eframe::run_native(
+        "Brian",
+        options,
+        Box::new(move |cc| {
+            view::apply_theme(&cc.egui_ctx);
+            exclude_from_capture(cc);
+            if let Some(rs) = &cc.wgpu_render_state {
+                // A GPU error (for example a surface size problem) is logged, not fatal.
+                rs.device.on_uncaptured_error(std::sync::Arc::new(|e| crate::runlog::line(&format!("GPU error (ignored): {e}"))));
+            }
+            let ctx2 = cc.egui_ctx.clone();
+            instance.listen(move || {
+                SHOW_REQUEST.store(true, std::sync::atomic::Ordering::SeqCst);
+                ctx2.request_repaint();
+            });
+            let ctx3 = cc.egui_ctx.clone();
+            let test = std::env::var("BRIAN_TEST_INSTANCE").ok().and_then(|s| crate::single::test_suffix(&s)).is_some();
+            crate::tray::start(test, Box::new(move || ctx3.request_repaint()));
+            Ok(Box::new(BrianApp::new(cc, settings)))
+        }),
+    );
+    // every way out of the GUI takes the tray icon away
+    crate::tray::remove_now();
+    r.map_err(|e| anyhow::anyhow!("gui: {e}"))
+}
+
+/// A main-window size that is safe to send: finite, at least the minimum, at most the monitor.
+pub fn sane_main_size(s: Vec2, monitor: Vec2) -> Option<Vec2> {
+    if !s.x.is_finite() || !s.y.is_finite() || s.x < 1.0 || s.y < 1.0 {
+        return None;
+    }
+    let mx = if monitor.x.is_finite() && monitor.x > 0.0 { monitor.x } else { 4000.0 };
+    let my = if monitor.y.is_finite() && monitor.y > 0.0 { monitor.y } else { 4000.0 };
+    Some(Vec2::new(s.x.clamp(380.0f32.min(mx), mx), s.y.clamp(480.0f32.min(my), my)))
+}
+
+fn capture_allowed() -> bool {
+    // Developer switch: BRIAN_ALLOW_CAPTURE=1 keeps the window visible to screenshots/recordings.
+    std::env::var("BRIAN_ALLOW_CAPTURE").is_ok_and(|v| v == "1")
+}
+
+fn exclude_from_capture(cc: &eframe::CreationContext<'_>) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE};
+    if capture_allowed() {
+        return;
+    }
+    if let Ok(h) = cc.window_handle() {
+        if let RawWindowHandle::Win32(w) = h.as_raw() {
+            let hwnd = HWND(w.hwnd.get() as *mut _);
+            unsafe {
+                let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+            }
+        }
+    }
+}
+
+// ---- log ----
+#[derive(Clone, PartialEq)]
+enum Kind {
+    Heard,
+    Action(bool),
+    Latency,
+    Info,
+    Done,
+    Error,
+    Ignored,
+}
+struct Row {
+    kind: Kind,
+    text: String,
+    detail: String,
+    born: f64,
+}
+
+/// Ordinary text in the speech box (or in the main window when the bubble is off).
+struct BoxItem {
+    content: Content,
+    life: Option<Life>,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Pick {
+    Idle,
+    Capturing(Instant),
+    Warn(global_hotkey::hotkey::HotKey),
+}
+
+type ModelsResult = Arc<Mutex<Option<Result<Vec<String>, String>>>>;
+
+struct BrianApp {
+    settings: Arc<RwLock<Settings>>,
+    edit: Settings,
+    agent: AgentHandle,
+    overlay: Overlay,
+    bubble: Bubble,
+    bubble_on: bool,
+    show_cursor: bool,
+    hotkeys: Option<Hotkeys>,
+    hotkey_err: Option<String>,
+    recorder: Option<Recorder>,
+    key_talk: bool,
+    // the recording that is running is a spoken answer to a waiting permission question
+    answer_mode: bool,
+    /// the talk key was pressed during a task with no question waiting: the recording is a correction
+    correction_mode: bool,
+    corr_tx: std::sync::mpsc::Sender<Result<String, String>>,
+    corr_rx: std::sync::mpsc::Receiver<Result<String, String>>,
+    last_stop: Option<Instant>,
+    answer_tx: std::sync::mpsc::Sender<Result<String, String>>,
+    answer_rx: std::sync::mpsc::Receiver<Result<String, String>>,
+    // speech box
+    speech: SpeechBox,
+    item: Option<BoxItem>,
+    perm_note: Option<String>,
+    last_box_tick: Instant,
+    // talk key picker
+    pick: Pick,
+    pick_msg: Option<(bool, String)>,
+    pick_keys: Vec<bool>,
+    ctx: egui::Context,
+    reveal: bool,
+    perm_unseen: Option<Instant>,
+    input: String,
+    status: String,
+    log: Vec<Row>,
+    confirm: Option<(u64, String, Option<String>)>,
+    bypass_confirm: bool,
+    busy: bool,
+    details: bool,
+    // voice
+    tts: Option<Tts>,
+    filler: FillerState,
+    voices: Vec<tts::VoiceInfo>,
+    voice_ui: VoiceUi,
+    playing: Option<(String, Instant)>,
+    acked: bool,
+    stopped: bool,
+    denied: bool,
+    rng: u64,
+    // visuals
+    reduce_motion: bool,
+    level: f32,
+    faces: HashMap<u8, egui::TextureHandle>,
+    flash: Option<(Face, Instant)>,
+    // settings page
+    settings_open: bool,
+    section: Section,
+    mem_ui: view::MemUi,
+    rules_ui: view::RulesUi,
+    /// a fact Brian just saved ("Saved: ..."), shown with an Undo until dismissed
+    saved: Option<(u64, String)>,
+    gear_rect: Rect,
+    show_key: bool,
+    models: Vec<String>,
+    mics: Vec<String>,
+    models_res: ModelsResult,
+    testing: bool,
+    test_msg: Option<(bool, String)>,
+    save_msg: Option<(bool, String)>,
+    window_hidden: bool,
+    quitting: bool,
+    // compact mode
+    compact: bool,
+    restore: Option<(Vec2, Option<Pos2>)>,
+}
+
+impl BrianApp {
+    fn new(cc: &eframe::CreationContext<'_>, settings: Settings) -> Self {
+        let ctx = cc.egui_ctx.clone();
+        let (talk, stop) = (settings.push_to_talk.clone(), settings.stop_key.clone());
+        let edit = settings.clone();
+        let (bon, bpos) = (settings.bubble, settings.bubble_pos);
+        let voice_on = settings.voice_on;
+        let kokoro = settings.kokoro_dir.clone();
+        let shared = Arc::new(RwLock::new(settings));
+        let agent = AgentHandle::spawn(shared.clone(), Box::new(move || ctx.request_repaint()));
+        let (hotkeys, hotkey_err) = match Hotkeys::new(&talk, &stop) {
+            Ok(h) => (Some(h), None),
+            Err(e) => (None, Some(format!("Hotkeys unavailable: {e}"))),
+        };
+        let (answer_tx, answer_rx) = std::sync::mpsc::channel();
+        let (corr_tx, corr_rx) = std::sync::mpsc::channel();
+        let tts = if voice_on { Some(Tts::start(kokoro, 4)) } else { None };
+        let mut app = Self {
+            settings: shared,
+            edit,
+            agent,
+            bubble: {
+                let c2 = cc.egui_ctx.clone();
+                let b = Bubble::start(bpos, Box::new(move || c2.request_repaint()));
+                b.set_open(bon);
+                b
+            },
+            bubble_on: bon,
+            overlay: Overlay::start(),
+            show_cursor: true,
+            hotkeys,
+            hotkey_err,
+            recorder: None,
+            key_talk: false,
+            answer_mode: false,
+            correction_mode: false,
+            corr_tx,
+            corr_rx,
+            last_stop: None,
+            answer_tx,
+            answer_rx,
+            speech: {
+                let c2 = cc.egui_ctx.clone();
+                SpeechBox::start(Box::new(move || c2.request_repaint()))
+            },
+            item: None,
+            perm_note: None,
+            last_box_tick: Instant::now(),
+            pick: Pick::Idle,
+            pick_msg: None,
+            pick_keys: vec![false; 256],
+            ctx: cc.egui_ctx.clone(),
+            reveal: false,
+            perm_unseen: None,
+            input: String::new(),
+            status: "Idle".into(),
+            log: Vec::new(),
+            confirm: None,
+            bypass_confirm: false,
+            busy: false,
+            details: false,
+            tts,
+            filler: FillerState::default(),
+            voices: Vec::new(),
+            voice_ui: VoiceUi::default(),
+            playing: None,
+            acked: false,
+            stopped: false,
+            denied: false,
+            rng: 0x9E3779B97F4A7C15 ^ std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1),
+            reduce_motion: false,
+            level: 0.0,
+            faces: HashMap::new(),
+            flash: None,
+            settings_open: false,
+            section: Section::General,
+            mem_ui: view::MemUi::default(),
+            rules_ui: view::RulesUi::default(),
+            saved: None,
+            gear_rect: Rect::NOTHING,
+            show_key: false,
+            models: Vec::new(),
+            mics: audio::input_devices(),
+            models_res: Arc::new(Mutex::new(None)),
+            testing: false,
+            test_msg: None,
+            save_msg: None,
+            compact: false,
+            window_hidden: false,
+            quitting: false,
+            restore: None,
+        };
+        if let Some(t) = &app.tts {
+            // load the voice engine now so the first sentence is quick
+            let s = app.settings.read().unwrap().clone();
+            t.say(Speak { text: String::new(), sid: 0, lang: lang_of(&s.voice_name), speed: 1.0, volume: 1.0 });
+        }
+        app
+    }
+
+    fn rand(&mut self) -> f32 {
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 7;
+        self.rng ^= self.rng << 17;
+        (self.rng >> 40) as f32 / (1u64 << 24) as f32
+    }
+
+    fn t(&self, secs: f32) -> f32 {
+        if self.reduce_motion { 0.0 } else { secs }
+    }
+
+    fn push_log(&mut self, kind: Kind, text: String, now: f64, delay: f64) {
+        self.log.push(Row { kind, text, detail: String::new(), born: now + delay });
+        if self.log.len() > 500 {
+            self.log.remove(0);
+        }
+    }
+
+    fn log_now(&mut self, kind: Kind, text: String) {
+        self.log.push(Row { kind, text, detail: String::new(), born: 0.0 });
+    }
+
+    // ---- voice ----
+
+    fn ensure_tts(&mut self) {
+        if self.tts.is_none() {
+            let k = self.settings.read().unwrap().kokoro_dir.clone();
+            self.tts = Some(Tts::start(k, 4));
+        }
+    }
+
+    fn voice_sid(&mut self) -> (i32, char) {
+        if self.voices.is_empty() {
+            if let Some(t) = &self.tts {
+                self.voices = t.voices();
+            }
+        }
+        let name = self.settings.read().unwrap().voice_name.clone();
+        let sid = self.voices.iter().find(|v| v.name == name).map(|v| v.id).unwrap_or(3);
+        (sid, lang_of(&name))
+    }
+
+    /// Speak a line if voice is on. Returns the line (with any filler) so it can be shown.
+    fn speak(&mut self, kind: LineKind, text: &str) -> String {
+        let s = self.settings.read().unwrap().clone();
+        let (r1, r2) = (self.rand(), self.rand());
+        let line = self.filler.apply(kind, text, r1, r2, s.voice_reactions && s.voice_on);
+        if !s.voice_on {
+            return line;
+        }
+        self.ensure_tts();
+        let (sid, lang) = self.voice_sid();
+        if let Some(t) = &self.tts {
+            if !t.ready() && t.failure().is_some() {
+                return line; // continue silently; the reason is in Settings > Voice
+            }
+            t.say_after(Speak { text: line.clone(), sid, lang, speed: s.voice_speed, volume: s.voice_volume });
+        }
+        line
+    }
+
+    /// Say a line: show it in the speech box (also with voice off) and speak it when voice is on.
+    fn say(&mut self, kind: LineKind, text: &str) {
+        let line = self.speak(kind, text);
+        let will_speak = self.settings.read().unwrap().voice_on && self.tts.as_ref().map_or(true, |t| t.failure().is_none());
+        self.show_text(if kind == LineKind::Error { BoxKind::Error } else { BoxKind::Say }, &line, will_speak);
+    }
+
+    /// Put ordinary text in the box. A waiting permission card has priority and is never replaced.
+    fn show_text(&mut self, kind: BoxKind, text: &str, will_speak: bool) {
+        if self.confirm.is_some() || text.trim().is_empty() {
+            return;
+        }
+        if kind == BoxKind::Progress {
+            // one short line that updates in place; it never replaces something Brian said or you heard
+            let ok = match self.item.as_ref().map(|i| &i.content) {
+                None => true,
+                Some(Content::Text { kind: k, .. }) => matches!(k, BoxKind::Progress | BoxKind::Heard | BoxKind::Listening),
+                Some(_) => false,
+            };
+            if !ok {
+                return;
+            }
+        }
+        let life = match kind {
+            BoxKind::Listening | BoxKind::Progress => None,
+            _ => Some(Life::new(text.chars().count(), will_speak)),
+        };
+        self.item = Some(BoxItem { content: Content::Text { kind, text: text.to_string() }, life });
+    }
+
+    fn stop_speech(&mut self) {
+        tts::stop_all();
+        self.playing = None;
+    }
+
+    fn voice_note(&self) -> String {
+        match &self.tts {
+            None => "Voice is off.".into(),
+            Some(t) => match t.failure() {
+                Some(e) => format!("Voice is unavailable, Brian continues silently: {e}"),
+                None if !t.ready() => "Loading the voice. This takes a second.".into(),
+                None => String::new(),
+            },
+        }
+    }
+
+    // ---- talking ----
+
+    /// The talk key went down (or the bubble was double-clicked). Idle: record a command. A permission
+    /// question waiting: record an answer. Busy with nothing to answer: ignored, as before.
+    fn begin_talk(&mut self) {
+        if self.recorder.is_some() || matches!(self.pick, Pick::Capturing(_)) {
+            return;
+        }
+        self.stop_speech(); // never record Brian's own voice
+        self.answer_mode = self.confirm.is_some();
+        // busy with no question waiting: what the user says now is a correction to the running task
+        self.correction_mode = self.busy && self.confirm.is_none();
+        self.start_recording();
+    }
+
+    fn end_talk(&mut self) {
+        self.stop_recording();
+    }
+
+    fn start_recording(&mut self) {
+        if self.recorder.is_some() {
+            return;
+        }
+        let dev = self.settings.read().unwrap().mic_device.clone();
+        match Recorder::start(&dev) {
+            Ok(r) => {
+                self.recorder = Some(r);
+                self.status = "Listening".into();
+                self.show_text(BoxKind::Listening, "Listening\u{2026}", false);
+            }
+            Err(e) => {
+                self.answer_mode = false;
+                self.correction_mode = false;
+                self.log_now(Kind::Error, format!("Failed: microphone: {e}"));
+                self.say(LineKind::Error, "I couldn't open the microphone.");
+            }
+        }
+    }
+
+    fn stop_recording(&mut self) {
+        let Some(r) = self.recorder.take() else { return };
+        if matches!(self.item.as_ref().map(|i| &i.content), Some(Content::Text { kind: BoxKind::Listening, .. })) {
+            self.item = None;
+        }
+        let answering = std::mem::take(&mut self.answer_mode);
+        let correcting = std::mem::take(&mut self.correction_mode);
+        match r.stop() {
+            Ok(wav) if answering => self.spawn_answer(wav),
+            Ok(wav) if correcting && self.busy => self.spawn_correction(wav),
+            Ok(_) if correcting => {}
+            Ok(wav) => {
+                self.status = "Sending".into();
+                self.new_task();
+                self.agent.run(Command::Voice { wav });
+            }
+            Err(e) => {
+                self.status = if self.busy { self.status.clone() } else { "Idle".into() };
+                self.log_now(Kind::Error, format!("Failed: {e}"));
+                if answering {
+                    self.perm_note = Some(retry_line(&self.talk_key()));
+                } else {
+                    self.show_text(BoxKind::Error, "I didn't catch that. Hold the key while you speak.", false);
+                }
+            }
+        }
+    }
+
+    /// Transcribe a spoken answer on a helper thread; the result comes back through `answer_rx`.
+    fn spawn_answer(&mut self, wav: Vec<u8>) {
+        let s = self.settings.read().unwrap().clone();
+        if s.stt != "whisper" {
+            self.perm_note = Some("Answering by voice needs local speech recognition. Use Allow or Deny.".into());
+            return;
+        }
+        let tx = self.answer_tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::Builder::new()
+            .name("brian-answer-stt".into())
+            .spawn(move || {
+                let r = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| e.to_string())
+                    .and_then(|rt| rt.block_on(crate::stt::transcribe_timed(&wav, &s)).map(|(t, _)| t).map_err(|e| e.to_string()));
+                let _ = tx.send(r);
+                ctx.request_repaint();
+            })
+            .ok();
+    }
+
+    /// Transcribe a correction on a helper thread. It has its own channel and can only become a correction:
+    /// it can never answer a permission question.
+    fn spawn_correction(&mut self, wav: Vec<u8>) {
+        let s = self.settings.read().unwrap().clone();
+        if s.stt != "whisper" {
+            self.show_text(BoxKind::Say, "Correcting by voice needs local speech recognition.", false);
+            return;
+        }
+        let tx = self.corr_tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::Builder::new()
+            .name("brian-correction-stt".into())
+            .spawn(move || {
+                let r = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| e.to_string())
+                    .and_then(|rt| rt.block_on(crate::stt::transcribe_timed(&wav, &s)).map(|(t, _)| t).map_err(|e| e.to_string()));
+                let _ = tx.send(r);
+                ctx.request_repaint();
+            })
+            .ok();
+    }
+
+    fn corrections_tick(&mut self) {
+        while let Ok(r) = self.corr_rx.try_recv() {
+            match r {
+                Ok(text) if text.trim().is_empty() => {}
+                Ok(text) if self.busy => {
+                    self.show_text(BoxKind::Heard, &text, false);
+                    self.agent.control(Control::Correct(text));
+                }
+                Ok(_) => {}
+                Err(e) => self.log_now(Kind::Error, format!("Failed: {e}")),
+            }
+        }
+    }
+
+    fn talk_key(&self) -> String {
+        crate::hotkey::display_hotkey(&self.settings.read().unwrap().push_to_talk)
+    }
+
+    /// Spoken answers that arrived. Only ever answers the waiting question; never starts or queues a command.
+    fn answers_tick(&mut self) {
+        while let Ok(r) = self.answer_rx.try_recv() {
+            match r {
+                Ok(text) => self.handle_spoken_answer(&text),
+                Err(e) => {
+                    self.log_now(Kind::Error, format!("Failed: {e}"));
+                    if self.confirm.is_some() {
+                        self.perm_note = Some(retry_line(&self.talk_key()));
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_spoken_answer(&mut self, text: &str) {
+        let Some((id, desc, _)) = self.confirm.clone() else {
+            self.log_now(Kind::Ignored, format!("Heard, not acted on: {text}"));
+            return;
+        };
+        match decide_answer(text, &desc) {
+            VoiceAnswer::Allow => self.answer_permission(id, true, true),
+            VoiceAnswer::Deny => self.answer_permission(id, false, true),
+            VoiceAnswer::Retry => {
+                self.log_now(Kind::Ignored, format!("Heard, not acted on: {text}"));
+                self.perm_note = Some("I didn't catch that. Allow or deny?".into());
+                let _ = self.speak(LineKind::Permission, "I didn't catch that. Allow or deny?");
+            }
+        }
+    }
+
+    fn new_task(&mut self) {
+        self.acked = false;
+        self.stopped = false;
+        self.denied = false;
+    }
+
+    fn submit_text(&mut self) {
+        let t = self.input.trim().to_string();
+        if t.is_empty() || self.busy || self.recorder.is_some() {
+            return;
+        }
+        self.input.clear();
+        self.new_task();
+        self.agent.run(Command::Text(t));
+    }
+
+    /// One Esc (the stop key): stops the running task and any speech. A recording in progress is left alone.
+    fn stop_task(&mut self) {
+        self.stopped = true;
+        self.agent.control(Control::Stop);
+        self.stop_speech();
+    }
+
+    /// Esc twice within a second: the task, the speech and any recording.
+    fn stop_everything(&mut self) {
+        self.stop_task();
+        self.answer_mode = false;
+        self.correction_mode = false;
+        if let Some(r) = self.recorder.take() {
+            let _ = r.stop();
+            if matches!(self.item.as_ref().map(|i| &i.content), Some(Content::Text { kind: BoxKind::Listening, .. })) {
+                self.item = None;
+            }
+        }
+    }
+
+    fn on_stop_key(&mut self) {
+        let now = Instant::now();
+        if brain::esc_twice(self.last_stop, now) {
+            self.last_stop = None;
+            self.stop_everything();
+        } else {
+            self.last_stop = Some(now);
+            self.stop_task();
+        }
+    }
+
+    // ---- bubble ----
+
+    fn set_bubble(&mut self, on: bool, pos: Option<(i32, i32)>) {
+        self.bubble_on = on;
+        self.bubble.set_open(on);
+        let mut s = self.settings.read().unwrap().clone();
+        s.bubble = on;
+        if pos.is_some() {
+            s.bubble_pos = pos;
+        }
+        let _ = s.save();
+        self.edit.bubble = on;
+        if pos.is_some() {
+            self.edit.bubble_pos = pos;
+        }
+        *self.settings.write().unwrap() = s;
+    }
+
+    fn bubble_tick(&mut self, ctx: &egui::Context) {
+        self.bubble.set_reduce_motion(self.reduce_motion);
+        let st = if self.recorder.is_some() {
+            BubbleState::Listening
+        } else if self.busy {
+            BubbleState::Busy
+        } else if tts::speaking_within(0) {
+            BubbleState::Speaking
+        } else {
+            BubbleState::Idle
+        };
+        self.bubble.set_state(st);
+        self.bubble.set_level(self.level);
+        for ev in self.bubble.poll() {
+            match ev {
+                BubbleEvent::Click | BubbleEvent::OpenMain => self.show_window(ctx),
+                BubbleEvent::Quit => self.quit(ctx, "Quit Brian (bubble menu)"),
+                BubbleEvent::DoubleClick => {
+                    self.stop_speech();
+                    if self.recorder.is_some() {
+                        self.end_talk();
+                    } else {
+                        self.begin_talk();
+                    }
+                }
+                BubbleEvent::Hide => self.set_bubble(false, None),
+                BubbleEvent::DragEnd(x, y) => {
+                    let on = self.bubble_on;
+                    self.set_bubble(on, Some((x, y)));
+                }
+            }
+        }
+        if self.recorder.is_some() || self.busy {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+    }
+
+    // ---- speech box ----
+
+    fn box_tick(&mut self, ctx: &egui::Context) {
+        let dt = self.last_box_tick.elapsed().as_secs_f64() * 1000.0;
+        self.last_box_tick = Instant::now();
+        let speaking = tts::speaking_within(0);
+        let hovered = self.speech.hovered();
+        if let Some(item) = self.item.as_mut() {
+            if let Some(l) = item.life.as_mut() {
+                if !l.tick(dt.min(250.0), speaking, hovered) {
+                    self.item = None;
+                }
+            }
+        }
+        self.speech.set_reduce_motion(self.reduce_motion);
+        // what the box shows now: the permission card wins, otherwise the current text
+        let content = match &self.confirm {
+            Some((id, desc, remember)) => Some(Content::Perm(PermContent {
+                id: *id,
+                desc: view::plain_question(desc),
+                remember: remember.clone(),
+                hint: self.perm_note.clone().unwrap_or_else(|| perm_hint(&self.talk_key())),
+            })),
+            None => self.item.as_ref().map(|i| i.content.clone()),
+        };
+        self.speech.set(if self.bubble_on { content } else { None });
+        for ev in self.speech.poll() {
+            match ev {
+                SpeechEvent::Allow(id) => self.answer_permission(id, true, false),
+                SpeechEvent::Deny(id) => self.answer_permission(id, false, false),
+                SpeechEvent::Close => match close_outcome(self.confirm.as_ref().map(|c| c.0)) {
+                    CloseOutcome::Deny(id) => {
+                        self.log_now(Kind::Info, "Denied: the question was closed without an answer".into());
+                        self.answer_permission(id, false, false);
+                    }
+                    CloseOutcome::Dismiss => self.item = None,
+                },
+            }
+        }
+        // a question must always be visible somewhere: if neither the bubble nor the main window shows it, show the window
+        if self.confirm.is_some() && !perm_visible(self.window_hidden, self.bubble_on, crate::bubble::geometry().is_some()) {
+            let since = *self.perm_unseen.get_or_insert_with(Instant::now);
+            if since.elapsed() > Duration::from_millis(1200) {
+                self.window_hidden = false;
+                self.reveal = true;
+            }
+        } else {
+            self.perm_unseen = None;
+        }
+        if self.reveal {
+            self.reveal = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        }
+        if self.item.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+
+    // ---- talk key picker ----
+
+    fn begin_pick(&mut self) {
+        if let Some(h) = self.hotkeys.as_mut() {
+            h.begin_capture(); // release the old key so it can be picked again
+        } else {
+            self.pick_msg = Some((false, "Hotkeys aren't available right now.".into()));
+            return;
+        }
+        self.pick_keys = vec![false; 256];
+        // keys already held (for example the Enter that clicked the button) don't count
+        for vk in 0..256usize {
+            self.pick_keys[vk] = vk_down(vk as u16);
+        }
+        self.pick = Pick::Capturing(Instant::now());
+        self.pick_msg = None;
+    }
+
+    fn cancel_pick(&mut self, msg: &str) {
+        if matches!(self.pick, Pick::Capturing(_) | Pick::Warn(_)) {
+            if let Some(h) = self.hotkeys.as_mut() {
+                h.cancel_capture();
+            }
+            self.pick = Pick::Idle;
+            self.pick_msg = if msg.is_empty() { None } else { Some((true, msg.to_string())) };
+        }
+    }
+
+    fn apply_talk_key(&mut self, hk: global_hotkey::hotkey::HotKey) {
+        let Some(h) = self.hotkeys.as_mut() else { return };
+        match h.commit_capture(hk) {
+            Ok(()) => {
+                let spec = crate::hotkey::format_hotkey(&hk);
+                let mut s = self.settings.read().unwrap().clone();
+                s.push_to_talk = spec.clone();
+                match s.save() {
+                    Ok(()) => {
+                        self.edit.push_to_talk = spec.clone();
+                        *self.settings.write().unwrap() = s;
+                        self.pick_msg = Some((true, format!("Talk key is now {}.", crate::hotkey::display_hotkey(&spec))));
+                    }
+                    Err(e) => {
+                        *self.settings.write().unwrap() = s;
+                        self.pick_msg = Some((false, format!("The key works, but saving failed: {e}")));
+                    }
+                }
+            }
+            Err(e) => self.pick_msg = Some((false, e)),
+        }
+        self.pick = Pick::Idle;
+        self.hotkey_err = None;
+    }
+
+    fn reset_talk_key(&mut self) {
+        if let Some(h) = self.hotkeys.as_mut() {
+            h.begin_capture();
+        }
+        match crate::hotkey::parse_hotkey("F9") {
+            Ok(k) => self.apply_talk_key(k),
+            Err(e) => self.pick_msg = Some((false, e.to_string())),
+        }
+    }
+
+    /// While capturing: watch the keyboard directly (works for numpad, Pause, Scroll Lock, Win and the rest).
+    fn pick_tick(&mut self, ctx: &egui::Context) {
+        let Pick::Capturing(since) = self.pick else { return };
+        ctx.request_repaint_after(Duration::from_millis(40));
+        if since.elapsed() > Duration::from_secs(10) {
+            self.cancel_pick("Cancelled: no key was pressed. Your talk key is unchanged.");
+            return;
+        }
+        let down: Vec<bool> = (0..256u16).map(vk_down).collect();
+        let mut hit: Option<u16> = None;
+        let mut modifier_only = false;
+        for vk in 8..256u16 {
+            let now = down[vk as usize];
+            let fresh = now && !self.pick_keys[vk as usize];
+            if fresh {
+                if vk == 0x1B {
+                    self.cancel_pick("Cancelled. Your talk key is unchanged.");
+                    return;
+                }
+                if is_modifier_vk(vk) {
+                    modifier_only = true;
+                } else if hit.is_none() {
+                    hit = Some(vk);
+                }
+            }
+        }
+        self.pick_keys = down.clone();
+        let Some(vk) = hit else {
+            if modifier_only {
+                self.pick_msg = Some((false, "Add another key.".into()));
+            }
+            return;
+        };
+        use global_hotkey::hotkey::{HotKey, Modifiers};
+        let mut mods = Modifiers::empty();
+        if down[0x11] {
+            mods |= Modifiers::CONTROL;
+        }
+        if down[0x12] {
+            mods |= Modifiers::ALT;
+        }
+        if down[0x10] {
+            mods |= Modifiers::SHIFT;
+        }
+        if down[0x5B] || down[0x5C] {
+            mods |= Modifiers::META;
+        }
+        let Some(code) = crate::hotkey::vk_to_code(vk) else {
+            self.pick_msg = Some((false, "That key isn't supported. Try another.".into()));
+            return;
+        };
+        let hk = HotKey::new(if mods.is_empty() { None } else { Some(mods) }, code);
+        if let Some(why) = crate::hotkey::reject_reason(&hk) {
+            self.pick_msg = Some((false, why.into()));
+            return;
+        }
+        if crate::hotkey::needs_warning(&hk) {
+            self.pick = Pick::Warn(hk);
+            self.pick_msg = None;
+        } else {
+            self.apply_talk_key(hk);
+        }
+    }
+
+    fn answer_permission(&mut self, id: u64, allow: bool, by_voice: bool) {
+        let remember = self.confirm.as_ref().and_then(|c| c.2.clone());
+        self.agent.control(Control::Confirm(id, allow));
+        self.confirm = None;
+        self.perm_note = None;
+        if !allow {
+            self.denied = true;
+        }
+        if by_voice {
+            if allow {
+                match remember {
+                    Some(r) => self.say(LineKind::Permission, &format!("Okay. I won't ask again to {r}.")),
+                    None => self.say(LineKind::Permission, "Okay, going ahead."),
+                }
+            }
+        }
+    }
+
+    fn confirm_info<'a>(&'a self, hint: &'a str) -> Option<ConfirmInfo<'a>> {
+        self.confirm.as_ref().map(|(id, d, r)| ConfirmInfo { id: *id, desc: d, remember: r.as_deref(), hint })
+    }
+
+    fn apply_acts(&mut self, acts: Vec<UiAct>) {
+        for a in acts {
+            match a {
+                UiAct::UndoSaved(id) => {
+                    let ok = self.agent.memory().ui_undo(&crate::memory::UiAction::from_memory_page(), id, &crate::memory::Now::system());
+                    self.saved = None;
+                    self.log_now(Kind::Info, if ok { "Undone".into() } else { "Could not undo that".into() });
+                }
+                UiAct::DismissSaved => self.saved = None,
+                UiAct::Run => self.submit_text(),
+                UiAct::Stop => self.stop_task(),
+                UiAct::Continue => self.agent.control(Control::Continue),
+                UiAct::OpenSettings => {
+                    self.settings_open = true;
+                    self.edit = self.settings.read().unwrap().clone();
+                    self.mics = audio::input_devices();
+                    self.ensure_tts();
+                }
+                UiAct::Allow(id) => self.answer_permission(id, true, false),
+                UiAct::Deny(id) => self.answer_permission(id, false, false),
+            }
+        }
+    }
+
+    // ---- events ----
+
+    fn mem_view(&self) -> view::MemView {
+        let m = self.agent.memory();
+        let now = crate::memory::Now::system();
+        view::MemView { short: m.list_short(&now), episodes: m.list_episodes(), facts: m.list_facts(), archived: m.list_archived(), howtos: m.list_howtos(), counts: m.counts(&now), write_error: m.write_error() }
+    }
+
+    /// "Saved: ..." notices (with Undo) and questions from memory.
+    fn poll_memory_notices(&mut self) {
+        for n in self.agent.memory().take_notices() {
+            if n.question {
+                self.say(LineKind::Question, &n.text);
+            } else {
+                self.saved = Some((n.id, n.text.clone()));
+            }
+        }
+    }
+
+    fn drain_events(&mut self, now: f64) {
+        self.poll_memory_notices();
+        let evs = self.agent.try_events();
+        let many = evs.len() > 5;
+        for (i, ev) in evs.into_iter().enumerate() {
+            let delay = if many { 0.0 } else { (i as f64 * 0.04).min(0.2) };
+            match ev {
+                AgentEvent::Status(s) => {
+                    if s == "Capturing screen" && !self.acked && !tts::speaking_within(0) {
+                        self.acked = true;
+                        let n = (self.rand() * tts::ACKS.len() as f32) as usize;
+                        self.say(LineKind::Ack, tts::ACKS[n.min(tts::ACKS.len() - 1)]);
+                    }
+                    if let Some(p) = progress_line(&s) {
+                        self.show_text(BoxKind::Progress, p, false);
+                    }
+                    self.status = s
+                }
+                AgentEvent::Heard(t) => {
+                    self.show_text(BoxKind::Heard, &t, false);
+                    self.push_log(Kind::Heard, t, now, delay)
+                }
+                AgentEvent::Log(t) => {
+                    // the raw form of a question is for Details only: never kept when Details is off
+                    if !(t.starts_with("Asked: ") && !self.details) {
+                        self.push_log(Kind::Info, t, now, delay)
+                    }
+                }
+                AgentEvent::Action { step, desc, ok, ms } => {
+                    let _ = step;
+                    let plain = view::plain_action(&desc, ok);
+                    if ok {
+                        self.show_text(BoxKind::Progress, &view::clip(&plain, 70), false);
+                    }
+                    self.push_log(Kind::Action(ok), plain, now, delay);
+                    if let Some(r) = self.log.last_mut() {
+                        r.detail = format!("{ms} ms");
+                    }
+                }
+                AgentEvent::ModelLatency { step, ms } => self.push_log(Kind::Latency, format!("Model step {step}: {ms} ms"), now, delay),
+                AgentEvent::NeedsConfirm { id, desc, remember } => {
+                    let q = crate::answer::permission_question(&desc, remember.as_deref(), false);
+                    self.confirm = Some((id, desc.clone(), remember));
+                    self.perm_note = None;
+                    self.item = None;
+                    if !self.bubble_on && self.window_hidden {
+                        self.window_hidden = false;
+                        self.reveal = true;
+                    }
+                    let spoken = format!("{q} {}.", perm_hint(&self.talk_key()));
+                    let _ = self.speak(LineKind::Permission, &spoken);
+                }
+                AgentEvent::ConfirmTimedOut(id) => {
+                    if self.confirm.as_ref().is_some_and(|c| c.0 == id) {
+                        self.confirm = None;
+                        self.perm_note = None;
+                        self.denied = true;
+                        self.log_now(Kind::Info, "No answer in time, so the action was denied".into());
+                        // the task ends with its own "I didn't hear back" line
+                    }
+                }
+                AgentEvent::Done { summary, steps, total_ms } => {
+                    self.bubble.flash_done();
+                    self.flash = Some((Face::Done, Instant::now()));
+                    self.confirm = None;
+                    let secs = total_ms as f64 / 1000.0;
+                    let t = format!("{summary}\n{steps} steps in {secs:.1} s");
+                    self.push_log(Kind::Done, t, now, delay);
+                    let low = summary.to_lowercase();
+                    let stopped = self.stopped || low.starts_with("stopped by user");
+                    let denied = self.denied && (low.contains("denied") || low.contains("declin") || low.contains("didn't") || low.contains("did not"));
+                    let line = crate::answer::finishing_line(&summary, steps, stopped, denied);
+                    self.say(if summary.trim_end().ends_with('?') { LineKind::Question } else { LineKind::Done }, &line);
+                }
+                AgentEvent::Notice(t) => {
+                    self.show_text(BoxKind::Progress, &t, false);
+                }
+                AgentEvent::Pointer { x, y, kind } => {
+                    self.bubble.pointer(if kind == crate::agent::PointerKind::Hide { None } else { Some((x, y)) });
+                    self.overlay.send(kind, x, y)
+                }
+                AgentEvent::Error(e) => {
+                    self.bubble.flash_error();
+                    self.flash = Some((Face::Error, Instant::now()));
+                    self.push_log(Kind::Error, e.clone(), now, delay);
+                    self.say(LineKind::Error, &tts::error_line(&e));
+                }
+            }
+        }
+    }
+
+    fn update_compact(&mut self, ctx: &egui::Context) {
+        let want = self.busy && self.settings.read().unwrap().always_on_top_while_running;
+        if want && !self.compact {
+            self.compact = true;
+            let (inner, outer) = ctx.input(|i| {
+                let vp = i.viewport();
+                (vp.inner_rect.map(|r| r.size()), vp.outer_rect.map(|r| r.min))
+            });
+            let mon = ctx.input(|i| i.viewport().monitor_size).unwrap_or(Vec2::new(1920.0, 1080.0));
+            let outer = outer.filter(|p| p.x.is_finite() && p.y.is_finite() && p.x > -20000.0 && p.x < 20000.0 && p.y > -20000.0 && p.y < 20000.0);
+            self.restore = Some((inner.and_then(|s| sane_main_size(s, mon)).unwrap_or(Vec2::new(560.0, 720.0)), outer));
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(420.0, 170.0)));
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(Pos2::new(mon.x - 420.0 - 12.0, 12.0)));
+        } else if !want && self.compact {
+            self.compact = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
+            let mon = ctx.input(|i| i.viewport().monitor_size).unwrap_or(Vec2::new(1920.0, 1080.0));
+            if let Some((size, pos)) = self.restore.take() {
+                if let Some(s) = sane_main_size(size, mon) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(s));
+                }
+                if let Some(p) = pos {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(p));
+                }
+            }
+        }
+    }
+
+    fn tick_meter(&mut self) {
+        let target = if let Some(r) = self.recorder.as_ref() {
+            (r.level() * 4.0).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if self.reduce_motion {
+            self.level = target;
+        } else if target > self.level {
+            self.level += (target - self.level) * 0.6;
+        } else {
+            self.level *= 0.88;
+        }
+        if self.level < 0.005 {
+            self.level = 0.0;
+        }
+    }
+
+    // ---- screens ----
+
+    fn face_now(&self) -> Face {
+        if let Some((f, t)) = &self.flash {
+            if t.elapsed() < Duration::from_millis(1800) {
+                return *f;
+            }
+        }
+        if self.recorder.is_some() {
+            Face::Listening
+        } else if self.busy {
+            Face::Working
+        } else if tts::speaking_within(0) {
+            Face::Speaking
+        } else {
+            Face::Idle
+        }
+    }
+
+    fn face_tex(&mut self, ctx: &egui::Context, f: Face) -> egui::TextureHandle {
+        self.faces.entry(f as u8).or_insert_with(|| ctx.load_texture(format!("face{}", f as u8), view::face_image(f, 256), egui::TextureOptions::LINEAR)).clone()
+    }
+
+    fn main_screen(&mut self, ui: &mut egui::Ui, now: f64) {
+        let ctx = ui.ctx().clone();
+        let face = self.face_now();
+        let tex = self.face_tex(&ctx, face);
+        let ptt = self.talk_key();
+        let bypass = self.settings.read().unwrap().mode() == PermMode::Bypass;
+        let hint = self.perm_note.clone().unwrap_or_default();
+        let status = self.status.clone();
+        let rows: Vec<ViewRow> = self
+            .log
+            .iter()
+            .map(|r| {
+                let a = if self.reduce_motion { 1.0 } else { egui::emath::easing::cubic_out(((now - r.born) / 0.18).clamp(0.0, 1.0) as f32) };
+                let kind = match r.kind {
+                    Kind::Heard => RowKind::Heard,
+                    Kind::Action(true) => RowKind::Ok,
+                    Kind::Action(false) => RowKind::Fail,
+                    Kind::Latency => RowKind::Latency,
+                    Kind::Info => RowKind::Info,
+                    Kind::Done => RowKind::Done,
+                    Kind::Error => RowKind::Error,
+                    Kind::Ignored => RowKind::Ignored,
+                };
+                ViewRow { kind, text: &r.text, detail: &r.detail, alpha: a }
+            })
+            .collect();
+        let animating = rows.iter().any(|r| r.alpha < 1.0);
+        let mut details = self.details;
+        let mut input = std::mem::take(&mut self.input);
+        let mut gear = self.gear_rect;
+        let qtext = self.confirm.as_ref().map(|c| view::plain_question(&c.1)).unwrap_or_default();
+        let confirm = self.confirm.as_ref().map(|(id, _, r)| ConfirmInfo { id: *id, desc: &qtext, remember: r.as_deref(), hint: &hint });
+        let say = if self.bubble_on || self.confirm.is_some() {
+            None
+        } else {
+            match self.item.as_ref().map(|i| &i.content) {
+                Some(Content::Text { kind, text }) if *kind != BoxKind::Listening => Some((*kind, text.as_str())),
+                _ => None,
+            }
+        };
+        let mut v = MainView {
+            face: Some(&tex),
+            state: face,
+            status: &status,
+            ptt: &ptt,
+            recording: self.recorder.is_some(),
+            busy: self.busy,
+            bypass,
+            hotkey_err: self.hotkey_err.as_deref(),
+            waiting_answer: self.confirm.is_some(),
+            level: self.level,
+            say,
+            confirm,
+            rows: &rows,
+            details: &mut details,
+            input: &mut input,
+            gear_rect: &mut gear,
+            reduce_motion: self.reduce_motion,
+            saved: self.saved.as_ref().map(|(i, t)| (*i, t.as_str())),
+        };
+        let acts = view::main_screen(ui, &mut v);
+        drop(v);
+        self.details = details;
+        self.input = input;
+        self.gear_rect = gear;
+        if animating {
+            ctx.request_repaint();
+        }
+        self.apply_acts(acts);
+    }
+
+    fn compact_ui(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(&self.status).size(16.0));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if view::button(ui, "Stop", view::Btn::Secondary, Some(view::Icon::Square), true, Some(88.0)).clicked() {
+                    self.stop_task();
+                }
+            });
+        });
+        let mut acts = Vec::new();
+        let hint = self.perm_note.clone().unwrap_or_else(|| perm_hint(&self.talk_key()));
+        if let Some(cf) = self.confirm_info(&hint) {
+            view::permission_card(ui, &cf, &mut acts);
+        }
+        if let Some(r) = self.log.iter().rev().find(|r| !matches!(r.kind, Kind::Latency)) {
+            ui.add(egui::Label::new(RichText::new(&r.text).color(MUTED)).truncate());
+        }
+        self.apply_acts(acts);
+    }
+
+    fn set_mode(&mut self, mode: PermMode) {
+        let mut s = self.settings.read().unwrap().clone();
+        s.permission_mode = mode.as_str().into();
+        let _ = s.save();
+        self.edit.permission_mode = s.permission_mode.clone();
+        *self.settings.write().unwrap() = s;
+    }
+
+    fn apply_voice_now(&mut self) {
+        let mut s = self.settings.read().unwrap().clone();
+        s.voice_on = self.edit.voice_on;
+        s.voice_name = self.edit.voice_name.clone();
+        s.voice_speed = self.edit.voice_speed;
+        s.voice_volume = self.edit.voice_volume;
+        s.voice_reactions = self.edit.voice_reactions;
+        let _ = s.save();
+        *self.settings.write().unwrap() = s;
+        if self.edit.voice_on {
+            self.ensure_tts();
+        } else {
+            self.stop_speech();
+        }
+    }
+
+    fn settings_screen(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if let Some(res) = self.models_res.lock().unwrap().take() {
+            self.testing = false;
+            match res {
+                Ok(m) => {
+                    self.test_msg = Some((true, format!("Key works. {} models found.", m.len())));
+                    self.models = m;
+                }
+                Err(e) => self.test_msg = Some((false, format!("Failed: {e}"))),
+            }
+        }
+        if let Some((_, t)) = &self.playing {
+            if t.elapsed() > Duration::from_millis(400) && !tts::speaking_within(0) {
+                self.playing = None;
+            }
+        }
+        if self.voices.is_empty() {
+            if let Some(t) = &self.tts {
+                self.voices = t.voices();
+            }
+        }
+        let live_mode = self.settings.read().unwrap().mode();
+        let allowed = self.settings.read().unwrap().allowed.clone();
+        let note = self.voice_note();
+        let playing = self.playing.as_ref().map(|p| p.0.clone());
+        let test_msg = self.test_msg.clone();
+        let save_msg = self.save_msg.clone();
+        let mut edit = std::mem::take(&mut self.edit);
+        let (mut reduce, mut cursor, mut bub) = (self.reduce_motion, self.show_cursor, self.bubble_on);
+        let mut show_key = self.show_key;
+        let mut section = self.section;
+        let talk_label = crate::hotkey::display_hotkey(&self.settings.read().unwrap().push_to_talk);
+        let warn_label = match &self.pick {
+            Pick::Warn(k) => crate::hotkey::display_hotkey(&crate::hotkey::format_hotkey(k)),
+            _ => String::new(),
+        };
+        let pick_view = match &self.pick {
+            Pick::Idle => view::PickView::Idle,
+            Pick::Capturing(_) => view::PickView::Capturing,
+            Pick::Warn(_) => view::PickView::Warn(&warn_label),
+        };
+        let pick_msg = self.pick_msg.clone();
+        let mem_view = if section == Section::Memory { self.mem_view() } else { view::MemView::default() };
+        let acts = {
+            let mut cx = SettingsCtx {
+                edit: &mut edit,
+                models: &self.models,
+                mics: &self.mics,
+                show_key: &mut show_key,
+                testing: self.testing,
+                test_msg: test_msg.as_ref().map(|(o, m)| (*o, m.as_str())),
+                save_msg: save_msg.as_ref().map(|(o, m)| (*o, m.as_str())),
+                live_mode,
+                allowed: &allowed,
+                bypass_confirm: self.bypass_confirm,
+                voices: &self.voices,
+                voice_ui: &mut self.voice_ui,
+                playing: playing.as_deref(),
+                tts_note: &note,
+                reduce_motion: &mut reduce,
+                show_cursor: &mut cursor,
+                talk_label: &talk_label,
+                pick: pick_view,
+                pick_msg: pick_msg.as_ref().map(|(o, m)| (*o, m.as_str())),
+                bubble_on: &mut bub,
+                mem: &mem_view,
+                mem_ui: &mut self.mem_ui,
+                rules_ui: &mut self.rules_ui,
+            };
+            view::settings_page(ui, &mut section, &mut cx)
+        };
+        self.edit = edit;
+        self.reduce_motion = reduce;
+        self.show_key = show_key;
+        self.section = section;
+        for a in acts {
+            match a {
+                SAct::Close => {
+                    self.cancel_pick("");
+                    self.settings_open = false;
+                }
+                SAct::Quit => self.quit(ctx, "Quit Brian (Settings)"),
+                SAct::TestKey => {
+                    self.testing = true;
+                    self.test_msg = None;
+                    let key = self.edit.resolve_api_key().unwrap_or_default();
+                    let out = self.models_res.clone();
+                    let c = ctx.clone();
+                    std::thread::spawn(move || {
+                        let r = fetch_models(&key);
+                        *out.lock().unwrap() = Some(r);
+                        c.request_repaint();
+                    });
+                }
+                SAct::Save => {
+                    let mut new = self.edit.clone();
+                    {
+                        let live = self.settings.read().unwrap();
+                        new.permission_mode = live.permission_mode.clone();
+                        new.allowed = live.allowed.clone();
+                        new.push_to_talk = live.push_to_talk.clone();
+                        new.bubble_pos = live.bubble_pos;
+                    }
+                    match new.save() {
+                        Ok(()) => {
+                            self.agent.apply_settings(&new);
+                            *self.settings.write().unwrap() = new;
+                            self.save_msg = Some((true, "Saved".into()));
+                        }
+                        Err(err) => self.save_msg = Some((false, format!("Failed: {err}"))),
+                    }
+                }
+                SAct::SetMode(m) => {
+                    self.bypass_confirm = false;
+                    self.set_mode(m);
+                }
+                SAct::RequestBypass => self.bypass_confirm = true,
+                SAct::CancelBypass => self.bypass_confirm = false,
+                SAct::ConfirmBypass => {
+                    self.bypass_confirm = false;
+                    self.set_mode(PermMode::Bypass);
+                }
+                SAct::RemoveAllowed(i) => {
+                    let mut s = self.settings.read().unwrap().clone();
+                    if i < s.allowed.len() {
+                        s.allowed.remove(i);
+                    }
+                    let _ = s.save();
+                    self.edit.allowed = s.allowed.clone();
+                    *self.settings.write().unwrap() = s;
+                }
+                SAct::ClearAllowed => {
+                    let mut s = self.settings.read().unwrap().clone();
+                    s.allowed.clear();
+                    let _ = s.save();
+                    self.edit.allowed.clear();
+                    *self.settings.write().unwrap() = s;
+                }
+                SAct::VoiceChanged => self.apply_voice_now(),
+                SAct::Play(name) => {
+                    self.ensure_tts();
+                    let (s, id, lang) = {
+                        let s = self.settings.read().unwrap().clone();
+                        let id = self.voices.iter().find(|v| v.name == name).map(|v| v.id).unwrap_or(3);
+                        (s, id, lang_of(&name))
+                    };
+                    let sample = tts::lang_info(lang).map(|l| l.sample).unwrap_or("Hi, I'm Brian.");
+                    if let Some(t) = &self.tts {
+                        t.say(Speak { text: sample.into(), sid: id, lang, speed: self.edit.voice_speed, volume: self.edit.voice_volume.max(0.2) });
+                    }
+                    let _ = s;
+                    self.playing = Some((name, Instant::now()));
+                }
+                SAct::StopPlay => self.stop_speech(),
+                SAct::MemEditFact(id, t) => {
+                    if let Err(e) = self.agent.memory().ui_edit_fact(&crate::memory::UiAction::from_memory_page(), id, &t, &crate::memory::Now::system()) {
+                        self.log_now(Kind::Info, e);
+                    }
+                }
+                SAct::MemEditEpisode(id, c, r) => {
+                    if let Err(e) = self.agent.memory().ui_edit_episode(&crate::memory::UiAction::from_memory_page(), id, &c, &r, &crate::memory::Now::system()) {
+                        self.log_now(Kind::Info, e);
+                    }
+                }
+                SAct::MemEditHowTo(id, n, steps) => {
+                    if let Err(e) = self.agent.memory().ui_edit_howto(&crate::memory::UiAction::from_memory_page(), id, &n, &steps, &crate::memory::Now::system()) {
+                        self.log_now(Kind::Info, e);
+                    }
+                }
+                SAct::MemDelete(k, id) => self.agent.memory().ui_delete(&crate::memory::UiAction::from_memory_page(), k, id, &crate::memory::Now::system()),
+                SAct::MemDeleteEntity(id) => self.agent.memory().ui_delete_entity(&crate::memory::UiAction::from_memory_page(), id, &crate::memory::Now::system()),
+                SAct::MemDeleteAll(k) => self.agent.memory().ui_delete_all(&crate::memory::UiAction::from_memory_page(), k, &crate::memory::Now::system()),
+                SAct::MemRestore(id) => self.agent.memory().ui_restore(&crate::memory::UiAction::from_memory_page(), id, &crate::memory::Now::system()),
+                SAct::ForgetRecent => {
+                    self.agent.forget_recent();
+                    self.log_now(Kind::Info, "Forgot the recent tasks".into());
+                }
+                SAct::CursorToggled => {
+                    self.show_cursor = cursor;
+                    self.overlay.set_enabled(cursor);
+                }
+                SAct::BubbleToggled => self.set_bubble(bub, None),
+                SAct::TalkCapture => self.begin_pick(),
+                SAct::TalkCancel => self.cancel_pick("Cancelled. Your talk key is unchanged."),
+                SAct::TalkReset => self.reset_talk_key(),
+                SAct::TalkWarnYes => {
+                    if let Pick::Warn(k) = self.pick {
+                        self.apply_talk_key(k);
+                    }
+                }
+                SAct::TalkWarnNo => self.cancel_pick("Cancelled. Your talk key is unchanged."),
+            }
+        }
+        if !matches!(self.section, Section::Bubble) {
+            self.show_cursor = cursor;
+        }
+        self.bubble_on = bub;
+    }
+}
+
+fn lang_of(name: &str) -> char {
+    name.chars().next().unwrap_or('a')
+}
+
+/// Adapter around gemini::list_models; adjust here if its signature changes.
+fn fetch_models(key: &str) -> Result<Vec<String>, String> {
+    if key.is_empty() {
+        return Err("no API key set".into());
+    }
+    crate::gemini::list_models_blocking(key).map_err(|e| e.to_string())
+}
+
+
+// ---------------------------------------------------------------- spoken answers and small helpers
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoiceAnswer {
+    Allow,
+    Deny,
+    Retry,
+}
+
+/// What a spoken sentence means for the waiting question. Unclear, mixed or unrelated speech (including a
+/// brand-new command) is `Retry`: it is never queued and never allows anything.
+pub fn decide_answer(text: &str, desc: &str) -> VoiceAnswer {
+    use crate::answer::{perm_answer, verb_for, PermAnswer};
+    match perm_answer(text, verb_for(desc)) {
+        PermAnswer::Allow => VoiceAnswer::Allow,
+        PermAnswer::Deny => VoiceAnswer::Deny,
+        PermAnswer::Unclear => VoiceAnswer::Retry,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CloseOutcome {
+    Deny(u64),
+    Dismiss,
+}
+
+/// The X on the speech box. On a permission card it is a No, never a Yes; on plain text it just dismisses.
+pub fn close_outcome(pending_question: Option<u64>) -> CloseOutcome {
+    match pending_question {
+        Some(id) => CloseOutcome::Deny(id),
+        None => CloseOutcome::Dismiss,
+    }
+}
+
+/// Is a waiting question on screen somewhere the user can answer it?
+pub fn perm_visible(window_hidden: bool, bubble_on: bool, bubble_shown: bool) -> bool {
+    !window_hidden || (bubble_on && bubble_shown)
+}
+
+pub fn busy_hint(stop_key: &str) -> String {
+    format!("Brian is busy. Press {stop_key} to stop.")
+}
+
+/// "Hold F9 and say allow or deny", with the real key.
+pub fn perm_hint(key: &str) -> String {
+    format!("Hold {key} and say allow or deny")
+}
+
+fn retry_line(_key: &str) -> String {
+    "I didn't catch that. Allow or deny?".into()
+}
+
+/// One short line for the box while Brian works. Statuses that say nothing useful return None.
+pub fn progress_line(status: &str) -> Option<&'static str> {
+    match status {
+        "Transcribing" => Some("Listening to what you said\u{2026}"),
+        "Capturing screen" => Some("Looking at the screen\u{2026}"),
+        "Acting" => Some("Working on it\u{2026}"),
+        "Paused. I'll continue when you stop." => Some("Paused. I'll continue when you stop."),
+        "Paused. Say or click Continue." => Some("Paused. Say or click Continue."),
+        s if s.starts_with("Thinking") => Some("Thinking\u{2026}"),
+        s if s.starts_with("Waiting for free-tier") => Some("Waiting a moment for the free quota\u{2026}"),
+        _ => None,
+    }
+}
+
+fn vk_down(vk: u16) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    unsafe { (GetAsyncKeyState(vk as i32) as u16) & 0x8000 != 0 }
+}
+
+fn is_modifier_vk(vk: u16) -> bool {
+    matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5)
+}
+use crate::tray::{close_decision, Close, CloseAction};
+
+pub static SHOW_REQUEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+impl BrianApp {
+    fn show_window(&mut self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        self.window_hidden = false;
+    }
+
+    fn quit(&mut self, ctx: &egui::Context, reason: &str) {
+        crate::runlog::line(&format!("exit: {reason}"));
+        self.agent.forget_recent();
+        self.agent.memory().flush();
+        if self.busy {
+            // stop the task first so no action is left half done: the agent checks between actions
+            self.stop_task();
+            std::thread::sleep(Duration::from_millis(350));
+        }
+        self.quitting = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    /// Close button, second launch and "never unreachable" rules.
+    fn window_rules(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().close_requested()) {
+            let cause = if self.quitting { Close::Quit } else { Close::X };
+            match close_decision(cause, self.bubble_on, crate::tray::ok(), self.busy, self.confirm.is_some()) {
+                CloseAction::Quit => {}
+                CloseAction::Minimize => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                    crate::runlog::line("window minimised (X pressed, no tray icon and no bubble)");
+                }
+                CloseAction::Hide => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                    self.window_hidden = true;
+                    crate::runlog::line("window hidden to tray");
+                    let shown = self.settings.read().unwrap_or_else(|e| e.into_inner()).hide_note_shown;
+                    if crate::tray::note_due(shown, crate::tray::ok()) {
+                        let mut s = self.settings.read().unwrap_or_else(|e| e.into_inner()).clone();
+                        s.hide_note_shown = true;
+                        let _ = s.save();
+                        *self.settings.write().unwrap_or_else(|e| e.into_inner()) = s;
+                        crate::tray::notify(crate::tray::NOTE_TEXT);
+                    }
+                }
+            }
+        }
+        crate::tray::set_bubble_on(self.bubble_on);
+        for ev in crate::tray::poll() {
+            match ev {
+                crate::tray::TrayEvent::Open => {
+                    crate::runlog::line("opened from tray");
+                    self.show_window(ctx);
+                }
+                crate::tray::TrayEvent::ToggleBubble => self.set_bubble(!self.bubble_on, None),
+                crate::tray::TrayEvent::Quit => {
+                    crate::runlog::line("quit from tray");
+                    self.quit(ctx, "Quit Brian (tray menu)");
+                }
+            }
+        }
+        if SHOW_REQUEST.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            crate::runlog::line("second launch asked this window to show");
+            self.show_window(ctx);
+        }
+
+    }
+}
+
+impl eframe::App for BrianApp {
+    /// Runs every tick, also while the window is hidden (eframe skips `ui` then): events, hotkeys, bubble, box.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let now = ctx.input(|i| i.time);
+        self.window_rules(ctx);
+
+        let events = self.hotkeys.as_ref().map(|h| h.poll()).unwrap_or_default();
+        for ev in events {
+            match ev {
+                HotkeyEvent::TalkPressed => {
+                    if !self.key_talk && !matches!(self.pick, Pick::Capturing(_)) {
+                        self.key_talk = true;
+                        self.begin_talk();
+                    }
+                }
+                HotkeyEvent::TalkReleased => {
+                    self.key_talk = false;
+                    self.end_talk();
+                }
+                HotkeyEvent::Stop => self.on_stop_key(),
+            }
+        }
+        self.pick_tick(ctx);
+
+        self.drain_events(now);
+        let busy = self.agent.is_busy();
+        if busy != self.busy {
+            self.busy = busy;
+            if let Some(h) = self.hotkeys.as_mut() {
+                h.set_stop_active(busy);
+            }
+            if !busy {
+                self.confirm = None;
+                self.perm_note = None;
+                if self.recorder.is_none() {
+                    self.status = "Idle".into();
+                }
+                if matches!(self.item.as_ref().map(|i| &i.content), Some(Content::Text { kind: BoxKind::Progress, .. })) {
+                    self.item = None;
+                }
+            }
+        }
+        self.answers_tick();
+        self.corrections_tick();
+        self.overlay.set_reduce_motion(self.reduce_motion);
+        self.bubble_tick(ctx);
+        self.box_tick(ctx);
+        if !self.window_hidden {
+            self.update_compact(ctx);
+        }
+        self.tick_meter();
+
+        if self.busy || self.recorder.is_some() || self.level > 0.0 || self.item.is_some() || self.confirm.is_some() || matches!(self.pick, Pick::Capturing(_)) {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        } else if self.hotkeys.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+    }
+
+    fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = &root.ctx().clone();
+        let now = ctx.input(|i| i.time);
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin::same(MARGIN as i8))).show(root, |ui| {
+            if self.compact {
+                self.compact_ui(ui);
+            } else if self.settings_open {
+                self.settings_screen(ui, ctx);
+            } else {
+                self.main_screen(ui, now);
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod close_tests {
+    use super::*;
+
+    #[test]
+    fn main_size_is_sane() {
+        let mon = Vec2::new(1920.0, 1080.0);
+        assert_eq!(sane_main_size(Vec2::new(f32::NAN, 700.0), mon), None);
+        assert_eq!(sane_main_size(Vec2::new(0.0, 0.0), mon), None);
+        assert_eq!(sane_main_size(Vec2::new(99999.0, 99999.0), mon), Some(mon));
+        assert_eq!(sane_main_size(Vec2::new(560.0, 720.0), mon), Some(Vec2::new(560.0, 720.0)));
+    }
+}
+
+// ---------------------------------------------------------------- --ui-preview
+
+/// Compose a desktop-like canvas with the real bubble and the real speech box beside it.
+fn box_shot(font: &ab_glyph::FontVec, c: &Content, u: f32, bubble_right: bool, w: f32, h: f32) -> tiny_skia::Pixmap {
+    use crate::speech::{layout, place, render_box, window_px, Measure, Rc};
+    let _ = <ab_glyph::FontVec as Measure>::width;
+    let (cw, ch) = ((w * u) as i32, (h * u) as i32);
+    let mut canvas = tiny_skia::Pixmap::new(cw as u32, ch as u32).unwrap();
+    canvas.fill(tiny_skia::Color::from_rgba8(0x2B, 0x2F, 0x36, 255));
+    let (bx, by) = (if bubble_right { cw - (170.0 * u) as i32 } else { (170.0 * u) as i32 }, ch / 2);
+    let size = (crate::bubble::WIN * u).ceil() as u32;
+    let mut b = tiny_skia::Pixmap::new(size, size).unwrap();
+    crate::bubble::render(&mut b, &crate::bubble::Look { t: 1.0, ..Default::default() }, u);
+    canvas.draw_pixmap(bx - size as i32 / 2, by - size as i32 / 2, b.as_ref(), &tiny_skia::PixmapPaint::default(), tiny_skia::Transform::identity(), None);
+    let lay = layout(font, c, 0.6 * h);
+    let (ww, wh) = window_px(&lay, u);
+    let work = Rc { left: 0, top: 0, right: cw, bottom: ch };
+    let p = place((bx, by, (64.0 * u) as i32), work, (ww, wh), (6.0 * u) as i32);
+    let bx2 = render_box(font, &lay, u, p.side, p.tip_y, None);
+    canvas.draw_pixmap(p.x, p.y, bx2.as_ref(), &tiny_skia::PixmapPaint::default(), tiny_skia::Transform::identity(), None);
+    canvas
+}
+
+pub fn ui_preview(dir: &str) -> anyhow::Result<()> {
+    use view::*;
+    std::fs::create_dir_all(dir)?;
+    let mut r = crate::preview::Renderer::new();
+    let sample_rows = |st: &str| -> Vec<(RowKind, String, String)> {
+        let p = |d: &str, ok: bool| view::plain_action(d, ok);
+        let mut v = vec![
+            (RowKind::Heard, "Open Gmail and read the latest email from Sam".to_string(), String::new()),
+            (RowKind::Latency, "Model step 1: 1840 ms".to_string(), String::new()),
+            (RowKind::Ok, p("open_url https://mail.google.com", true), "412 ms".to_string()),
+            (RowKind::Ok, p("left click x1 at (400,300) [First email]", true), "96 ms".to_string()),
+            (RowKind::Fail, p("scroll the message list (timed out, 2000 ms)", false), "2000 ms".to_string()),
+            (RowKind::Info, "Verified locally: the page title now says Inbox".to_string(), String::new()),
+        ];
+        if st == "screen" {
+            v.insert(1, (RowKind::Ok, "Working in WhatsApp on your left screen".to_string(), String::new()));
+        }
+        if st == "done" {
+            v.push((RowKind::Done, "I opened Gmail and the latest email is from Sam about Friday's plan.\n4 steps in 6.2 s".to_string(), String::new()));
+        }
+        v
+    };
+    let mut face_tex: HashMap<u8, egui::TextureHandle> = HashMap::new();
+    for f in [Face::Idle, Face::Working, Face::Listening, Face::Hearing, Face::Speaking, Face::Muted, Face::Done, Face::Error] {
+        face_tex.insert(f as u8, r.ctx.load_texture(format!("f{}", f as u8), view::face_image(f, 256), egui::TextureOptions::LINEAR));
+    }
+    let font = crate::overlay::load_font();
+    let mut outputs = Vec::new();
+    let mut coords = String::new();
+    let perm_desc = "Press \"Send message\" on Brian practice page (Chrome)?\nTo: test@example.com";
+    for &ppp in &[1.0f32, 1.5] {
+        let tag = if ppp == 1.0 { "100" } else { "150" };
+        let (w, h) = (560.0, 720.0);
+        // main screens: (name, face, status, busy, recording, confirm, rows, say)
+        type Shot = (&'static str, Face, &'static str, bool, bool, bool, &'static str, Option<(crate::speech::BoxKind, &'static str)>);
+        let shots: Vec<Shot> = vec![
+            ("main-idle", Face::Idle, "Idle", false, false, false, "none", None),
+            ("main-listening", Face::Listening, "Listening", false, true, false, "none", None),
+            ("main-working", Face::Working, "Looking at the screen", true, false, false, "work", None),
+            ("main-working-other-screen", Face::Working, "Looking at the screen", true, false, false, "screen", None),
+            ("main-permission", Face::Working, "Waiting for your OK", true, false, true, "work", None),
+            ("main-done-bubble-off", Face::Done, "Idle", false, false, false, "done", Some((crate::speech::BoxKind::Say, "I opened Gmail and the latest email is from Sam about Friday's plan."))),
+        ];
+        for (name, face, status, busy, rec, conf, rowset, say) in shots {
+            let rows_data = if rowset == "none" { vec![] } else { sample_rows(rowset) };
+            let rows: Vec<ViewRow> = rows_data.iter().map(|(k, t, d)| ViewRow { kind: *k, text: t, detail: d, alpha: 1.0 }).collect();
+            let mut details = false;
+            let mut input = String::new();
+            let mut gear = Rect::NOTHING;
+            let tex = face_tex.get(&(face as u8)).unwrap().clone();
+            let hint = String::new();
+            let img = r.render(w, h, ppp, |ui| {
+                egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin::same(MARGIN as i8))).show(ui, |ui| {
+                    let confirm = if conf { Some(ConfirmInfo { id: 1, desc: perm_desc, remember: Some("send in Gmail"), hint: &hint }) } else { None };
+                    let mut v = MainView { face: Some(&tex), state: face, status, ptt: "F9", recording: rec, busy, bypass: false, hotkey_err: None, waiting_answer: conf, level: if rec { 0.22 } else { 0.0 }, say, confirm, rows: &rows, details: &mut details, input: &mut input, gear_rect: &mut gear, reduce_motion: false, saved: None };
+                    view::main_screen(ui, &mut v);
+                });
+            });
+            if name == "main-idle" && ppp == 1.0 {
+                let get = |k: &str| r.ctx.data(|d| d.get_temp::<Rect>(egui::Id::new(k)));
+                for (label, rc) in [("text field", get("rect_text_field")), ("Run", get("rect_run")), ("Settings", Some(gear))] {
+                    if let Some(rc) = rc {
+                        coords.push_str(&format!("main idle 560x720: {label}: x {:.0}..{:.0}, y {:.0}..{:.0}, centre ({:.0}, {:.0})\n", rc.left(), rc.right(), rc.top(), rc.bottom(), rc.center().x, rc.center().y));
+                    }
+                }
+            }
+            let p = format!("{dir}/{name}-{tag}.png");
+            img.save(&p)?;
+            outputs.push(p);
+        }
+        // settings sections + voice picker + key picker states
+        let voices = tts::voices_from_names(&tts::SPEAKER_NAMES.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        for (name, sec, vui, pick, msg, label) in [
+            ("settings-general", Section::General, VoiceUi::default(), PickView::Idle, None, "F9"),
+            ("settings-general-changed", Section::General, VoiceUi::default(), PickView::Idle, Some((true, "Talk key is now Ctrl+Shift+F8.")), "Ctrl+Shift+F8"),
+            ("settings-general-capturing", Section::General, VoiceUi::default(), PickView::Capturing, Some((false, "Add another key.")), "F9"),
+            ("settings-general-warning", Section::General, VoiceUi::default(), PickView::Warn("A"), None, "F9"),
+            ("settings-general-in-use", Section::General, VoiceUi::default(), PickView::Idle, Some((false, "F10 is in use by another app, so Brian kept F9.")), "F9"),
+            ("settings-voice", Section::Voice, VoiceUi::default(), PickView::Idle, None, "F9"),
+            ("settings-voice-picker-british-female", Section::Voice, VoiceUi { filter: 1, lang: Some('b'), search: String::new() }, PickView::Idle, None, "F9"),
+            ("settings-permissions", Section::Permissions, VoiceUi::default(), PickView::Idle, None, "F9"),
+            ("settings-bubble", Section::Bubble, VoiceUi::default(), PickView::Idle, None, "F9"),
+            ("settings-advanced", Section::Advanced, VoiceUi::default(), PickView::Idle, None, "F9"),
+        ] {
+            let img = render_settings(&mut r, w, h, ppp, sec, vui, pick, msg, label, &voices);
+            if name == "settings-general" && ppp == 1.0 {
+                if let Some(rc) = r.ctx.data(|d| d.get_temp::<Rect>(egui::Id::new("rect_talk_key"))) {
+                    coords.push_str(&format!("settings General 560x720: talk-key button: x {:.0}..{:.0}, y {:.0}..{:.0}, centre ({:.0}, {:.0})\n", rc.left(), rc.right(), rc.top(), rc.bottom(), rc.center().x, rc.center().y));
+                }
+            }
+            let p = format!("{dir}/{name}-{tag}.png");
+            img.save(&p)?;
+            outputs.push(p);
+        }
+        // the whole General page, taller than the window, to see the settings below the fold
+        {
+            let img = render_settings(&mut r, w, 1100.0, ppp, Section::General, VoiceUi::default(), PickView::Idle, None, "F9", &voices);
+            let p = format!("{dir}/settings-general-tall-{tag}.png");
+            img.save(&p)?;
+            outputs.push(p);
+        }
+        // the speech box beside the bubble: every kind, box on the right and on the left of the bubble
+        if let Some(font) = &font {
+            use crate::speech::{BoxKind as K, Content as C, PermContent};
+            let long = "Okay, I found three unread messages in your inbox. The first is from Sam about Friday's plan, the second is a receipt from the pharmacy, the third is a newsletter about gardening, and the fourth is a long note from your landlord about the new parking rules for the building. Which one should I open?";
+            let perm = |remember: Option<&str>, desc: &str| C::Perm(PermContent { id: 1, desc: desc.into(), remember: remember.map(|s| s.to_string()), hint: perm_hint("F9") });
+            let items: Vec<(&str, C, f32)> = vec![
+                ("short", C::Text { kind: K::Say, text: "YouTube is open.".into() }, 300.0),
+                ("long", C::Text { kind: K::Say, text: long.into() }, 360.0),
+                ("listening", C::Text { kind: K::Listening, text: "Listening\u{2026}".into() }, 300.0),
+                ("heard", C::Text { kind: K::Heard, text: "open YouTube and search for cats".into() }, 300.0),
+                ("progress", C::Text { kind: K::Progress, text: "Looking at the screen\u{2026}".into() }, 300.0),
+                ("error", C::Text { kind: K::Error, text: "I need a Gemini API key first. You can add it in Settings.".into() }, 300.0),
+                ("permission-ask-once", perm(Some("send in Gmail"), perm_desc), 420.0),
+                ("permission-ask-always", perm(None, "Delete the 3 selected files from the Downloads folder."), 420.0),
+                ("permission-cover-question", perm(None, crate::target::COVER_QUESTION), 420.0),
+                ("permission-long", perm(Some("send in Gmail"), "Press \"Send\" on Gmail (Chrome)?\nTo: sam@example.com, priya.natarajan@example.org\nAmount: $1,249.00"), 520.0),
+            ];
+            for (name, c, hgt) in items {
+                for (side, right) in [("box-left-of-bubble", true), ("box-right-of-bubble", false)] {
+                    let img = box_shot(font, &c, ppp, right, 720.0, hgt);
+                    let p = format!("{dir}/speech-{name}-{side}-{tag}.png");
+                    img.save_png(&p).map_err(|e| anyhow::anyhow!("save png: {e}"))?;
+                    outputs.push(p);
+                }
+            }
+        }
+    }
+    std::fs::write(format!("{dir}/coords.txt"), &coords)?;
+    print!("{coords}");
+    for o in outputs {
+        println!("{o}");
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- --bubble-demo
+
+/// Opens only the bubble and the speech box and plays a demo sequence. No microphone, no Whisper, no agent.
+/// Drag the bubble to see the box follow it and flip at the screen edges. Right-click the bubble > Quit to end.
+pub fn bubble_demo() -> anyhow::Result<()> {
+    use crate::speech::{BoxKind as K, Content as C};
+    let bubble = Bubble::start(None, Box::new(|| {}));
+    bubble.set_open(true);
+    let speech = SpeechBox::start(Box::new(|| {}));
+    let perm = |id: u64, remember: Option<&str>, desc: &str| C::Perm(PermContent { id, desc: desc.into(), remember: remember.map(|s| s.to_string()), hint: perm_hint("F9") });
+    let long = "Okay, I found three unread messages in your inbox. The first is from Sam about Friday's plan, the second is a receipt from the pharmacy, the third is a newsletter about gardening, and the fourth is a long note from your landlord about the new parking rules for the building. Which one should I open?";
+    // (label, content, seconds, bubble state)
+    let steps: Vec<(&str, Option<C>, f32, BubbleState)> = vec![
+        ("short text", Some(C::Text { kind: K::Say, text: "YouTube is open.".into() }), 4.5, BubbleState::Speaking),
+        ("long text (5 lines, then an ellipsis)", Some(C::Text { kind: K::Say, text: long.into() }), 8.0, BubbleState::Speaking),
+        ("listening while the key is held (liquid bubble, simulated mic)", Some(C::Text { kind: K::Listening, text: "Listening\u{2026}".into() }), 6.0, BubbleState::Listening),
+        ("the words it heard", Some(C::Text { kind: K::Heard, text: "open YouTube and search for cats".into() }), 3.5, BubbleState::Busy),
+        ("progress line 1", Some(C::Text { kind: K::Progress, text: "Looking at the screen\u{2026}".into() }), 1.8, BubbleState::Busy),
+        ("progress line 2 (updates in place)", Some(C::Text { kind: K::Progress, text: "Clicking the search box".into() }), 1.8, BubbleState::Busy),
+        ("error", Some(C::Text { kind: K::Error, text: "I need a Gemini API key first. You can add it in Settings.".into() }), 4.5, BubbleState::Idle),
+        ("permission with Ask once (click Allow or Deny)", Some(perm(1, Some("send in Gmail"), "Press \"Send message\" on Brian practice page (Chrome)?\nTo: test@example.com")), 25.0, BubbleState::Busy),
+        ("permission, long text (the card grows)", Some(perm(2, None, "Press \"Send\" on Gmail (Chrome)?\nTo: sam@example.com, priya.natarajan@example.org\nAmount: $1,249.00")), 25.0, BubbleState::Busy),
+        ("nothing: the box shrinks back into the bubble", None, 2.5, BubbleState::Idle),
+    ];
+    println!("Bubble demo: drag the bubble anywhere; the box follows. Right-click the bubble and choose Quit to end.");
+    let t0 = Instant::now();
+    let mut round = 0usize;
+    'demo: loop {
+        for (label, content, secs, state) in &steps {
+            println!("[{:>3}s] {label}", t0.elapsed().as_secs());
+            speech.set(content.clone());
+            bubble.set_state(*state);
+            let start = Instant::now();
+            let mut life = content.as_ref().and_then(|c| match c {
+                C::Text { kind: K::Say | K::Error | K::Heard, text } => Some(Life::new(text.chars().count(), false)),
+                _ => None,
+            });
+            while start.elapsed().as_secs_f32() < *secs {
+                let t = start.elapsed().as_secs_f32();
+                if *state == BubbleState::Listening {
+                    bubble.set_level(crate::liquid_preview::speech_level(t));
+                }
+                for e in bubble.poll() {
+                    if matches!(e, BubbleEvent::Quit | BubbleEvent::Hide) {
+                        break 'demo;
+                    }
+                }
+                let mut next = false;
+                for e in speech.poll() {
+                    match e {
+                        SpeechEvent::Allow(id) => {
+                            println!("  Allow clicked (question {id})");
+                            next = true;
+                        }
+                        SpeechEvent::Deny(id) => {
+                            println!("  Deny clicked (question {id})");
+                            next = true;
+                        }
+                        SpeechEvent::Close => {
+                            println!("  close clicked");
+                            speech.set(None);
+                        }
+                    }
+                }
+                if let Some(l) = life.as_mut() {
+                    if !l.tick(30.0, false, speech.hovered()) {
+                        speech.set(None);
+                        life = None;
+                    }
+                }
+                if next {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        }
+        round += 1;
+        if round >= 20 {
+            break;
+        }
+    }
+    speech.set(None);
+    bubble.set_open(false);
+    std::thread::sleep(Duration::from_millis(400));
+    Ok(())
+}
+
+#[cfg(test)]
+mod answer_tests {
+    use super::*;
+
+    const DESC: &str = "Press \"Send message\" on Brian practice page (Chrome)?\nTo: test@example.com";
+
+    #[test]
+    fn spoken_answers_to_a_waiting_question() {
+        for t in ["allow", "okay, allow yourself", "yes", "Brian, allow", "go ahead", "send it", "yes, send it"] {
+            assert_eq!(decide_answer(t, DESC), VoiceAnswer::Allow, "{t}");
+        }
+        for t in ["deny", "no", "no, don't", "nope", "cancel", "don't do that"] {
+            assert_eq!(decide_answer(t, DESC), VoiceAnswer::Deny, "{t}");
+        }
+    }
+
+    #[test]
+    fn unclear_mixed_or_new_commands_never_allow_and_are_never_queued() {
+        for t in [
+            "",
+            "hmm",
+            "okay",
+            "maybe",
+            "open YouTube",
+            "open youtube and then allow it",
+            "scroll down a bit",
+            "yes and also open gmail",
+            "allow allow allow allow allow allow allow allow allow",
+        ] {
+            assert_eq!(decide_answer(t, DESC), VoiceAnswer::Retry, "{t}");
+        }
+        // a mixed answer never allows (the strict parser treats any negation as a no)
+        assert_eq!(decide_answer("allow it but no wait", DESC), VoiceAnswer::Deny);
+        // an action word that does not match the pending action does not allow it
+        assert_eq!(decide_answer("yes, delete it", DESC), VoiceAnswer::Retry);
+    }
+
+    #[test]
+    fn closing_a_permission_card_is_a_no_and_never_stays_stuck() {
+        assert_eq!(close_outcome(Some(7)), CloseOutcome::Deny(7));
+        assert_eq!(close_outcome(None), CloseOutcome::Dismiss);
+        assert!(perm_visible(false, false, false), "main window visible");
+        assert!(perm_visible(true, true, true), "bubble shows it");
+        assert!(!perm_visible(true, true, false), "bubble not shown and window hidden: must reveal the window");
+        assert!(!perm_visible(true, false, false));
+    }
+
+    #[test]
+    fn busy_hint_uses_the_real_stop_key() {
+        assert_eq!(busy_hint(&crate::hotkey::display_hotkey("Escape")), "Brian is busy. Press Esc to stop.");
+    }
+
+    #[test]
+    fn hints_follow_the_chosen_key() {
+        assert_eq!(perm_hint("F9"), "Hold F9 and say allow or deny");
+        assert_eq!(perm_hint("Ctrl+Shift+F8"), "Hold Ctrl+Shift+F8 and say allow or deny");
+        assert_eq!(view::talk_prompt("Numpad 5"), "Hold Numpad 5 and speak");
+        assert_eq!(retry_line("F9"), "I didn't catch that. Allow or deny?");
+    }
+
+    #[test]
+    fn progress_lines_are_short_and_skip_noise() {
+        assert_eq!(progress_line("Capturing screen"), Some("Looking at the screen\u{2026}"));
+        assert!(progress_line("Thinking (step 2/20)").is_some());
+        assert!(progress_line("Idle").is_none());
+        assert!(progress_line("Waiting for confirmation").is_none());
+    }
+}
+
+/// One settings screen rendered offscreen (used by `--ui-preview` and the layout tests).
+#[allow(clippy::too_many_arguments)]
+fn render_settings(r: &mut crate::preview::Renderer, w: f32, h: f32, ppp: f32, sec: Section, vui: VoiceUi, pick: view::PickView, msg: Option<(bool, &str)>, label: &str, voices: &[tts::VoiceInfo]) -> image::RgbaImage {
+    let mut edit = Settings::default();
+    edit.api_key = "preview-not-a-real-key".into();
+    let mut vui = vui;
+    let (mut reduce, mut cursor, mut bub, mut show_key) = (false, true, true, false);
+    let allowed = vec![crate::perms::Allowed { category: "send".into(), place: "mail.google.com".into(), command: String::new() }];
+    let mut section = sec;
+    let mem_view = view::MemView::default();
+    let mut mem_ui = view::MemUi::default();
+    let mut rules_ui = view::RulesUi::default();
+    r.render(w, h, ppp, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin::same(MARGIN as i8))).show(ui, |ui| {
+            let mut cx = SettingsCtx {
+                edit: &mut edit,
+                models: &["gemini-3.1-flash-lite".to_string()],
+                mics: &["Microphone Array (Realtek)".to_string()],
+                show_key: &mut show_key,
+                testing: false,
+                test_msg: Some((true, "Key works. 42 models found.")),
+                save_msg: Some((true, "Saved")),
+                live_mode: PermMode::Remember,
+                allowed: &allowed,
+                bypass_confirm: false,
+                voices,
+                voice_ui: &mut vui,
+                playing: Some("bf_emma"),
+                tts_note: "",
+                reduce_motion: &mut reduce,
+                show_cursor: &mut cursor,
+                bubble_on: &mut bub,
+                talk_label: label,
+                pick,
+                pick_msg: msg,
+                mem: &mem_view,
+                mem_ui: &mut mem_ui,
+                rules_ui: &mut rules_ui,
+            };
+            view::settings_page(ui, &mut section, &mut cx);
+        });
+    })
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+    use view::PickView;
+
+    /// Rightmost column (physical px) holding anything other than the page background, between the title and the footer.
+    fn rightmost(img: &image::RgbaImage, ppp: f32) -> u32 {
+        let bg = [0x14u8, 0x17, 0x1C];
+        let (y0, y1) = ((64.0 * ppp) as u32, img.height() - (64.0 * ppp) as u32);
+        let mut right = 0;
+        for y in y0..y1 {
+            for x in (0..img.width()).rev() {
+                let p = img.get_pixel(x, y).0;
+                if (p[0] as i32 - bg[0] as i32).abs() > 3 || (p[1] as i32 - bg[1] as i32).abs() > 3 || (p[2] as i32 - bg[2] as i32).abs() > 3 {
+                    right = right.max(x);
+                    break;
+                }
+            }
+        }
+        right
+    }
+
+    #[test]
+    fn every_settings_section_stays_inside_the_right_margin() {
+        let mut r = crate::preview::Renderer::new();
+        let voices = tts::voices_from_names(&tts::SPEAKER_NAMES.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let states: Vec<(PickView, Option<(bool, &str)>)> = vec![
+            (PickView::Idle, None),
+            (PickView::Capturing, Some((false, "Add another key."))),
+            (PickView::Warn("Ctrl+Shift+Numpad 5"), None),
+            (PickView::Idle, Some((false, "F10 is in use by another app, so Brian kept F9."))),
+        ];
+        for &ppp in &[1.0f32, 1.5] {
+            for &w in &[560.0f32, 380.0] {
+                for sec in Section::ALL {
+                    for (pick, msg) in &states {
+                        if sec != Section::General && *pick != PickView::Idle {
+                            continue;
+                        }
+                        let vui = if sec == Section::Voice { VoiceUi { filter: 1, lang: Some('b'), search: String::new() } } else { VoiceUi::default() };
+                        let img = render_settings(&mut r, w, 720.0, ppp, sec, vui, *pick, *msg, "F9", &voices);
+                        let limit = ((w - MARGIN) * ppp).round() as u32;
+                        let right = rightmost(&img, ppp);
+                        assert!(right <= limit + 1, "{sec:?} {pick:?} at {w} px, scale {ppp}: content reaches x={right}, limit {limit}");
+                    }
+                }
+            }
+        }
+    }
+}

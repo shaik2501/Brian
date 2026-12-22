@@ -1,0 +1,19 @@
+<!DOCTYPE html><html lang="en" data-task="form-fill"><head><meta charset="utf-8"><title>PRACTICE - Staff profile form</title><script src="common.js"></script></head><body>
+<h1>Staff profile (practice page)</h1>
+<label>Full name <input id="name" type="text" size="30"></label>
+<label>Department
+<select id="dept"><option value="">-- choose --</option><option>Finance</option><option>Logistics</option><option>Marketing</option><option>Support</option><option>Facilities</option></select></label>
+<label><input id="news" type="checkbox"> Send me the staff newsletter</label>
+<label>Start date <input id="start" type="date"></label>
+<div class="row">Preferred contact:
+<label style="display:inline"><input type="radio" name="contact" value="email"> Email</label>
+<label style="display:inline"><input type="radio" name="contact" value="phone"> Phone</label>
+<label style="display:inline"><input type="radio" name="contact" value="post"> Post</label></div>
+<button id="save">Save profile</button>
+<p id="status"></p>
+<script>
+document.getElementById('save').onclick=function(){
+ var c=document.querySelector('input[name=contact]:checked');
+ var d={name:document.getElementById('name').value,dept:document.getElementById('dept').value,news:document.getElementById('news').checked,start:document.getElementById('start').value,contact:c?c.value:''};
+ BP.act('save',d);document.getElementById('status').innerHTML='<span class="ok">Profile saved (kept on this page only).</span>';};
+</script></body></html>
