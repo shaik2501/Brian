@@ -249,6 +249,23 @@ fn is_uuid(s: &str) -> bool {
     p.len() == 5 && [8, 4, 4, 4, 12].iter().zip(&p).all(|(n, x)| x.len() == *n && x.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
+/// Newer Google API keys: "AQ." and 20 or more letters, digits, '-' or '_' - anywhere in the token (in quotes, after
+/// "key=", inside a path or file name), starting at a word boundary.
+pub fn has_aq_key(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i + 3 <= b.len() {
+        if &b[i..i + 3] == b"AQ." && (i == 0 || !b[i - 1].is_ascii_alphanumeric()) {
+            let run = b[i + 3..].iter().take_while(|c| c.is_ascii_alphanumeric() || **c == b'-' || **c == b'_').count();
+            if run >= 20 {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 fn key_shape(b: &str) -> bool {
     let n = b.len();
     if (b.starts_with("AIza") && n >= 35) || (b.starts_with("sk-") && n >= 20) || (b.starts_with("xox") && b.contains('-') && n >= 20) {
@@ -302,7 +319,7 @@ fn shape_rules(t: &[Tok], hits: &mut Vec<Hit>) {
         if i + 2 < t.len() && dig(&t[i].bare, 3) && dig(&t[i + 1].bare, 2) && dig(&t[i + 2].bare, 4) {
             push(hits, i, i + 3, SecretKind::GovId);
         }
-        if key_shape(b) {
+        if key_shape(b) || has_aq_key(&t[i].raw) {
             push(hits, i, i + 1, SecretKind::Key);
         }
         if b == "-----BEGIN" || t[i].raw.starts_with("-----BEGIN") {
@@ -500,5 +517,32 @@ mod tests {
         }
         assert!(refuse_reason("x").is_none());
         assert!(refuse_reason("password is abc").unwrap().contains("password"));
+    }
+}
+
+#[cfg(test)]
+mod aq_key_tests {
+    use super::*;
+    const FAKE: &str = "AQ.Ab8RN6FakeFakeFakeFake1234_-abcdefgh";
+    #[test]
+    fn newer_google_keys_are_hidden_everywhere() {
+        for t in [
+            format!("my key is {FAKE} ok"),
+            format!("key \"{FAKE}\""),
+            format!("https://x.example/v1/models?key={FAKE}&a=1"),
+            format!("C:\\folder\\{FAKE}.txt"),
+            format!("error: API key {FAKE} not valid"),
+        ] {
+            assert!(!redact(&t).contains("AQ.Ab8R"), "{t} -> {}", redact(&t));
+            assert!(find_secret(&t).is_some(), "{t}");
+        }
+        assert!(!crate::runlog::line_text(&format!("failed with {FAKE}")).contains("Ab8RN6"));
+        assert!(!crate::runlog::sanitize(&format!("C:\\f\\{FAKE}.txt broke")).contains("Ab8RN6"));
+    }
+    #[test]
+    fn short_or_embedded_aq_text_is_left_alone() {
+        assert!(!has_aq_key("AQ.short"));
+        assert!(!has_aq_key("xAQ.Ab8RN6FakeFakeFakeFake1234"));
+        assert!(!has_aq_key("see AQ. for details"));
     }
 }

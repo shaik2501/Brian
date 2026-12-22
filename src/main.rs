@@ -44,6 +44,8 @@ mod perms;
 mod target;
 mod tray;
 mod winlist;
+mod playing;
+mod statecheck;
 mod userinput;
 mod plain;
 mod overlay;

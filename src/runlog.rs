@@ -132,7 +132,7 @@ pub fn sanitize(msg: &str) -> String {
         .split_whitespace()
         .map(|w| {
             let long_token = w.len() >= 20 && w.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
-            if w.contains('@') || long_token || w.to_lowercase().contains("key=") || w.to_lowercase().starts_with("http") {
+            if w.contains('@') || long_token || crate::memory::secrets::has_aq_key(w) || w.to_lowercase().contains("key=") || w.to_lowercase().starts_with("http") {
                 "<redacted>".to_string()
             } else {
                 w.to_string()

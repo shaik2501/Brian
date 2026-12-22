@@ -1042,3 +1042,14 @@ mod start_search_tests {
         assert!(!start_search_allowed(false, true));
     }
 }
+
+/// True when the name resolves to something `launch_app` can start (looked up only, nothing is opened). Packaged
+/// (Store) apps are covered by the installed-app list the caller checks as well.
+pub fn app_known(name: &str) -> bool {
+    let l = name.trim().to_lowercase();
+    if l.is_empty() {
+        return false;
+    }
+    let l = l.trim_end_matches(".exe").to_string();
+    find_on_path(&l).is_some() || app_paths(&l).is_some() || start_menu_match(&l).is_some() || alias(&l).is_some()
+}

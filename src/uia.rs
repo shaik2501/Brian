@@ -303,6 +303,8 @@ pub struct Elem {
     pub name: String,
     pub cx: i32,
     pub cy: i32,
+    /// bounding rectangle: left, top, right, bottom
+    pub rect: (i32, i32, i32, i32),
     pub el: IUIAutomationElement,
     /// inside an open dialog or pop-up (listed first)
     pub dialog: bool,
@@ -402,15 +404,25 @@ fn collect_inner(hwnd: HWND, mon: (i32, i32, u32, u32), max: usize) -> Result<Ve
         let (mx, my, mw, mh) = mon;
         // open dialogs / pop-ups (ARIA role dialog or alertdialog): the elements inside them are marked and listed first
         let mut dialogs: Vec<(i32, i32, i32, i32)> = Vec::new();
-        for role in ["dialog", "alertdialog"] {
-            if let Ok(c) = a.CreatePropertyCondition(UIA_AriaRolePropertyId, &VARIANT::from(BSTR::from(role))) {
-                if let Ok(found) = root.FindAll(TreeScope_Descendants, &c) {
+        // one cached walk for both roles (two live walks cost 20 to 100 ms a step)
+        let c1 = a.CreatePropertyCondition(UIA_AriaRolePropertyId, &VARIANT::from(BSTR::from("dialog")));
+        let c2 = a.CreatePropertyCondition(UIA_AriaRolePropertyId, &VARIANT::from(BSTR::from("alertdialog")));
+        if let (Ok(c1), Ok(c2)) = (c1, c2) {
+            if let Ok(either) = a.CreateOrCondition(&c1, &c2) {
+                let dcond = a.CreateAndCondition(&off, &either).unwrap_or(either);
+                let dcache = a.CreateCacheRequest().ok();
+                if let Some(dc) = &dcache {
+                    let _ = dc.AddProperty(UIA_BoundingRectanglePropertyId);
+                }
+                let found = match &dcache {
+                    Some(dc) => root.FindAllBuildCache(TreeScope_Descendants, &dcond, dc),
+                    None => root.FindAll(TreeScope_Descendants, &dcond),
+                };
+                if let Ok(found) = found {
                     for k in 0..found.Length().unwrap_or(0) {
                         if let Ok(d) = found.GetElement(k) {
-                            if d.CurrentIsOffscreen().map(|b| b.as_bool()).unwrap_or(false) {
-                                continue;
-                            }
-                            if let Ok(r) = d.CurrentBoundingRectangle() {
+                            let r = if dcache.is_some() { d.CachedBoundingRectangle() } else { d.CurrentBoundingRectangle() };
+                            if let Ok(r) = r {
                                 if r.right > r.left && r.bottom > r.top {
                                     dialogs.push((r.left, r.top, r.right, r.bottom));
                                 }
@@ -453,7 +465,7 @@ fn collect_inner(hwnd: HWND, mon: (i32, i32, u32, u32), max: usize) -> Result<Ve
                 clip_name(&name, 120)
             };
             let dialog = dialogs.iter().any(|d| cx >= d.0 && cx <= d.2 && cy >= d.1 && cy <= d.3);
-            out.push(Elem { id: out.len() + 1, ctype: label, name, cx, cy, el: e, dialog });
+            out.push(Elem { id: out.len() + 1, ctype: label, name, cx, cy, rect: (r.left, r.top, r.right, r.bottom), el: e, dialog });
             if out.len() >= max {
                 break;
             }
@@ -798,5 +810,14 @@ pub fn chat_snapshot(hwnd: HWND) -> (String, bool) {
             }
         }
         (text, busy)
+    }
+}
+
+/// The toggle state of a listed element, when it is a switch or check box (Some(true) = on).
+pub fn toggle_of(e: &Elem) -> Option<bool> {
+    unsafe {
+        let p = e.el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId).ok()?;
+        let v = p.CurrentToggleState().ok()?;
+        if v == ToggleState_On { Some(true) } else if v == ToggleState_Off { Some(false) } else { None }
     }
 }

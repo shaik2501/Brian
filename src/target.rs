@@ -55,6 +55,8 @@ pub struct Scene {
     pub scales: Vec<u32>,
     /// installed app names (Start menu), lower case
     pub installed: Vec<String>,
+    /// apps (exe stems) making sound right now: their windows are being watched or listened to
+    pub playing: Vec<String>,
 }
 
 pub type Rect = (i32, i32, i32, i32);
@@ -324,7 +326,19 @@ pub fn protected(scene: &Scene) -> Vec<isize> {
             }
         }
     }
+    // windows being watched or listened to (their app is playing sound) and real full-screen windows, on any screen
+    for w in scene.wins.iter().filter(|w| w.real()) {
+        if !v.contains(&w.id) && (is_playing(scene, w) || fills_monitor(scene, w)) {
+            v.push(w.id);
+        }
+    }
     v
+}
+
+/// The window's app is making sound right now.
+pub fn is_playing(scene: &Scene, w: &Win) -> bool {
+    let a = w.app();
+    !a.is_empty() && scene.playing.iter().any(|p| *p == a)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -416,7 +430,8 @@ pub fn place_job(scene: &Scene, job: Job, target_app: &str, existing: Option<&Wi
 fn fills_monitor(scene: &Scene, w: &Win) -> bool {
     let Some(m) = scene.monitor_of(w) else { return false };
     let r = scene.mons[m];
-    w.real() && w.rect.0 <= r.0 + 2 && w.rect.1 <= r.1 + 2 && w.rect.2 >= r.2 - 2 && w.rect.3 >= r.3 - 2
+    // a maximised window is the user's ordinary window, not a full-screen video: it may be covered when it is not protected
+    w.real() && !w.maximized && w.rect.0 <= r.0 + 2 && w.rect.1 <= r.1 + 2 && w.rect.2 >= r.2 - 2 && w.rect.3 >= r.3 - 2
 }
 
 /// Monitors in the order "Any screen" tries them: the main one (holding the origin) first, then the rest.
@@ -428,11 +443,13 @@ fn primary_first(scene: &Scene) -> Vec<usize> {
 /// A screen a new window can open on without covering the user's window, the window under the cursor, or a
 /// full-screen window.
 pub fn free_monitor(scene: &Scene) -> Option<usize> {
+    primary_first(scene).into_iter().find(|m| free_monitor_ok(scene, *m))
+}
+
+fn free_monitor_ok(scene: &Scene, m: usize) -> bool {
     let prot: Vec<Rect> = protected(scene).iter().filter_map(|id| scene.find(*id)).map(|w| w.rect).collect();
-    primary_first(scene).into_iter().find(|m| {
-        let area = scene.area(*m);
-        !prot.iter().any(|r| overlaps(*r, area)) && !scene.wins.iter().any(|w| fills_monitor(scene, w) && scene.monitor_of(w) == Some(*m))
-    })
+    let area = scene.area(m);
+    !prot.iter().any(|r| overlaps(*r, area)) && !scene.wins.iter().any(|w| fills_monitor(scene, w) && scene.monitor_of(w) == Some(m))
 }
 
 /// "Any screen": where a separate job happens when Brian may use any screen.
@@ -454,10 +471,15 @@ pub fn place_job_any(scene: &Scene, job: Job, target_app: &str, existing: Option
             None => Place::AskCover(COVER_QUESTION.into()),
         };
     }
-    if let Some(m) = free_monitor(scene) {
-        return if tab_in_user_browser { Place::NewBrowserWindowOn { mon: m } } else { Place::OpenOn { app: target_app.to_string(), mon: m } };
+    let open_on = |m: usize| if tab_in_user_browser { Place::NewBrowserWindowOn { mon: m } } else { Place::OpenOn { app: target_app.to_string(), mon: m } };
+    // 1. a screen with room: nothing protected on it and no maximised window
+    let roomy = primary_first(scene).into_iter().find(|m| {
+        free_monitor_ok(scene, *m) && !scene.wins.iter().any(|w| w.real() && w.maximized && scene.monitor_of(w) == Some(*m))
+    });
+    if let Some(m) = roomy {
+        return open_on(m);
     }
-    // no free screen: beside the user's window if the screen has room, and nothing full-screen is in the way
+    // 2. beside the user's window if the screen has room, and nothing full-screen is in the way
     if let Some(mr) = scene.monitor_of(user).map(|i| scene.mons[i]) {
         if !fills_monitor(scene, user) {
             if mr.2 - user.rect.2 >= MIN_ROOM {
@@ -468,6 +490,12 @@ pub fn place_job_any(scene: &Scene, job: Job, target_app: &str, existing: Option
             }
         }
     }
+    // 3. a screen without the user's active window, over an inactive window there (no question): never over the
+    //    window under the cursor, a real full-screen window or a window that is playing sound
+    if let Some(m) = free_monitor(scene) {
+        return open_on(m);
+    }
+    // 4. nothing else is left
     Place::AskCover(COVER_QUESTION.into())
 }
 
@@ -566,7 +594,7 @@ mod tests {
             cursor: (500, 500),
             focus: None,
             work: vec![],
-            scales: vec![], installed: vec![],
+            scales: vec![], installed: vec![], playing: vec![],
             wins: vec![
                 w(1, "chrome", (100, 100, 1500, 900), 1, 50),   // main monitor, under the cursor
                 w(2, "chrome", (-1800, 100, -200, 900), 2, 90), // left monitor, used more recently
@@ -747,7 +775,7 @@ mod placement_tests {
             cursor: (900, 500),
             focus: Some(1),
             work: vec![],
-            scales: vec![], installed: vec![],
+            scales: vec![], installed: vec![], playing: vec![],
             wins: vec![win(1, "outlook", (100, 100, 1800, 1000), 0, 100)], // the mail the user is writing
         }
     }
@@ -1162,6 +1190,28 @@ pub struct PlanIn {
     pub any_screen: bool,
     /// the user said yes to covering their window
     pub cover_ok: bool,
+    /// looks an app name up (PATH, App Paths, Start menu, aliases) without opening it; None = do not check
+    pub lookup: Option<fn(&str) -> bool>,
+}
+
+/// The name in "open X" / "launch X" / "start X" (up to "and", "then", "in" ...), when the command is only that.
+pub fn open_name(cmd: &str) -> Option<String> {
+    let words: Vec<&str> = cmd.split_whitespace().collect();
+    let first = words.first()?.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+    if !matches!(first.as_str(), "open" | "launch" | "start") {
+        return None;
+    }
+    let rest: Vec<&str> = words[1..].iter().copied().take_while(|x| !matches!(x.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase().as_str(), "and" | "then" | "to" | "in" | "on" | "for" | "with" | "so")).collect();
+    if rest.is_empty() || rest.len() > 3 {
+        return None;
+    }
+    let name = rest.join(" ").trim_matches(|c: char| !c.is_alphanumeric()).to_string();
+    let l = name.to_lowercase();
+    // sites and web addresses are opened in the browser, not looked up as apps
+    if name.is_empty() || l.contains('.') || l.contains('/') || l.contains(':') || matches!(l.split(' ').next(), Some("the" | "a" | "an" | "my" | "this" | "that" | "it" | "new" | "another")) {
+        return None;
+    }
+    Some(name)
 }
 
 /// The whole decision, as data: (scene, settings, command, previous window) in, operations out.
@@ -1197,6 +1247,14 @@ pub fn plan_target(scene: &Scene, i: &PlanIn) -> TargetPlan {
     if job == Job::Front {
         // the user's window: when the pick landed on another window by accident, the user's own is the work place
         return p;
+    }
+    // look the app up before placing anything: an app that is not there needs no window and no question
+    if let (Some(look), Some(name)) = (i.lookup, open_name(&i.cmd)) {
+        let known = named_thing(&i.cmd, scene).is_some() || existing_window(&i.cmd, scene, None).is_some() || scene.installed.iter().any(|n| n.eq_ignore_ascii_case(&name)) || look(&name);
+        if !known {
+            p.ask = Some(format!("I can't find an app called {name}. Open it in the browser instead?"));
+            return p;
+        }
     }
     let user = user_window(scene).unwrap().clone();
     let prev_sep = prev.filter(|id| scene.find(*id).map_or(false, |w| scene.monitor_of(w) != scene.monitor_of(&user) && Some(w.id) != Some(user.id)));
@@ -1388,7 +1446,7 @@ mod named_screen_tests {
     }
     #[test]
     fn a_named_screen_overrides_the_job_placement() {
-        let s = Scene { mons: vec![(0, 0, 1920, 1080), (-2560, 0, 0, 1440)], cursor: (900, 500), focus: Some(1), work: vec![], scales: vec![], installed: vec![], wins: vec![w(1, "outlook", (100, 100, 1800, 1000), 0), w(2, "whatsapp", (300, 200, 1200, 900), 1), w(3, "notepad", (-2000, 100, -800, 800), 2)] };
+        let s = Scene { mons: vec![(0, 0, 1920, 1080), (-2560, 0, 0, 1440)], cursor: (900, 500), focus: Some(1), work: vec![], scales: vec![], installed: vec![], playing: vec![], wins: vec![w(1, "outlook", (100, 100, 1800, 1000), 0), w(2, "whatsapp", (300, 200, 1200, 900), 1), w(3, "notepad", (-2000, 100, -800, 800), 2)] };
         // without a screen the job goes to the other screen; with one, the named screen decides
         assert_eq!(classify_job("open WhatsApp", &s), Job::Separate);
         assert!(!names_screen("open WhatsApp", &s));
@@ -1406,7 +1464,7 @@ mod planner_tests {
     }
     /// main 1920x1080 with a 40 px taskbar, a second 2560x1440 screen on the left
     fn scene(wins: Vec<Win>) -> Scene {
-        Scene { mons: vec![(0, 0, 1920, 1080), (-2560, 0, 0, 1440)], work: vec![(0, 0, 1920, 1040), (-2560, 0, 0, 1400)], scales: vec![100, 150], installed: vec!["obsidian".into()], cursor: (900, 500), focus: Some(1), wins }
+        Scene { mons: vec![(0, 0, 1920, 1080), (-2560, 0, 0, 1440)], work: vec![(0, 0, 1920, 1040), (-2560, 0, 0, 1400)], scales: vec![100, 150], installed: vec!["obsidian".into()], playing: vec![], cursor: (900, 500), focus: Some(1), wins }
     }
     fn inp(cmd: &str) -> PlanIn {
         PlanIn { cmd: cmd.into(), other_screen: true, ..Default::default() }
@@ -1518,7 +1576,7 @@ mod planner_tests {
     #[test]
     fn the_cover_question_continues_the_same_task_on_yes() {
         // one screen, the user's window fills it
-        let s = Scene { mons: vec![(0, 0, 1920, 1080)], work: vec![(0, 0, 1920, 1040)], scales: vec![100], installed: vec![], cursor: (900, 500), focus: Some(1), wins: vec![win(1, "chrome", "Library - Google Chrome", (0, 0, 1920, 1040), 0)] };
+        let s = Scene { mons: vec![(0, 0, 1920, 1080)], work: vec![(0, 0, 1920, 1040)], scales: vec![100], installed: vec![], playing: vec![], cursor: (900, 500), focus: Some(1), wins: vec![win(1, "chrome", "Library - Google Chrome", (0, 0, 1920, 1040), 0)] };
         let p = plan_target(&s, &inp("open WhatsApp"));
         assert_eq!(p.cover.as_deref(), Some(COVER_QUESTION), "{p:?}");
         assert!(p.ask.is_none(), "it is a yes/no card, not the end of the task");
@@ -1544,10 +1602,10 @@ mod late_tests {
         Win { id, title: title.into(), exe: format!("C:\\Apps\\{exe}.exe"), rect, brian: false, overlay: false, shell: false, minimized: false, maximized: false, z, last_used: 1000 - z as u64 }
     }
     fn two(wins: Vec<Win>) -> Scene {
-        Scene { mons: vec![(0, 0, 1920, 1080), (-2560, 0, 0, 1440)], work: vec![(0, 0, 1920, 1040), (-2560, 0, 0, 1400)], scales: vec![100, 150], installed: vec![], cursor: (900, 500), focus: Some(1), wins }
+        Scene { mons: vec![(0, 0, 1920, 1080), (-2560, 0, 0, 1440)], work: vec![(0, 0, 1920, 1040), (-2560, 0, 0, 1400)], scales: vec![100, 150], installed: vec![], playing: vec![], cursor: (900, 500), focus: Some(1), wins }
     }
     fn one(wins: Vec<Win>) -> Scene {
-        Scene { mons: vec![(0, 0, 1920, 1080)], work: vec![(0, 0, 1920, 1040)], scales: vec![100], installed: vec![], cursor: (900, 500), focus: Some(1), wins }
+        Scene { mons: vec![(0, 0, 1920, 1080)], work: vec![(0, 0, 1920, 1040)], scales: vec![100], installed: vec![], playing: vec![], cursor: (900, 500), focus: Some(1), wins }
     }
     fn mail() -> Win {
         win(1, "chrome", "Practice mail - Google Chrome", (100, 100, 1800, 1000), 0)
@@ -1706,5 +1764,101 @@ mod late_tests {
         assert_eq!(restore_target(10, 20, 20, false, false), None);
         // stop or denial: the same rule at the end of the task
         assert_eq!(restore_target(10, 20, 20, true, false), Some(10));
+    }
+}
+
+#[cfg(test)]
+mod cover_tests {
+    use super::*;
+    fn win(id: isize, exe: &str, title: &str, rect: Rect, z: usize, max: bool) -> Win {
+        Win { id, title: title.into(), exe: exe.into(), rect, brian: false, overlay: false, shell: false, minimized: false, maximized: max, z, last_used: 1000 - z as u64 }
+    }
+    fn two(wins: Vec<Win>, cursor: (i32, i32), playing: &[&str]) -> Scene {
+        Scene { mons: vec![(0, 0, 1920, 1080), (-2560, 0, 0, 1440)], work: vec![(0, 0, 1920, 1040), (-2560, 0, 0, 1400)], scales: vec![100, 100], installed: vec![], playing: playing.iter().map(|s| s.to_string()).collect(), cursor, focus: Some(1), wins }
+    }
+    fn one(wins: Vec<Win>, playing: &[&str]) -> Scene {
+        Scene { mons: vec![(0, 0, 1920, 1080)], work: vec![(0, 0, 1920, 1040)], scales: vec![100], installed: vec![], playing: playing.iter().map(|s| s.to_string()).collect(), cursor: (900, 500), focus: Some(1), wins }
+    }
+    fn user_max() -> Win {
+        win(1, "chrome.exe", "Mail - Chrome", (0, 0, 1920, 1040), 0, true)
+    }
+    fn other_max() -> Win {
+        win(2, "code.exe", "main.rs - Code", (-2560, 0, 0, 1400), 1, true)
+    }
+    fn open(s: &Scene) -> Place {
+        place_job_any(s, Job::Separate, "calculator", None, false)
+    }
+
+    #[test]
+    fn maximised_on_both_screens_opens_over_the_inactive_one_without_asking() {
+        let s = two(vec![user_max(), other_max()], (900, 500), &[]);
+        assert_eq!(open(&s), Place::OpenOn { app: "calculator".into(), mon: 1 });
+        assert!(plan_target(&s, &PlanIn { cmd: "open Calculator".into(), other_screen: true, any_screen: true, ..Default::default() }).cover.is_none());
+    }
+    #[test]
+    fn a_screen_with_room_comes_before_covering_a_maximised_one() {
+        let other_small = win(2, "code.exe", "main.rs - Code", (-2400, 100, -900, 900), 1, false);
+        let s = two(vec![user_max(), other_small], (900, 500), &[]);
+        assert_eq!(open(&s), Place::OpenOn { app: "calculator".into(), mon: 1 });
+        // an empty second screen too
+        let s2 = two(vec![user_max()], (900, 500), &[]);
+        assert_eq!(open(&s2), Place::OpenOn { app: "calculator".into(), mon: 1 });
+    }
+    #[test]
+    fn beside_the_users_window_comes_before_covering_an_inactive_window() {
+        let user = win(1, "chrome.exe", "Mail - Chrome", (0, 0, 900, 1040), 0, false);
+        let s = two(vec![user, other_max()], (400, 500), &[]);
+        assert!(matches!(open(&s), Place::Beside { .. }), "{:?}", open(&s));
+    }
+    #[test]
+    fn a_film_playing_in_a_normal_window_on_the_other_screen_is_never_covered() {
+        let film = win(2, "chrome.exe", "Film - Chrome", (-2400, 100, -300, 1300), 1, false);
+        let s = two(vec![win(1, "msedge.exe", "Mail", (0, 0, 1920, 1040), 0, true), film.clone()], (900, 500), &["chrome"]);
+        assert!(matches!(open(&s), Place::AskCover(_)), "{:?}", open(&s));
+        // the same window silent: covered without asking
+        let s2 = two(vec![win(1, "msedge.exe", "Mail", (0, 0, 1920, 1040), 0, true), film], (900, 500), &[]);
+        assert_eq!(open(&s2), Place::OpenOn { app: "calculator".into(), mon: 1 });
+    }
+    #[test]
+    fn the_window_under_the_cursor_on_the_other_screen_is_protected() {
+        let s = two(vec![user_max(), other_max()], (-1000, 600), &[]);
+        assert!(matches!(open(&s), Place::AskCover(_)), "{:?}", open(&s));
+    }
+    #[test]
+    fn a_real_full_screen_window_is_never_covered_but_a_maximised_one_may_be() {
+        let video = win(2, "vlc.exe", "film.mkv - VLC", (-2560, 0, 0, 1440), 1, false);
+        let s = two(vec![user_max(), video], (900, 500), &[]);
+        assert!(matches!(open(&s), Place::AskCover(_)), "{:?}", open(&s));
+        assert!(protected(&s).contains(&2));
+        assert!(!fills_monitor(&two(vec![other_max()], (0, 0), &[]), &other_max()));
+    }
+    #[test]
+    fn one_monitor_maximised_user_window_asks() {
+        let s = one(vec![user_max()], &[]);
+        assert!(matches!(open(&s), Place::AskCover(_)));
+        // a normal window with room beside it does not ask
+        let s2 = one(vec![win(1, "chrome.exe", "Mail", (0, 0, 900, 1040), 0, false)], &[]);
+        assert!(matches!(open(&s2), Place::Beside { .. }));
+    }
+    #[test]
+    fn the_active_window_is_never_covered_even_when_it_is_the_other_screen() {
+        let user_other = win(1, "chrome.exe", "Mail", (-2560, 0, 0, 1400), 0, true);
+        let main_max = win(2, "code.exe", "x", (0, 0, 1920, 1040), 1, true);
+        let s = two(vec![user_other, main_max], (-1000, 600), &[]);
+        assert_eq!(open(&s), Place::OpenOn { app: "calculator".into(), mon: 0 });
+    }
+    #[test]
+    fn a_missing_app_asks_nothing_about_covering() {
+        let s = two(vec![user_max(), other_max()], (-1000, 600), &[]);
+        let inp = PlanIn { cmd: "open Zorbtastic".into(), other_screen: true, any_screen: true, lookup: Some(|_| false), ..Default::default() };
+        let p = plan_target(&s, &inp);
+        assert!(p.cover.is_none());
+        assert_eq!(p.ask.as_deref(), Some("I can't find an app called Zorbtastic. Open it in the browser instead?"));
+        // a known app still goes through placement
+        let known = PlanIn { lookup: Some(|_| true), ..inp.clone() };
+        assert!(plan_target(&s, &known).ask.is_none());
+        assert_eq!(open_name("open Disney Hotstar and play"), Some("Disney Hotstar".into()));
+        assert_eq!(open_name("open github.com"), None);
+        assert_eq!(open_name("open the first link"), None);
     }
 }

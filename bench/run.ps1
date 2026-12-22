@@ -17,6 +17,8 @@ param(
     [string[]]$Compare,
     [string[]]$Against,
     [string]$Rescore,
+    # several runs share one settings folder (saved routines survive between them); default is a fresh folder per run
+    [string]$KeepState = '',
     [switch]$UseWindowArg,
     [string]$MemorySeed,
     # which brain looks at the screen; written into the test's own settings.toml only
@@ -81,6 +83,14 @@ if ($Rescore) {
     return
 }
 
+# -Compare with .exe paths: run two builds in turn on the same jobs and print steps, model time and total for each
+$exeList = @($Exe)
+$exeMode = $false
+if ($Compare -and -not $Against -and @($Compare | ForEach-Object { $_ -split ',' } | Where-Object { $_ }).Count -gt 0 -and -not (@($Compare | ForEach-Object { $_ -split ',' } | Where-Object { $_ -and -not $_.Trim().ToLower().EndsWith('.exe') }))) {
+    $exeList = @($Compare | ForEach-Object { $_ -split ',' } | Where-Object { $_ } | ForEach-Object { $_.Trim() })
+    $exeMode = $true
+    $Compare = $null
+}
 if ($Compare) {
     $sideA = @($Compare | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
     if ($Against) { $sideB = @($Against | ForEach-Object { $_ -split ',' } | Where-Object { $_ }) }
@@ -95,15 +105,20 @@ if ($Compare) {
     return
 }
 
-if (-not (Test-Path -LiteralPath $Exe)) { throw "Brian exe not found: $Exe" }
+foreach ($x in $exeList) { if (-not (Test-Path -LiteralPath $x)) { throw "Brian exe not found: $x" } }
 if (-not (Test-Path -LiteralPath $ChromeExe)) { throw "Chrome not found: $ChromeExe" }
 $selected = Get-BenchTasks $Tasks
 $safeLabel = ($Label -replace '[^A-Za-z0-9_.-]', '_')
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-$outDir = Join-Path $ResultsRoot "$safeLabel-$stamp"
-$rawDir = Join-Path $outDir 'raw'
-$evDir = Join-Path $outDir 'events'
-New-Item -ItemType Directory -Path $rawDir, $evDir -Force | Out-Null
+$outDirs = @(); $rawDirs = @(); $evDirs = @()
+for ($k = 0; $k -lt $exeList.Count; $k++) {
+    $sfx = if ($exeMode) { '-' + [char](65 + $k) } else { '' }
+    $od = Join-Path $ResultsRoot "$safeLabel$sfx-$stamp"
+    $outDirs += $od; $rawDirs += (Join-Path $od 'raw'); $evDirs += (Join-Path $od 'events')
+    New-Item -ItemType Directory -Path (Join-Path $od 'raw'), (Join-Path $od 'events') -Force | Out-Null
+}
+$outDir = $outDirs[0]; $rawDir = $rawDirs[0]; $evDir = $evDirs[0]
+$keepName = ($KeepState -replace '[^A-Za-z0-9_.-]', '_')
 New-Item -ItemType Directory -Path $WorkRoot -Force | Out-Null
 
 # only checks that a key source exists; never reads or prints the key
@@ -144,15 +159,15 @@ function Remove-WorkDir {
 function Invoke-BenchTask {
     param($Task, [int]$Rep, $Srv)
     $runId = ('{0}-{1}-{2}' -f $Task.Name, $Rep, ([guid]::NewGuid().ToString('N').Substring(0, 8)))
-    $work = Join-Path $WorkRoot $runId
-    $profile = Join-Path $work 'chrome-profile'
+    $work = if ($keepName) { Join-Path $WorkRoot ('state-' + $keepName) } else { Join-Path $WorkRoot $runId }
+    $profile = Join-Path $work ('chrome-profile-' + $runId.Substring($runId.Length - 8))
     New-Item -ItemType Directory -Path $profile -Force | Out-Null
     $copy = Join-Path $work 'brian.exe'
-    Copy-Item -LiteralPath $Exe -Destination $copy
+    Copy-Item -LiteralPath $Exe -Destination $copy -Force
     # own small settings; no API key is written (it is resolved from the environment)
     $toml = "bubble = false`r`nvoice_on = false`r`npermission_mode = `"ask`"`r`nstt = `"off`"`r`nvision_engine = `"$Engine`"`r`n"
     if ($MemorySeed) { Copy-Item -LiteralPath $MemorySeed -Destination (Join-Path $work 'memory') -Recurse }
-    Set-Content -LiteralPath (Join-Path $work 'settings.toml') -Value $toml -Encoding ASCII
+    if (-not ($keepName -and (Test-Path -LiteralPath (Join-Path $work 'settings.toml')))) { Set-Content -LiteralPath (Join-Path $work 'settings.toml') -Value $toml -Encoding ASCII }
     if ($Task.Command.Contains('"') -or $Task.Window.Contains('"')) { throw "command of $($Task.Name) must not contain double quotes" }
 
     $dbg = Get-FreePort
@@ -248,7 +263,9 @@ function Invoke-BenchTask {
         if ($brian -and -not $brian.HasExited) { try { Stop-Process -Id $brian.Id -Force -ErrorAction SilentlyContinue } catch { } }
         Stop-OurChrome $profile $dbg
         try { $bl = Join-Path $work 'logs\brian.log'; if (Test-Path -LiteralPath $bl) { Copy-Item -LiteralPath $bl -Destination (Join-Path $rawDir ('{0}-{1}.brianlog.txt' -f $Task.Name, $Rep)) } } catch { }
-        Remove-WorkDir $work
+        # the job's own trace (also written for headless runs)
+        try { $lj = Join-Path $work 'logs\last-job.log'; if (Test-Path -LiteralPath $lj) { Copy-Item -LiteralPath $lj -Destination (Join-Path $rawDir ('{0}-{1}.lastjob.txt' -f $Task.Name, $Rep)) -Force } } catch { }
+        if ($keepName) { Remove-WorkDir $profile } else { Remove-WorkDir $work }
     }
     if (-not $out) { $out = ConvertFrom-BrianOutput '' }
     $total = if ($sw.Elapsed.TotalSeconds -gt 0) { [math]::Round($sw.Elapsed.TotalSeconds, 1) } else { $null }
@@ -268,9 +285,12 @@ function Invoke-BenchTask {
     }
 }
 
-$doc = [ordered]@{
-    Label = $Label; Rules = $script:RulesVersion; Engine = $Engine; UseWindowArg = [bool]$UseWindowArg; Started = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'); Exe = $Exe; TimeoutSec = $TimeoutSec
-    Runs = @()
+$docs = @()
+for ($k = 0; $k -lt $exeList.Count; $k++) {
+    $docs += , ([ordered]@{
+        Label = $Label; Rules = $script:RulesVersion; Engine = $Engine; UseWindowArg = [bool]$UseWindowArg; Started = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'); Exe = $exeList[$k]; TimeoutSec = $TimeoutSec
+        Runs = @()
+    })
 }
 $srv = $null
 try {
@@ -281,21 +301,39 @@ try {
         for ($rep = 1; $rep -le $Repeat; $rep++) {
             if (-not $first) { Start-Sleep -Seconds ([math]::Max(5, $GapSec)) }
             $first = $false
-            Write-Host ("[{0}#{1}] {2}" -f $t.Name, $rep, $t.Command)
-            try { $r = Invoke-BenchTask -Task $t -Rep $rep -Srv $srv }
-            catch {
-                $r = [ordered]@{ Task = $t.Name; Rep = $rep; Status = 'fail'; Pass = $false; Reason = "runner error: $($_.Exception.Message)"; Steps = 0; TotalSec = $null; BrianSec = $null; ModelSec = 0; Retries = 0; Errors = 0; Confirms = 0; ExitCode = $null; TimedOut = $false; Done = $false; Summary = ''; OffSite = @(); LeftPage = $false; Tabs = 0; Command = $t.Command; Raw = '' }
+            for ($k = 0; $k -lt $exeList.Count; $k++) {
+                if ($k -gt 0) { Start-Sleep -Seconds ([math]::Max(5, $GapSec)) }
+                $Exe = $exeList[$k]; $rawDir = $rawDirs[$k]; $evDir = $evDirs[$k]; $outDir = $outDirs[$k]
+                $tag = if ($exeMode) { ' [' + [char](65 + $k) + ': ' + (Split-Path $Exe -Leaf) + ']' } else { '' }
+                Write-Host ("[{0}#{1}]{2} {3}" -f $t.Name, $rep, $tag, $t.Command)
+                try { $r = Invoke-BenchTask -Task $t -Rep $rep -Srv $srv }
+                catch {
+                    $r = [ordered]@{ Task = $t.Name; Rep = $rep; Status = 'fail'; Pass = $false; Reason = "runner error: $($_.Exception.Message)"; Steps = 0; TotalSec = $null; BrianSec = $null; ModelSec = 0; Retries = 0; Errors = 0; Confirms = 0; ExitCode = $null; TimedOut = $false; Done = $false; Summary = ''; OffSite = @(); LeftPage = $false; Tabs = 0; Command = $t.Command; Raw = '' }
+                }
+                $docs[$k].Runs += , $r
+                Write-Host ("    -> {0}: {1} ({2} steps, {3}s)" -f $r.Status.ToUpper(), $r.Reason, $r.Steps, (Format-Num $r.TotalSec))
+                Save-Results $docs[$k] $outDir
             }
-            $doc.Runs += , $r
-            Write-Host ("    -> {0}: {1} ({2} steps, {3}s)" -f $r.Status.ToUpper(), $r.Reason, $r.Steps, (Format-Num $r.TotalSec))
-            Save-Results $doc $outDir
         }
     }
 } finally {
     Stop-BenchServer $srv
-    if ($doc.Runs.Count -gt 0) { Save-Results $doc $outDir }
+    for ($k = 0; $k -lt $docs.Count; $k++) { if ($docs[$k].Runs.Count -gt 0) { Save-Results $docs[$k] $outDirs[$k] } }
     try { if ((Test-Path $WorkRoot) -and -not (Get-ChildItem $WorkRoot -Force)) { Remove-Item $WorkRoot -Force } } catch { }
 }
 Write-Host ''
-Write-Host (ConvertTo-ResultsMarkdown ([pscustomobject]$doc))
+if ($exeMode) {
+    Write-Host 'task / run: steps, model seconds, total seconds per build'
+    foreach ($r0 in $docs[0].Runs) {
+        $line = ('{0}#{1}:' -f $r0.Task, $r0.Rep)
+        for ($k = 0; $k -lt $docs.Count; $k++) {
+            $m = @($docs[$k].Runs | Where-Object { $_.Task -eq $r0.Task -and $_.Rep -eq $r0.Rep })[0]
+            if ($m) { $line += ('  {0}={1} steps {2}s model {3}s total {4}' -f [char](65 + $k), $m.Steps, (Format-Num $m.ModelSec), (Format-Num $m.TotalSec), $m.Status) }
+        }
+        Write-Host $line
+    }
+    for ($k = 0; $k -lt $docs.Count; $k++) { Write-Host ('{0} = {1}' -f [char](65 + $k), $exeList[$k]) }
+} else {
+    Write-Host (ConvertTo-ResultsMarkdown ([pscustomobject]$docs[0]))
+}
 Write-Host "saved $outDir"

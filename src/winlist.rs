@@ -92,7 +92,8 @@ pub fn scene() -> Scene {
     }
     let fg = root(apps::fg().0 as isize);
     let focus = wins.iter().find(|w| w.id == fg && !w.brian).map(|w| w.id).or_else(|| apps::last_external().map(|h| root(h.0 as isize)));
-    Scene { wins, mons, cursor: (p.x, p.y), focus, work, scales, installed: installed_apps() }
+    let playing = if mons.len() >= 2 { crate::playing::playing_apps() } else { Vec::new() };
+    Scene { wins, mons, cursor: (p.x, p.y), focus, work, scales, installed: installed_apps(), playing }
 }
 
 static INSTALLED: std::sync::OnceLock<std::sync::Arc<std::sync::Mutex<Vec<String>>>> = std::sync::OnceLock::new();
