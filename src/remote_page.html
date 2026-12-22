@@ -15,7 +15,8 @@ button.p{background:var(--accent);color:#fff;border-color:var(--accent)}button.d
 <div class="card" id="msg">Starting...</div>
 <div id="main" hidden>
  <div class="card"><input id="cmd" placeholder="What should Brian do?" autocomplete="off">
- <button class="p" id="send">Send</button><button class="d" id="stop">Stop</button></div>
+ <button class="p" id="send">Send</button><button class="d" id="stop">Stop</button>
+ <button id="talk">Hold to talk</button><div class="m" id="talkmsg"></div></div>
  <div class="card" id="ask" hidden><div id="askt"></div><input id="typed" placeholder="Type CONFIRM" hidden>
  <button class="p" id="allow">Allow once</button><button id="deny">Deny</button></div>
  <div class="card"><div class="m" id="say"></div><div id="log"></div></div>
@@ -23,7 +24,7 @@ button.p{background:var(--accent);color:#fff;border-color:var(--accent)}button.d
  <button class="d" id="off">Turn off remote</button></div>
 </div>
 <script>
-const $=id=>document.getElementById(id);let tok=localStorage.getItem('brian_token');let cid=0;
+const $=id=>document.getElementById(id);let tok=localStorage.getItem('brian_token');let cid=0;let timer=null;
 async function api(path,body){const o=body===undefined?{headers:{}}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)};
  if(tok)o.headers['Authorization']='Bearer '+tok;const r=await fetch(path,o);const j=await r.json().catch(()=>({}));return {s:r.status,j};}
 async function start(){
@@ -31,13 +32,36 @@ async function start(){
  if(code&&!tok){const r=await api('/api/pair',{code});history.replaceState(null,'','/');
   if(r.s==200){tok=r.j.token;localStorage.setItem('brian_token',tok);}else{$('msg').textContent=(r.j.error||'Could not pair')+'. Make a new code on the laptop.';return;}}
  if(!tok){$('msg').textContent='Scan the QR code shown in Brian on the laptop (Remote control page).';return;}
- $('msg').hidden=true;$('main').hidden=false;poll();setInterval(poll,1500);}
-async function poll(){const r=await api('/api/status');
- if(r.s==401){localStorage.removeItem('brian_token');tok=null;$('main').hidden=true;$('msg').hidden=false;$('msg').textContent='This phone was signed out. Scan a new QR code.';return;}
+ $('msg').hidden=true;$('main').hidden=false;poll();timer=setInterval(poll,1500);}
+async function poll(){let r;try{r=await api('/api/status');}catch(e){$('say').textContent='Cannot reach the laptop.';return;}
+ if(r.s==503){clearInterval(timer);timer=null;$('main').hidden=true;$('msg').hidden=false;$('msg').textContent='Remote control is off.';return;}
+ if(r.s==401){clearInterval(timer);timer=null;localStorage.removeItem('brian_token');tok=null;$('main').hidden=true;$('msg').hidden=false;$('msg').textContent='This phone was signed out. Scan a new QR code.';return;}
  const j=r.j;$('say').textContent=j.locked?'Laptop is locked.':(j.busy?'Working...':(j.say||'Ready.'));
  $('log').innerHTML='';(j.steps||[]).slice(-12).forEach(t=>{const d=document.createElement('div');d.textContent=t;$('log').appendChild(d);});
  if(j.confirm){cid=j.confirm.id;$('ask').hidden=false;$('askt').textContent='Brian asks: '+j.confirm.desc;$('typed').hidden=!j.confirm.irreversible;}else{$('ask').hidden=true;}}
 $('send').onclick=async()=>{const t=$('cmd').value.trim();if(!t)return;const r=await api('/api/command',{text:t});if(r.s==200){$('cmd').value='';}else{$('say').textContent=r.j.error||'Not sent';}poll();};
+// hold to talk: record, make a 16 kHz mono WAV here in the page, send it to Brian's own speech service
+let rec=null;
+function wavOf(chunks,rate){let n=0;chunks.forEach(c=>n+=c.length);const all=new Float32Array(n);let o=0;chunks.forEach(c=>{all.set(c,o);o+=c.length;});
+ const ratio=rate/16000;const len=Math.floor(all.length/ratio);const pcm=new Int16Array(len);
+ for(let i=0;i<len;i++){const a=Math.floor(i*ratio),b=Math.max(a+1,Math.floor((i+1)*ratio));let s=0;for(let k=a;k<b&&k<all.length;k++)s+=all[k];s/=(b-a);s=Math.max(-1,Math.min(1,s));pcm[i]=s<0?s*32768:s*32767;}
+ const buf=new ArrayBuffer(44+len*2),v=new DataView(buf);const w=(p,t)=>{for(let i=0;i<t.length;i++)v.setUint8(p+i,t.charCodeAt(i));};
+ w(0,'RIFF');v.setUint32(4,36+len*2,true);w(8,'WAVEfmt ');v.setUint32(16,16,true);v.setUint16(20,1,true);v.setUint16(22,1,true);v.setUint32(24,16000,true);v.setUint32(28,32000,true);v.setUint16(32,2,true);v.setUint16(34,16,true);w(36,'data');v.setUint32(40,len*2,true);
+ new Int16Array(buf,44,len).set(pcm);return buf;}
+async function talkStart(e){e.preventDefault();if(rec)return;
+ try{const st=await navigator.mediaDevices.getUserMedia({audio:true});const ctx=new (window.AudioContext||window.webkitAudioContext)();
+  const src=ctx.createMediaStreamSource(st);const pr=ctx.createScriptProcessor(4096,1,1);const chunks=[];
+  pr.onaudioprocess=ev=>{chunks.push(new Float32Array(ev.inputBuffer.getChannelData(0)));};src.connect(pr);pr.connect(ctx.destination);
+  rec={st,ctx,pr,src,chunks,t:setTimeout(()=>talkStop(),30000)};$('talk').textContent='Listening... release to send';
+ }catch(err){$('talkmsg').textContent='The microphone is blocked here. Use the microphone on your keyboard instead.';}}
+async function talkStop(){if(!rec)return;const r0=rec;rec=null;clearTimeout(r0.t);const rate=r0.ctx.sampleRate;
+ r0.pr.disconnect();r0.src.disconnect();r0.st.getTracks().forEach(t=>t.stop());r0.ctx.close();$('talk').textContent='Hold to talk';
+ const buf=wavOf(r0.chunks,rate);$('talkmsg').textContent='Sending...';
+ const o={method:'POST',headers:{'Content-Type':'audio/wav','Authorization':'Bearer '+tok},body:buf};
+ try{const r=await fetch('/api/voice',o);const j=await r.json().catch(()=>({}));
+  $('talkmsg').textContent=r.status==200?('Heard: '+(j.heard||'')):(j.error||'Not sent');}catch(e){$('talkmsg').textContent='Not sent.';}poll();}
+const tb=$('talk');tb.addEventListener('pointerdown',talkStart);['pointerup','pointercancel','pointerleave'].forEach(n=>tb.addEventListener(n,talkStop));
+tb.addEventListener('contextmenu',e=>e.preventDefault());
 $('stop').onclick=async()=>{await api('/api/stop',{});poll();};
 $('allow').onclick=async()=>{const r=await api('/api/answer',{id:cid,allow:true,typed:$('typed').value});if(r.s!=200)$('say').textContent=r.j.error||'';$('typed').value='';poll();};
 $('deny').onclick=async()=>{await api('/api/answer',{id:cid,allow:false});poll();};

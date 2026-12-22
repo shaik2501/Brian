@@ -22,7 +22,7 @@ pub enum AgentEvent {
     Log(String),
     Action { step: u32, desc: String, ok: bool, ms: u128 },
     ModelLatency { step: u32, ms: u128 },
-    NeedsConfirm { id: u64, desc: String, remember: Option<String> },
+    NeedsConfirm { id: u64, desc: String, remember: Option<String>, kind: String },
     /// The question timed out and counts as denied; the card must go away.
     ConfirmTimedOut(u64),
     Done { summary: String, steps: u32, total_ms: u128 },
@@ -375,6 +375,7 @@ impl AgentHandle {
                             engine: eng.into(),
                             tokens: crate::usage::tokens_today().saturating_sub(JOB_TOKENS0.load(Ordering::SeqCst)),
                             actions: crate::history::summarize_actions(&steps),
+                            device: crate::history::clean(&crate::remote::take_job_device().unwrap_or_default(), 60),
                         });
                         self.shared.memory.finish_job(
                             crate::memory::JobFinished { command: cmd, outcome, result: summary.clone(), place, secs: (*total_ms / 1000) as u32, notes: Vec::new(), steps, howto_used },
@@ -1074,7 +1075,7 @@ fn ask_yes_no(sh: &Shared, em: &Emitter, text: &str) -> Option<bool> {
 fn ask_card(sh: &Shared, em: &Emitter, text: &str, remember: Option<String>) -> keyflow::Answer {
     let id = sh.next_id.fetch_add(1, Ordering::SeqCst);
     em.send(AgentEvent::Status("Waiting for confirmation".into()));
-    em.send(AgentEvent::NeedsConfirm { id, desc: text.to_string(), remember });
+    em.send(AgentEvent::NeedsConfirm { id, desc: text.to_string(), remember, kind: String::new() });
     let asked_at = Instant::now();
     let answer = loop {
         let given = {
@@ -1998,6 +1999,9 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
         em.send(AgentEvent::Error("Brian could not turn your voice into text on this computer, and local mode does not send it to Google. Try again or type the command.".into()));
         return Ok(());
     }
+    // a job from the phone (see remote.rs): always asks about risks, saves nothing to memory
+    crate::remote::begin_job();
+    let phone_job = crate::remote::job_active();
     // which window the task works in: decided now, kept for the whole task
     let user_cmd = match &cmd {
         Command::Text(t) => t.clone(),
@@ -2009,7 +2013,8 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
     if !user_cmd.trim().is_empty() {
         // memory commands ("remember...", "forget...", "what do you know about...") are answered here, no model call
         let uc = crate::memory::UserCommand::from_user_text(&user_cmd);
-        match sh.memory.handle(&uc, &crate::memory::Now::system()) {
+        let mem_reply = if phone_job { crate::memory::Reply::NotMemory } else { sh.memory.handle(&uc, &crate::memory::Now::system()) };
+        match mem_reply {
             crate::memory::Reply::Say(t) | crate::memory::Reply::Ask(t) => {
                 sh.mem_skip.store(true, Ordering::SeqCst);
                 em.send(AgentEvent::Done { summary: t, steps: 0, total_ms: t0.elapsed().as_millis() });
@@ -2018,7 +2023,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
             crate::memory::Reply::NotMemory => {}
         }
         // "add a rule: never open WhatsApp": a card first; nothing is added without the user's yes
-        if let Some((effect, what, target)) = crate::rules::voice_add(&user_cmd) {
+        if let Some((effect, what, target)) = crate::rules::voice_add(&user_cmd).filter(|_| !phone_job) {
             let rule = crate::rules::Rule { id: 0, enabled: true, effect, what, target: target.clone() };
             sh.mem_skip.store(true, Ordering::SeqCst);
             let summary = match ask_yes_no(sh, em, &format!("New rule: {}? Allow adds it, Deny cancels. (Removing a rule is only possible in Settings.)", rule.text())) {
@@ -2879,7 +2884,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                                 };
                                 // plain words for the card, the spoken question and the list; the raw form is for Details only
                                 em.log(format!("Asked: {desc} - {} [{}]", risk.reason, place.as_deref().unwrap_or("unknown place")));
-                                em.send(AgentEvent::NeedsConfirm { id, desc: format!("{note}{qtext}"), remember: rem });
+                                em.send(AgentEvent::NeedsConfirm { id, desc: format!("{note}{qtext}"), remember: rem, kind: risk.category.to_string() });
                                 let asked_at = Instant::now();
                                 let answer = loop {
                                     let given = {

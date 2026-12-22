@@ -92,7 +92,12 @@ pub fn line(msg: &str) {
         Some(p) => p,
         None => return,
     };
-    write_line(&path, &format!("{} [{}] {}", stamp(), std::process::id(), msg.replace(['\r', '\n'], " ")), MAX_BYTES);
+    write_line(&path, &line_text(msg), MAX_BYTES);
+}
+
+/// The text written to brian.log: secrets removed, one line.
+pub fn line_text(msg: &str) -> String {
+    format!("{} [{}] {}", stamp(), std::process::id(), crate::memory::secrets::redact(&msg.replace(['\r', '\n'], " ")))
 }
 
 pub fn write_line(path: &std::path::Path, text: &str, max: u64) {
@@ -157,6 +162,13 @@ pub fn install_panic_hook() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn brian_log_lines_are_redacted_too() {
+        let t = super::line_text("log in with password hunter2 then open mail");
+        assert!(!t.contains("hunter2"), "{t}");
+        assert!(t.contains("open mail"));
+    }
+
     use super::*;
 
     #[test]

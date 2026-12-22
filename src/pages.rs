@@ -431,6 +431,9 @@ pub fn activity_page(ui: &mut Ui, all: &[Entry], st: &mut HistUi, tz_min: i32) -
                     ui.label(RichText::new(&e.command).size(14.5).strong());
                     ui.label(RichText::new(&e.outcome).size(13.0).color(outcome_color(&e.outcome)));
                 });
+                if !e.device.is_empty() {
+                    label_muted(ui, &format!("From the phone \"{}\"", e.device));
+                }
                 label_muted(ui, &format!("{}  -  {}{}  -  {}, {} s  -  {}, {}", crate::history::when(e.ts, tz_min), e.app, if e.window.is_empty() { String::new() } else { format!(" ({})", crate::view::clip(&e.window, 40)) }, plural(e.steps as u64, "step"), e.secs, e.engine, plural(e.tokens, "token")));
                 for a in &e.actions {
                     ui.add(egui::Label::new(RichText::new(format!("- {a}")).size(13.5)).wrap());
@@ -523,6 +526,7 @@ pub enum RemoteAct {
     Toggle(bool),
     NewCode,
     Remove(u64),
+    Rename(u64, String),
     Stop,
     TurnOff,
 }
@@ -624,10 +628,28 @@ pub fn remote_page(ui: &mut Ui, v: &RemoteView) -> Option<RemoteAct> {
             }
             for (id, name, paired, last, online) in &v.devices {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(if *online { "\u{25CF}" } else { "\u{25CB}" }).color(if *online { SUCCESS() } else { MUTED() }));
+                    // a painted circle (a font glyph can draw as an empty box)
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                    if *online {
+                        ui.painter().circle_filled(rect.center(), 5.0, SUCCESS());
+                    } else {
+                        ui.painter().circle_stroke(rect.center(), 4.5, egui::Stroke::new(1.5, MUTED()));
+                    }
                     ui.label(RichText::new(name).strong());
                     if *online {
                         label_muted(ui, "Online now");
+                    }
+                });
+                ui.horizontal(|ui| {
+                    let key = egui::Id::new(("remote-rename", *id));
+                    let mut text = ui.data_mut(|d| d.get_temp::<String>(key)).unwrap_or_else(|| name.clone());
+                    ui.add(egui::TextEdit::singleline(&mut text).desired_width(180.0).char_limit(40));
+                    let changed = text.trim() != name && !text.trim().is_empty();
+                    if button(ui, "Rename", Btn::Quiet, None, changed, None).clicked() {
+                        act = Some(RemoteAct::Rename(*id, text.trim().to_string()));
+                        ui.data_mut(|d| d.remove::<String>(key));
+                    } else {
+                        ui.data_mut(|d| d.insert_temp(key, text));
                     }
                 });
                 label_muted(ui, &format!("Paired {paired}. Last used {last}."));

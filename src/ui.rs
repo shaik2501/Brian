@@ -184,6 +184,8 @@ struct BrianApp {
     page: crate::pages::Page,
     theme_applied: String,
     hist: Vec<crate::history::Entry>,
+    /// the kind of risk behind the open card ("" = unknown, which counts as irreversible)
+    confirm_kind: String,
     hist_at: Option<Instant>,
     hist_ui: crate::pages::HistUi,
     usage_limits: (u32, u32),
@@ -290,6 +292,7 @@ impl BrianApp {
             page: crate::pages::Page::Home,
             theme_applied: String::new(),
             hist: Vec::new(),
+            confirm_kind: String::new(),
             hist_at: None,
             hist_ui: crate::pages::HistUi::default(),
             usage_limits: (0, 0),
@@ -1119,16 +1122,15 @@ impl BrianApp {
         match crate::pages::remote_page(ui, &v) {
             Some(crate::pages::RemoteAct::Toggle(true)) => {
                 let port = self.settings.read().unwrap().remote_port;
-                match crate::remote::start(port) {
-                    Ok(()) => {
-                        crate::remote::with(|s| s.core.new_code(Instant::now()));
-                    }
-                    Err(e) => crate::remote::with(|s| s.error = Some(e)),
-                }
+                crate::remote::start_in_background(port);
             }
             Some(crate::pages::RemoteAct::Toggle(false)) | Some(crate::pages::RemoteAct::TurnOff) => crate::remote::stop(),
             Some(crate::pages::RemoteAct::NewCode) => {
                 crate::remote::with(|s| s.core.new_code(Instant::now()));
+            }
+            Some(crate::pages::RemoteAct::Rename(id, name)) => {
+                crate::remote::with(|s| s.core.rename(id, &name));
+                crate::remote::save_devices();
             }
             Some(crate::pages::RemoteAct::Remove(id)) => {
                 crate::remote::with(|s| s.core.remove(id));
@@ -1145,7 +1147,12 @@ impl BrianApp {
             return;
         }
         let steps: Vec<String> = self.log.iter().rev().filter(|r| matches!(r.kind, Kind::Action(_) | Kind::Done | Kind::Error)).take(12).map(|r| view::clip(&r.text, 120)).collect::<Vec<_>>().into_iter().rev().collect();
-        let confirm = self.confirm.as_ref().map(|(id, d, _)| (*id, view::clip(d, 200)));
+        if !self.busy {
+            crate::remote::end_job();
+        }
+        // the phone sees and answers only cards from jobs it started itself
+        let phone_job = crate::remote::job_active();
+        let confirm = self.confirm.as_ref().filter(|_| phone_job).map(|(id, d, _)| (*id, view::clip(d, 200), crate::remote::needs_typed_confirm(&self.confirm_kind)));
         let (busy, locked) = (self.busy, crate::remote::session_locked());
         let events = crate::remote::with(|s| {
             s.live.busy = busy;
@@ -1161,18 +1168,26 @@ impl BrianApp {
             match ev {
                 crate::remote::RemoteEvent::Command { text, device } => {
                     if self.busy || crate::remote::session_locked() {
+                        crate::remote::with(|s| s.live.reserved = false);
                         continue;
                     }
                     crate::runlog::line(&format!("remote command from {device}"));
                     self.show_text(BoxKind::Progress, &format!("Remote command from {device}: {}", view::clip(&text, 80)), false);
                     self.push_log(Kind::Action(true), format!("Remote command from {device}: {}", view::clip(&text, 80)), 0.0, 0.0);
+                    let device_name = device.clone();
                     crate::remote::with(|s| s.live.remote_job = Some(device));
                     self.new_task();
+                    crate::remote::set_pending(&device_name);
                     self.agent.run(Command::Text(text));
+                    self.busy = true;
+                    crate::remote::with(|s| {
+                        s.live.busy = true;
+                        s.live.reserved = false;
+                    });
                 }
                 crate::remote::RemoteEvent::Stop => self.stop_task(),
                 crate::remote::RemoteEvent::Answer { id, allow } => {
-                    if self.confirm.as_ref().is_some_and(|(cid, _, _)| *cid == id) {
+                    if crate::remote::job_active() && self.confirm.as_ref().is_some_and(|(cid, _, _)| *cid == id) {
                         self.answer_permission(id, allow, false);
                     }
                 }
@@ -1315,7 +1330,8 @@ impl BrianApp {
                     }
                 }
                 AgentEvent::ModelLatency { step, ms } => self.push_log(Kind::Latency, format!("Model step {step}: {ms} ms"), now, delay),
-                AgentEvent::NeedsConfirm { id, desc, remember } => {
+                AgentEvent::NeedsConfirm { id, desc, remember, kind } => {
+                    self.confirm_kind = kind;
                     let q = crate::answer::permission_question(&desc, remember.as_deref(), false);
                     self.confirm = Some((id, desc.clone(), remember));
                     self.perm_note = None;
@@ -2485,7 +2501,7 @@ fn preview_pages(dir: &str, outputs: &mut Vec<String>) -> anyhow::Result<()> {
     let hint = String::new();
     let voices = tts::voices_from_names(&tts::SPEAKER_NAMES.iter().map(|s| s.to_string()).collect::<Vec<_>>());
     let now = 1_766_400_000i64;
-    let ent = |i: i64, cmd: &str, out: &str, acts: &[&str]| crate::history::Entry { id: i as u64, ts: now - i * 3600, command: cmd.into(), app: "chrome.exe".into(), window: "Lofi mix - YouTube".into(), outcome: out.into(), steps: 4, secs: 14, engine: "Gemini".into(), tokens: 5200, actions: acts.iter().map(|s| s.to_string()).collect() };
+    let ent = |i: i64, cmd: &str, out: &str, acts: &[&str]| crate::history::Entry { id: i as u64, ts: now - i * 3600, command: cmd.into(), app: "chrome.exe".into(), window: "Lofi mix - YouTube".into(), outcome: out.into(), steps: 4, secs: 14, engine: "Gemini".into(), tokens: 5200, device: if i == 2 { "Pixel 8".into() } else { String::new() }, actions: acts.iter().map(|s| s.to_string()).collect() };
     let hist = vec![
         ent(1, "play some lofi on YouTube", "Done", &["Opened Chrome", "Typed 'lofi'", "Pressed Enter"]),
         ent(2, "move my three newest PDFs to Documents", "Done", &["Files: moved 3 files to Documents"]),

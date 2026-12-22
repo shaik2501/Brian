@@ -186,6 +186,14 @@ pub enum Decision {
 }
 
 pub fn decide(mode: PermMode, list: &[Allowed], risk: &Risk, place: Option<&str>) -> Decision {
+    decide_for(mode, list, risk, place, crate::remote::job_active())
+}
+
+/// A job started from the phone always asks about a risky action: never bypass, never a remembered yes.
+pub fn decide_for(mode: PermMode, list: &[Allowed], risk: &Risk, place: Option<&str>, phone_job: bool) -> Decision {
+    if phone_job {
+        return Decision::Ask { remember: None };
+    }
     match mode {
         PermMode::Bypass => Decision::AllowBypass,
         PermMode::Ask => Decision::Ask { remember: None },

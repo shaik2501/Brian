@@ -18,6 +18,9 @@ pub struct Entry {
     pub engine: String,
     pub tokens: u64,
     pub actions: Vec<String>,
+    /// the paired phone that gave the command (empty = given at this computer)
+    #[serde(default)]
+    pub device: String,
 }
 
 pub fn clean(s: &str, max: usize) -> String {
@@ -130,7 +133,7 @@ mod tests {
     use super::*;
 
     fn e(id: u64, cmd: &str, out: &str) -> Entry {
-        Entry { id, ts: 1_766_400_000 + id as i64, command: cmd.into(), app: "chrome.exe".into(), window: "Lofi - YouTube".into(), outcome: out.into(), steps: 3, secs: 12, engine: "Gemini".into(), tokens: 4200, actions: vec!["Opened Chrome".into(), "Typed 'lofi'".into(), "Pressed Enter".into()] }
+        Entry { id, ts: 1_766_400_000 + id as i64, command: cmd.into(), app: "chrome.exe".into(), window: "Lofi - YouTube".into(), outcome: out.into(), steps: 3, secs: 12, engine: "Gemini".into(), tokens: 4200, device: String::new(), actions: vec!["Opened Chrome".into(), "Typed 'lofi'".into(), "Pressed Enter".into()] }
     }
 
     #[test]
