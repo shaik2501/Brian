@@ -29,7 +29,7 @@ fn name_of(el: &IUIAutomationElement) -> String {
     unsafe { el.CurrentName().map(|b| String::from_utf16_lossy(&b)).unwrap_or_default() }
 }
 
-fn control_type_name(id: i32) -> String {
+pub fn control_type_name(id: i32) -> String {
     match id {
         50000 => "Button", 50002 => "CheckBox", 50003 => "ComboBox", 50004 => "Edit", 50005 => "Hyperlink",
         50006 => "Image", 50007 => "ListItem", 50008 => "List", 50009 => "Menu", 50010 => "MenuBar",

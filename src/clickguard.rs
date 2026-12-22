@@ -187,3 +187,26 @@ mod label_tests {
         assert_eq!(label_match(&["Save", "Save"], "Save button"), None, "two with the same name: not guessed");
     }
 }
+
+/// UIA reported a new state for the pressed control (a toggle that now differs from before, or a selected item):
+/// that is an effect, whatever the picture shows. `before` = the toggle state before the press.
+pub fn state_effect(result: &str, before: Option<bool>) -> bool {
+    if let Some(i) = result.find("toggle=") {
+        let now = &result[i + 7..];
+        let new = if now.starts_with("On") { Some(true) } else if now.starts_with("Off") { Some(false) } else { None };
+        return new.is_some() && new != before;
+    }
+    result.contains("IsSelected=True") || result.contains("IsSelected=true")
+}
+
+#[cfg(test)]
+mod state_tests {
+    use super::state_effect;
+    #[test]
+    fn a_new_uia_state_is_an_effect() {
+        assert!(state_effect("click via UIA: Invoke [CheckBox] 'Newsletter' (state now: toggle=On)", Some(false)));
+        assert!(!state_effect("click via UIA: Invoke [CheckBox] 'Newsletter' (state now: toggle=On)", Some(true)));
+        assert!(state_effect("click via UIA: Select [ListItem] 'Maps' (state now: IsSelected=true)", None));
+        assert!(!state_effect("click via UIA: Invoke [Button] 'Save'", None));
+    }
+}

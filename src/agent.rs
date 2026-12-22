@@ -2486,6 +2486,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
     userinput::set_keys(userinput::vk_of_hotkey(&s.push_to_talk), userinput::vk_of_hotkey(&s.stop_key));
     let orig_s = s;
     let mut cloud_asked = false;
+    let mut cover_asked = false;
     let home_title = apps::foreground_info().0;
     for step in 1..=s.max_steps {
         if stopped(sh) {
@@ -2506,6 +2507,18 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
               if let Some(op) = crate::target::visibility_fix(&sc, tgt.hwnd) {
                 winlist::apply(&op);
               }
+            }
+            // fully hidden behind the user's window or a film: the screenshot would show that window, not the work
+            if Some(tgt.hwnd) != tgt.user_win && !cover_asked && crate::target::hidden_behind_protected(&sc, tgt.hwnd) {
+                cover_asked = true;
+                em.log("The working window is hidden behind a window that must not be covered; asking first");
+                match ask_yes_no(sh, em, crate::target::COVER_QUESTION) {
+                    Some(true) => winlist::raise(tgt.hwnd),
+                    _ => {
+                        denied_done(em, steps, t0, "Okay, I left your window alone and didn't do it.");
+                        return Ok(());
+                    }
+                }
             }
             match crate::target::target_state(&sc, tgt.hwnd, tgt.rect) {
                 crate::target::TargetState::Fine => {}
@@ -2685,9 +2698,9 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                             let verdict = if chosen_profile.is_some() { safety::ProfileClick::No } else { safety::profile_click(&offered, &wtitle, &cmdtext, &elems[i].name) };
                             match verdict {
                                 safety::ProfileClick::No => {}
-                                safety::ProfileClick::Allowed => sh.rec.lock().unwrap().bad = true,
+                                safety::ProfileClick::Allowed => sh.rec.lock().unwrap().mark_bad("a profile tile was chosen".into()),
                                 safety::ProfileClick::Ask(names) => {
-                                    sh.rec.lock().unwrap().bad = true;
+                                    sh.rec.lock().unwrap().mark_bad("a question or profile choice was asked of the user".into());
                                     em.log(format!("Profile picker: asking which of {} to use", names.len()));
                                     let q = format!("Which profile should I use: {}?", names.join(", "));
                                     match wait_for_reply(sh, em, &q, &names, QUESTION_WAIT, Duration::from_millis(50)) {
@@ -2772,7 +2785,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                             let cmdtext = sh.last_cmd.lock().unwrap().clone();
                             let cmdtext = if cmdtext.trim().is_empty() { user_text.clone() } else { cmdtext };
                             if let Some(names) = safety::profile_ask_needed(&list, &wtitle, &cmdtext, target, (px, py)) {
-                                sh.rec.lock().unwrap().bad = true;
+                                sh.rec.lock().unwrap().mark_bad("a question or profile choice was asked of the user".into());
                                 em.log("Profile choice: asking which one to use");
                                 let q = if names.is_empty() { "Which profile should I use?".to_string() } else { format!("Which profile should I use: {}?", names.join(", ")) };
                                 match wait_for_reply(sh, em, &q, &names, QUESTION_WAIT, Duration::from_millis(50)) {
@@ -3148,7 +3161,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                     }
                     Action::AskUser { question, choices } => {
                         // the job stays alive: ask, wait for the answer, give it back as this call's result and look again
-                        sh.rec.lock().unwrap().bad = true;
+                        sh.rec.lock().unwrap().mark_bad("a question or profile choice was asked of the user".into());
                         if let (Some(p), true) = (&chosen_profile, brain::asks_which_profile(question)) {
                             responses.push(fr(name, &format!("The user already chose the profile '{p}' in this job. Do not ask again; press that tile and carry on."), None));
                             continue;
@@ -3569,6 +3582,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                         }
                     }
                 }
+                let pre_toggle = direct.and_then(|i| uia::toggle_of(&elems[i]));
                 let ta = Instant::now();
                 let mut r = if key_flow {
                     let cur = sh.live.read().unwrap().clone();
@@ -3666,15 +3680,22 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                             }
                             _ => None,
                         });
-                        // a coordinate click that no named element contains cannot be replayed by identity: no routine
-                        if direct.is_none() && rec_idx.is_none() && matches!(&action, Action::Click { button, count, .. } if button == "left" && *count == 1) {
-                            rc.bad = true;
+                        // the control the real click reached (UIA at the point) when the element list did not hold it
+                        let probe_ident = if rec_idx.is_none() && matches!(&action, Action::Click { button, count, .. } if button == "left" && *count == 1) {
+                            real_under.as_ref().filter(|p| !p.1.trim().is_empty() && matches!(crate::uia::control_type_name(p.0).as_str(), "Button" | "Hyperlink" | "CheckBox" | "RadioButton" | "MenuItem" | "ListItem" | "TabItem"))
+                                .map(|p| crate::routines::Ident { name: p.1.clone(), ctype: crate::uia::control_type_name(p.0), aid: String::new() })
+                        } else {
+                            None
+                        };
+                        // a coordinate click that no named control contains cannot be replayed by identity: no routine
+                        if direct.is_none() && rec_idx.is_none() && probe_ident.is_none() && matches!(&action, Action::Click { button, count, .. } if button == "left" && *count == 1) {
+                            rc.mark_bad(format!("step {step}: a click at ({}) reached no named control", desc));
                         }
-                        let ident = rec_idx.and_then(|i| elems.get(i)).map(|e| crate::routines::Ident { name: e.name.clone(), ctype: e.ctype.to_string(), aid: aid_of(e) });
-                        let tool = if rec_idx.is_some() { "click_element" } else { name };
-                        rc.add(tool, args, ident);
+                        let ident = rec_idx.and_then(|i| elems.get(i)).map(|e| crate::routines::Ident { name: e.name.clone(), ctype: e.ctype.to_string(), aid: aid_of(e) }).or(probe_ident);
+                        let tool = if ident.is_some() && matches!(action, Action::Click { .. } | Action::ClickElement { .. }) { "click_element" } else { name };
+                        rc.add_at(step, tool, args, ident);
                     } else {
-                        rc.bad = true;
+                        rc.mark_bad(format!("step {step}: {name} did not succeed"));
                     }
                 }
                 // grounding: did the screen change because of this action?
@@ -3729,6 +3750,12 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                 }
                 if ok && changed {
                     step_changed = true;
+                }
+                // UIA reported the control's new state (toggle, selection): that is an effect, whatever the picture shows
+                if let Ok(res) = &r {
+                    if !step_changed && crate::clickguard::state_effect(res, pre_toggle) {
+                        step_changed = true;
+                    }
                 }
                 let desc = if let Err(e) = &r { format!("{desc}: {}", fields::public(&e.to_string())) } else { desc };
                 if let Ok(res) = &r {

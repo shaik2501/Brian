@@ -56,9 +56,28 @@ pub fn replayable(tool: &str) -> bool {
 pub struct Recorder {
     pub steps: Vec<Step>,
     pub bad: bool,
+    /// the first reason a step cannot be replayed (for the log)
+    pub why: Option<String>,
 }
 
 impl Recorder {
+    /// The job cannot become a routine; the first reason is kept.
+    pub fn mark_bad(&mut self, why: String) {
+        self.bad = true;
+        if self.why.is_none() {
+            self.why = Some(why);
+        }
+    }
+
+    /// Like `add`, naming the step in the reason when it refuses.
+    pub fn add_at(&mut self, step: u32, tool: &str, args: &Value, ident: Option<Ident>) {
+        let was = self.bad;
+        self.add(tool, args, ident);
+        if self.bad && !was && self.why.is_none() {
+            self.why = Some(format!("step {step}: {tool} cannot be replayed (not a replayable tool, no recorded element, too many steps, or typed text that looks like a secret)"));
+        }
+    }
+
     pub fn add(&mut self, tool: &str, args: &Value, ident: Option<Ident>) {
         if self.bad {
             return;
@@ -159,21 +178,21 @@ pub fn save_to(p: &std::path::Path, v: &[Routine]) {
 
 /// A job succeeded: keep its steps (a replayed one counts as a success of the routine it used).
 /// Why a finished job leaves no routine (None = it will be saved). One line goes to the log so a missing routine is never a mystery.
-pub fn skip_reason(command: &str, rec: &Recorder, routines_on: bool, replayed: bool) -> Option<&'static str> {
+pub fn skip_reason(command: &str, rec: &Recorder, routines_on: bool, replayed: bool) -> Option<String> {
     if !routines_on {
-        return Some("routines are turned off");
+        return Some("routines are turned off".into());
     }
     if key_of(command).is_empty() {
-        return Some("the command has no usable words");
+        return Some("the command has no usable words".into());
     }
     if replayed {
         return None;
     }
     if rec.bad {
-        return Some("a step cannot be replayed safely (a click that matched no named control, an unreplayable tool, a secret, a failed step, or a question to the user)");
+        return Some(rec.why.clone().unwrap_or_else(|| "a step cannot be replayed safely (question to the user, profile choice, failed step or secret)".into()));
     }
     if rec.steps.is_empty() {
-        return Some("the job did no replayable step");
+        return Some("the job did no replayable step".into());
     }
     None
 }
@@ -352,5 +371,31 @@ mod skip_tests {
         assert!(skip_reason("click archive later", &rec, false, false).is_some());
         rec.bad = true;
         assert!(skip_reason("click archive later", &rec, true, false).unwrap().contains("cannot be replayed"));
+    }
+}
+
+#[cfg(test)]
+mod archive_click_tests {
+    use super::*;
+    #[test]
+    fn a_coordinate_click_on_archive_later_ends_as_a_saved_routine_that_replays() {
+        // the click was by coordinates (label "Archive later button"); UIA at the point said Button 'Archive later'
+        let mut rec = Recorder::default();
+        let ident = Ident { name: "Archive later".into(), ctype: "Button".into(), aid: String::new() };
+        rec.add_at(1, "click_element", &json!({"x": 222, "y": 315, "target": "Archive later button"}), Some(ident));
+        let cmd = "In Chrome on the practice page, click the Archive later button.";
+        assert_eq!(skip_reason(cmd, &rec, true, false), None);
+        let mut all = Vec::new();
+        record_success(&mut all, cmd, &rec, false, 1000);
+        assert_eq!(all.len(), 1);
+        let offers: Vec<Offer> = vec![(1, "Button".into(), "Archive".into(), String::new()), (2, "Button".into(), "Archive later".into(), String::new())];
+        assert_eq!(plan(&all[0].steps, 0, &offers), Next::Call("click_element".into(), json!({"id": 2})));
+    }
+
+    #[test]
+    fn the_reason_names_the_step() {
+        let mut rec = Recorder::default();
+        rec.mark_bad("step 3: a click at (1,2) reached no named control".into());
+        assert!(skip_reason("open a thing", &rec, true, false).unwrap().starts_with("step 3:"));
     }
 }

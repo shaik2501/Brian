@@ -418,6 +418,11 @@ pub fn place_job(scene: &Scene, job: Job, target_app: &str, existing: Option<&Wi
             let Some(mr) = user_mon.map(|i| scene.mons[i]) else { return Place::AskCover(COVER_QUESTION.into()) };
             let left_room = user.rect.0 - mr.0;
             let right_room = mr.2 - user.rect.2;
+            // a full-screen or playing window behind the user's small one is covered by anything opened here: ask at once
+            let behind = prot.iter().filter(|id| **id != user.id).filter_map(|id| scene.find(*id)).any(|w| scene.monitor_of(w) == user_mon);
+            if behind && !tab_in_user_browser && existing.map_or(true, |e| overlaps(e.rect, user.rect) || prot.iter().filter_map(|id| scene.find(*id)).any(|p| p.id != user.id && overlaps(p.rect, e.rect))) {
+                return Place::AskCover(COVER_QUESTION.into());
+            }
             if tab_in_user_browser || existing.map_or(true, |e| overlaps(e.rect, user.rect)) {
                 if right_room >= MIN_ROOM {
                     return Place::Beside { app: target_app.to_string(), left: user.rect.2, right: mr.2 };
@@ -1106,6 +1111,21 @@ pub fn visibility_fix(scene: &Scene, id: isize) -> Option<Op> {
         return None;
     }
     Some(Op::Raise(id))
+}
+
+/// The working window is hidden behind a window Brian must not cover or move (the user's own window, a film): its
+/// screenshot would show that window, not the work. The cover question comes first; raising is only for a free window.
+pub fn hidden_behind_protected(scene: &Scene, id: isize) -> bool {
+    let Some(w) = scene.find(id) else { return false };
+    if w.minimized {
+        return false;
+    }
+    let c = ((w.rect.0 + w.rect.2) / 2, (w.rect.1 + w.rect.3) / 2);
+    let Some(top) = scene.top_at(c) else { return false };
+    if top.id == id || top.shell || top.brian || top.overlay {
+        return false;
+    }
+    protected(scene).iter().filter_map(|p| scene.find(*p)).any(|p| p.id != id && overlaps(p.rect, w.rect))
 }
 
 /// A window's size after moving between monitors of different scale, kept inside the work area.
@@ -1927,5 +1947,38 @@ mod fullscreen_behind_popup_tests {
         let ord = mk(3, "Doc", (0, 0, 1920, 1040), true, 1);
         let s2 = Scene { wins: vec![mk(1, "Pop-up", (698, 20, 1222, 384), false, 0), ord], ..s };
         assert!(!protected(&s2).contains(&3));
+    }
+}
+
+#[cfg(test)]
+mod one_screen_film_tests {
+    use super::*;
+    #[test]
+    fn a_small_active_window_in_front_of_a_full_screen_film_asks_at_once() {
+        let mk = |id: isize, exe: &str, title: &str, rect: Rect, maximized: bool, z: usize| Win { id, title: title.into(), exe: format!("C:\\Apps\\{exe}.exe"), rect, brian: false, overlay: false, shell: false, minimized: false, maximized, z, last_used: 100 - z as u64 };
+        let s = Scene { mons: vec![(0, 0, 1920, 1080)], work: vec![(0, 0, 1920, 1040)], scales: vec![100], installed: vec![], playing: vec![], hosted: vec![], cursor: (900, 500), focus: Some(1), wins: vec![mk(1, "powershell", "PRACTICE small window", (700, 350, 1120, 610), false, 0), mk(2, "chrome", "PRACTICE film", (0, 0, 1920, 1080), true, 1)] };
+        assert!(matches!(place_job(&s, Job::Separate, "calculator", None, false, true), Place::AskCover(_)));
+        // without the film there is room beside the small window
+        let s2 = Scene { wins: vec![s.wins[0].clone()], ..s };
+        assert!(matches!(place_job(&s2, Job::Separate, "calculator", None, false, true), Place::Beside { .. }));
+    }
+}
+
+#[cfg(test)]
+mod hidden_work_window_tests {
+    use super::*;
+    #[test]
+    fn a_work_window_hidden_behind_the_users_window_needs_the_cover_question() {
+        let mk = |id: isize, title: &str, rect: Rect, z: usize| Win { id, title: title.into(), exe: "C:\\Apps\\app.exe".into(), rect, brian: false, overlay: false, shell: false, minimized: false, maximized: false, z, last_used: 100 - z as u64 };
+        let user = mk(1, "Claude", (0, 0, 1920, 1040), 0);
+        let work = mk(2, "PRACTICE page", (300, 200, 1000, 700), 1);
+        let s = Scene { mons: vec![(0, 0, 1920, 1080)], work: vec![(0, 0, 1920, 1040)], scales: vec![100], installed: vec![], playing: vec![], hosted: vec![], cursor: (900, 500), focus: Some(1), wins: vec![user.clone(), work.clone()] };
+        assert!(hidden_behind_protected(&s, 2));
+        assert_eq!(visibility_fix(&s, 2), None, "never raised over the user's window");
+        // behind an ordinary window that is not protected: raised, no question
+        let other = mk(3, "Notes", (0, 0, 1920, 1040), 0);
+        let tiny = mk(9, "Tiny", (1700, 1000, 1800, 1030), 2);
+        let s2 = Scene { focus: Some(9), wins: vec![other, work, tiny], ..s };
+        assert!(!hidden_behind_protected(&s2, 2));
     }
 }
