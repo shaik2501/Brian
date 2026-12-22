@@ -1161,3 +1161,40 @@ pub fn scroll_into_view(e: &IUIAutomationElement) -> bool {
 pub fn element_rect(e: &IUIAutomationElement) -> Option<(i32, i32, i32, i32)> {
     unsafe { e.CurrentBoundingRectangle().ok().map(|r| (r.left, r.top, r.right, r.bottom)) }
 }
+
+/// The text field under a screen point, looked for in the element there and its first parents. Returns its name and
+/// element. Used to remember a field that was clicked by position.
+pub fn edit_at_point(x: i32, y: i32) -> Option<(String, IUIAutomationElement)> {
+    let a = auto().ok()?;
+    unsafe {
+        let mut cur = a.ElementFromPoint(POINT { x, y }).ok()?;
+        let walker = a.ControlViewWalker().ok()?;
+        let mut chain: Vec<(i32, String, IUIAutomationElement)> = Vec::new();
+        for _ in 0..5 {
+            let ct = cur.CurrentControlType().map(|c| c.0).unwrap_or(0);
+            chain.push((ct, name_of(&cur), cur.clone()));
+            match walker.GetParentElement(&cur) {
+                Ok(p) => cur = p,
+                Err(_) => break,
+            }
+        }
+        let keyed: Vec<(i32, String)> = chain.iter().map(|c| (c.0, c.1.clone())).collect();
+        let i = crate::clickguard::field_in_chain(&keyed)?;
+        let (_, n, el) = chain.swap_remove(i);
+        Some((n, el))
+    }
+}
+
+/// The value of a text field element (ValuePattern, else TextPattern).
+pub fn value_of(e: &IUIAutomationElement) -> Option<String> {
+    unsafe {
+        if let Ok(p) = e.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
+            if let Ok(v) = p.CurrentValue() {
+                return Some(String::from_utf16_lossy(&v));
+            }
+        }
+        let p = e.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).ok()?;
+        let t = p.DocumentRange().ok()?.GetText(2000).ok()?;
+        Some(String::from_utf16_lossy(&t))
+    }
+}

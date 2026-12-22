@@ -371,3 +371,124 @@ mod scroll_tests {
         assert!(needs_scroll((-2161, 600), win, false), "something else on top: scroll first");
     }
 }
+
+/// One more press of the same control after a press that was accepted but changed nothing. Exactly one, and never for
+/// anything that sends, pays, deletes, submits or saves.
+#[derive(Default, Debug)]
+pub struct SecondPress {
+    allowed: Option<String>,
+}
+
+impl SecondPress {
+    /// A press was accepted and nothing changed. True: the reply may offer one more press.
+    pub fn offer(&mut self, control: &str, risky: bool) -> bool {
+        if risky || control.trim().is_empty() {
+            self.allowed = None;
+            return false;
+        }
+        self.allowed = Some(control.to_lowercase());
+        true
+    }
+    /// The same control is pressed again: true once, then it is used up (a third press is rejected as a repeat).
+    pub fn allow(&mut self, control: &str) -> bool {
+        if self.allowed.as_deref() == Some(control.to_lowercase().as_str()) {
+            self.allowed = None;
+            return true;
+        }
+        false
+    }
+    /// Any other control being pressed ends the allowance.
+    pub fn other(&mut self, control: &str) {
+        if self.allowed.as_deref() != Some(control.to_lowercase().as_str()) {
+            self.allowed = None;
+        }
+    }
+    pub fn clear(&mut self) {
+        self.allowed = None;
+    }
+}
+
+#[cfg(test)]
+mod second_press_tests {
+    use super::SecondPress;
+    #[test]
+    fn one_more_press_then_a_repeat_is_rejected() {
+        let mut s = SecondPress::default();
+        assert!(s.offer("Sync", false));
+        assert!(s.allow("sync"), "the second press is allowed");
+        assert!(!s.allow("sync"), "the third is not");
+    }
+    #[test]
+    fn nothing_is_offered_for_a_press_that_sends_or_saves() {
+        let mut s = SecondPress::default();
+        assert!(!s.offer("Save log", true));
+        assert!(!s.allow("save log"));
+    }
+    #[test]
+    fn another_control_ends_the_allowance() {
+        let mut s = SecondPress::default();
+        s.offer("Sync", false);
+        s.other("Notifications");
+        assert!(!s.allow("sync"));
+    }
+}
+
+/// The name of a control to remember after a click by position: the first parent (up to a few levels) that is a text
+/// field. `chain` = (control type, name) from the element under the point up to its parents.
+pub fn field_in_chain(chain: &[(i32, String)]) -> Option<usize> {
+    chain.iter().take(5).position(|(ct, _)| *ct == 50004)
+}
+
+#[cfg(test)]
+mod field_chain_tests {
+    use super::field_in_chain;
+    #[test]
+    fn a_click_by_position_finds_the_text_field_under_it() {
+        assert_eq!(field_in_chain(&[(50004, "Full name".into())]), Some(0));
+        assert_eq!(field_in_chain(&[(50020, "".into()), (50004, "Year".into())]), Some(1));
+        assert_eq!(field_in_chain(&[(50000, "Save".into()), (50033, "".into())]), None);
+    }
+}
+
+/// One executed action, for the "done" check.
+#[derive(Clone, Debug)]
+pub struct ActionEvt {
+    pub typed: Option<String>,
+    pub ok: bool,
+}
+
+/// A `type` within the last three actions worked, nothing failed after it, and the field still holds that text: then a
+/// "done" is not refused just because the last key (Enter) changed nothing more on the screen.
+pub fn typed_confirmed(recent: &[ActionEvt], field_text: Option<&str>) -> bool {
+    let last3 = &recent[recent.len().saturating_sub(3)..];
+    let Some(pos) = last3.iter().rposition(|e| e.ok && e.typed.as_deref().map_or(false, |t| !t.trim().is_empty())) else { return false };
+    if last3[pos + 1..].iter().any(|e| !e.ok) {
+        return false;
+    }
+    let t = last3[pos].typed.as_deref().unwrap_or("").trim().to_lowercase();
+    field_text.map_or(false, |f| f.to_lowercase().contains(&t))
+}
+
+#[cfg(test)]
+mod typed_confirmed_tests {
+    use super::*;
+    fn ev(t: Option<&str>, ok: bool) -> ActionEvt {
+        ActionEvt { typed: t.map(|s| s.to_string()), ok }
+    }
+    #[test]
+    fn a_confirmed_type_keeps_done_from_being_refused() {
+        let r = vec![ev(None, true), ev(Some("Dune"), true), ev(None, true)];
+        assert!(typed_confirmed(&r, Some("Dune")));
+    }
+    #[test]
+    fn otherwise_the_check_stays() {
+        let r = vec![ev(Some("Dune"), true), ev(None, false)];
+        assert!(!typed_confirmed(&r, Some("Dune")), "something failed after it");
+        let r2 = vec![ev(Some("Dune"), true), ev(None, true)];
+        assert!(!typed_confirmed(&r2, Some("")), "the field no longer holds it");
+        assert!(!typed_confirmed(&r2, None));
+        let old = vec![ev(Some("Dune"), true), ev(None, true), ev(None, true), ev(None, true)];
+        assert!(!typed_confirmed(&old, Some("Dune")), "older than three actions");
+        assert!(!typed_confirmed(&[ev(Some("Dune"), false)], Some("Dune")), "the type itself failed");
+    }
+}

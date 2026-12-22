@@ -284,6 +284,7 @@ impl AgentHandle {
                     let home = winlist::root(apps::fg().0 as isize);
                     let home_is_brian = apps::exe_of(apps::fg()).eq_ignore_ascii_case("brian.exe");
                     with_field_guard(|g| g.clear());
+                    with_second_press(|g| g.clear());
                     uia::forget_dropdown();
                     focus_begin(if home_is_brian { 0 } else { home });
                     sh.fixed_mon.store(false, Ordering::SeqCst);
@@ -1070,6 +1071,13 @@ static FIELD_GUARD: Mutex<Option<crate::clickguard::FieldGuard>> = Mutex::new(No
 
 fn with_field_guard<T>(f: impl FnOnce(&mut crate::clickguard::FieldGuard) -> T) -> T {
     let mut g = FIELD_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    f(g.get_or_insert_with(Default::default))
+}
+
+static SECOND_PRESS: Mutex<Option<crate::clickguard::SecondPress>> = Mutex::new(None);
+
+fn with_second_press<T>(f: impl FnOnce(&mut crate::clickguard::SecondPress) -> T) -> T {
+    let mut g = SECOND_PRESS.lock().unwrap_or_else(|e| e.into_inner());
     f(g.get_or_insert_with(Default::default))
 }
 
@@ -1875,6 +1883,25 @@ fn guarded_execute(sh: &Shared, em: &Emitter, action: &Action, frame: &screen::F
         } else if winlist::root(apps::fg().0 as isize) == tgt.hwnd {
             field = remember_edit();
         }
+        // a click by position has no element: look up the text field at that point in the working window, whichever
+        // window is in front (the focus may not have arrived yet, so look again a few times)
+        if field.is_none() {
+            if let Action::Click { x, y, .. } = action {
+                let (px, py) = input::to_px(*x, *y, frame.screen_x, frame.screen_y, frame.screen_w, frame.screen_h);
+                for attempt in 0..4 {
+                    if apps::root_at_point(px, py) == tgt.hwnd {
+                        if let Some((n, e)) = uia::edit_at_point(px, py) {
+                            *LAST_EDIT.lock().unwrap() = Some(SendEl(n.clone(), e));
+                            field = Some(n);
+                            break;
+                        }
+                    }
+                    if attempt < 3 {
+                        std::thread::sleep(Duration::from_millis(80));
+                    }
+                }
+            }
+        }
     }
     // a launch or open is placed by adopt_new_window, which hands the focus back itself
     if !matches!(action, Action::OpenUrl { .. } | Action::LaunchApp { .. } | Action::FocusWindow { .. }) {
@@ -2654,6 +2681,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
     let mut total_actions = 0u32;
     let mut prev_step_changed = false;
     let mut done_rejected = false;
+    let mut recent_acts: Vec<crate::clickguard::ActionEvt> = Vec::new();
     let mut state_rounds = 0u32;
     let mut commit_unchanged: Option<String> = None;
     let mut commit_rounds = 0u32;
@@ -3355,7 +3383,9 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                     }
                     Action::Done { summary, .. } => {
                         let changed_recent = step_changed || prev_step_changed;
-                        if total_actions > 0 && !changed_recent && !done_rejected {
+                        let field_now = LAST_EDIT.lock().unwrap().as_ref().and_then(|SendEl(_, e)| uia::value_of(e));
+                        let typed_ok = !changed_recent && crate::clickguard::typed_confirmed(&recent_acts, field_now.as_deref());
+                        if total_actions > 0 && !changed_recent && !done_rejected && !typed_ok {
                             done_rejected = true;
                             step_problem = true;
                             em.log("Rejected done: no screen change in the last 2 steps");
@@ -3757,9 +3787,19 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                     }
                 }
                 let key = if direct.map_or(false, |i| elems[i].synthetic) { None } else { action_key(&action) };
+                // the control a click is aimed at, by name (for the one extra press after an accepted press that changed nothing)
+                let ctrl_key: String = match &action {
+                    Action::Click { target, .. } => direct.map(|i| elems[i].name.to_lowercase()).unwrap_or_else(|| target.to_lowercase()),
+                    _ => String::new(),
+                };
+                if matches!(&action, Action::Click { .. }) {
+                    with_second_press(|g| g.other(&ctrl_key));
+                } else {
+                    with_second_press(|g| g.clear());
+                }
                 last_target = match &action { Action::Click { target, .. } if !target.is_empty() => target.clone(), _ => desc.clone() };
                 if let Some(k) = &key {
-                    if hist.iter().any(|h| same_action(h, k)) {
+                    if hist.iter().any(|h| same_action(h, k)) && !(matches!(&action, Action::Click { .. }) && !ctrl_key.is_empty() && with_second_press(|g| g.allow(&ctrl_key))) {
                         step_actions += 1;
                         step_problem = true;
                         step_lines.push(format!("{} => rejected (repeat)", short(&desc)));
@@ -3920,9 +3960,15 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                                 || under_nm.as_deref().map_or(false, crate::clickguard::press_once_only)
                                 || matches!(&action, Action::Click { target, .. } if crate::clickguard::press_once_only(target));
                             // UIA accepted the press: it is never pressed again automatically (a real click is only the fallback when UIA returned an error)
-                            let _ = (same, once);
+                            let _ = same;
+                            let risky = once || direct.map_or(false, |i| safety::risky_text(&elems[i].name).is_some()) || safety::risky_text(&ctrl_key).is_some();
+                            let offer = with_second_press(|g| g.offer(&ctrl_key, risky));
                             em.log("UIA accepted the press but nothing on the screen changed yet; not pressing again");
-                            r = Ok(format!("{res}; the press was accepted but nothing has changed on the screen yet. It was NOT pressed again. Look at the screen and decide: wait, or press it again only if it clearly did not work"));
+                            r = Ok(if offer {
+                                format!("{res}; the press was accepted but nothing has changed on the screen yet. It was NOT pressed again. Look at the screen and decide: wait, or press it again (once) only if it clearly did not work")
+                            } else {
+                                format!("{res}; the press was accepted but nothing has changed on the screen yet. It was NOT pressed again, and it must not be pressed again unprompted: this one sends, saves, submits, pays or deletes. Look at the screen (wait and look again) or ask the user before doing anything more")
+                            });
                         }
                     }
                 }
@@ -3939,6 +3985,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                         with_field_guard(|g| g.clear());
                     }
                 }
+                recent_acts.push(crate::clickguard::ActionEvt { typed: if let Action::TypeText { text, .. } = &action { Some(text.clone()) } else { None }, ok });
                 if let Action::TypeText { text, .. } = &action {
                     sess.note_type(text, ok);
                 }
