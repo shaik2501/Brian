@@ -62,7 +62,7 @@ impl Renderer {
         let out = last.unwrap();
         let prims = self.ctx.tessellate(out.shapes, out.pixels_per_point);
         let (pw, ph) = ((w * ppp).ceil() as usize, (h * ppp).ceil() as usize);
-        let bg = crate::view::pal::BG;
+        let bg = crate::view::pal::BG();
         let mut fb = vec![[bg.r() as f32 / 255.0, bg.g() as f32 / 255.0, bg.b() as f32 / 255.0, 1.0f32]; pw * ph];
         for cp in &prims {
             let Primitive::Mesh(mesh) = &cp.primitive else { continue };

@@ -6,8 +6,8 @@ use crate::settings::Settings;
 use crate::tts::{self, VoiceInfo};
 use egui::{Color32, FontFamily, FontId, Pos2, Rect, Response, RichText, Sense, Stroke, TextStyle, Ui, Vec2};
 
-/// Palette: the bubble logo's blues and slates.
-pub mod pal {
+/// The dark palette (the original): the floating speech box keeps it, whatever the app theme is.
+pub mod dark {
     use egui::Color32;
     pub const BG: Color32 = Color32::from_rgb(0x14, 0x17, 0x1C);
     pub const PANEL: Color32 = Color32::from_rgb(0x1A, 0x1E, 0x25);
@@ -27,6 +27,73 @@ pub mod pal {
     pub const ERROR: Color32 = Color32::from_rgb(0xEF, 0x8D, 0x80);
     pub const SHADOW: Color32 = Color32::from_rgba_premultiplied(0x07, 0x08, 0x0A, 0x99);
 }
+
+/// The palette of the app windows: light (warm off-white) by default, dark as a choice. One calm accent, muted
+/// status colours, no gradients or glow. Text on the accent is AA contrast.
+#[allow(non_snake_case)]
+pub mod pal {
+    use egui::Color32;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static LIGHT: AtomicBool = AtomicBool::new(true);
+    pub fn set_light(on: bool) {
+        LIGHT.store(on, Ordering::Relaxed);
+    }
+    pub fn is_light() -> bool {
+        LIGHT.load(Ordering::Relaxed)
+    }
+    fn pick(light: Color32, dark: Color32) -> Color32 {
+        if is_light() { light } else { dark }
+    }
+    const fn c(r: u8, g: u8, b: u8) -> Color32 {
+        Color32::from_rgb(r, g, b)
+    }
+    /// window background
+    pub fn BG() -> Color32 { pick(c(0xF6, 0xF4, 0xEF), super::dark::BG) }
+    /// sidebar and quiet panels
+    pub fn PANEL() -> Color32 { pick(c(0xEF, 0xEC, 0xE5), super::dark::PANEL) }
+    /// cards and controls
+    pub fn RAISED() -> Color32 { pick(c(0xFF, 0xFF, 0xFF), super::dark::RAISED) }
+    pub fn HOVER() -> Color32 { pick(c(0xEA, 0xE7, 0xDF), super::dark::HOVER) }
+    pub fn BORDER() -> Color32 { pick(c(0xE4, 0xE1, 0xDA), super::dark::BORDER) }
+    pub fn TEXT() -> Color32 { pick(c(0x22, 0x21, 0x1F), super::dark::TEXT) }
+    pub fn MUTED() -> Color32 { pick(c(0x66, 0x63, 0x5D), super::dark::MUTED) }
+    pub fn ACCENT() -> Color32 { pick(c(0x3F, 0x6F, 0xB5), super::dark::ACCENT) }
+    pub fn ACCENT_HOVER() -> Color32 { pick(c(0x35, 0x5F, 0x9E), super::dark::ACCENT_HOVER) }
+    pub fn ACCENT_PRESSED() -> Color32 { pick(c(0x2D, 0x52, 0x88), super::dark::ACCENT_PRESSED) }
+    pub fn ACCENT_DEEP() -> Color32 { pick(c(0x2D, 0x52, 0x88), super::dark::ACCENT_DEEP) }
+    pub fn ON_ACCENT() -> Color32 { pick(c(0xFF, 0xFF, 0xFF), super::dark::ON_ACCENT) }
+    pub fn RECORD() -> Color32 { pick(c(0xB3, 0x41, 0x2F), super::dark::RECORD) }
+    pub fn SUCCESS() -> Color32 { pick(c(0x28, 0x72, 0x47), super::dark::SUCCESS) }
+    pub fn WARNING() -> Color32 { pick(c(0x94, 0x59, 0x0B), super::dark::WARNING) }
+    pub fn ERROR() -> Color32 { pick(c(0xB3, 0x41, 0x2F), super::dark::ERROR) }
+    pub fn SHADOW() -> Color32 { pick(Color32::from_rgba_premultiplied(0, 0, 0, 0x16), super::dark::SHADOW) }
+    /// A quiet tint for the current sidebar item and hover rows.
+    pub fn TINT() -> Color32 { pick(c(0xE3, 0xEA, 0xF4), c(0x24, 0x2E, 0x42)) }
+    /// A deeper panel for hover on the sidebar.
+    pub fn PANEL_HOVER() -> Color32 { pick(c(0xE8, 0xE4, 0xDB), c(0x1D, 0x22, 0x2A)) }
+
+    /// Windows' own choice (apps theme): true = light.
+    pub fn system_is_light() -> bool {
+        use windows::core::w;
+        use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+        let mut v: u32 = 1;
+        let mut n = 4u32;
+        unsafe {
+            let r = RegGetValueW(HKEY_CURRENT_USER, w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"), w!("AppsUseLightTheme"), RRF_RT_REG_DWORD, None, Some(&mut v as *mut u32 as *mut _), Some(&mut n));
+            if r.is_err() { true } else { v != 0 }
+        }
+    }
+
+    /// "light", "dark" or "system" as the palette to use.
+    pub fn choose(appearance: &str) {
+        set_light(match appearance {
+            "dark" => false,
+            "system" => system_is_light(),
+            _ => true,
+        });
+    }
+}
 use pal::*;
 
 /// Spacing and radius scale.
@@ -39,45 +106,45 @@ pub const R_CTRL: f32 = 8.0;
 pub const R_CARD: f32 = 12.0;
 
 pub fn apply_theme(ctx: &egui::Context) {
-    let mut v = egui::Visuals::dark();
+    let mut v = if pal::is_light() { egui::Visuals::light() } else { egui::Visuals::dark() };
     v.override_text_color = None;
-    v.panel_fill = BG;
-    v.window_fill = PANEL;
-    v.extreme_bg_color = BG;
-    v.faint_bg_color = PANEL;
-    v.window_stroke = Stroke::new(1.0, BORDER);
+    v.panel_fill = BG();
+    v.window_fill = PANEL();
+    v.extreme_bg_color = BG();
+    v.faint_bg_color = PANEL();
+    v.window_stroke = Stroke::new(1.0, BORDER());
     v.window_corner_radius = egui::CornerRadius::same(R_CARD as u8);
     v.menu_corner_radius = egui::CornerRadius::same(R_CTRL as u8);
-    v.window_shadow = egui::Shadow { offset: [0, 8], blur: 24, spread: 0, color: SHADOW };
-    v.popup_shadow = egui::Shadow { offset: [0, 4], blur: 16, spread: 0, color: SHADOW };
-    v.selection.bg_fill = Color32::from_rgba_unmultiplied(ACCENT.r(), ACCENT.g(), ACCENT.b(), 89);
-    v.selection.stroke = Stroke::new(2.0, ACCENT_HOVER); // keyboard focus ring
-    v.hyperlink_color = ACCENT;
-    v.warn_fg_color = WARNING;
-    v.error_fg_color = ERROR;
+    v.window_shadow = egui::Shadow { offset: [0, 8], blur: 24, spread: 0, color: SHADOW() };
+    v.popup_shadow = egui::Shadow { offset: [0, 4], blur: 16, spread: 0, color: SHADOW() };
+    v.selection.bg_fill = Color32::from_rgba_unmultiplied(ACCENT().r(), ACCENT().g(), ACCENT().b(), 89);
+    v.selection.stroke = Stroke::new(2.0, ACCENT_HOVER()); // keyboard focus ring
+    v.hyperlink_color = ACCENT();
+    v.warn_fg_color = WARNING();
+    v.error_fg_color = ERROR();
     let r = egui::CornerRadius::same(R_CTRL as u8);
     let w = &mut v.widgets;
-    w.noninteractive.bg_fill = PANEL;
-    w.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
-    w.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
+    w.noninteractive.bg_fill = PANEL();
+    w.noninteractive.bg_stroke = Stroke::new(1.0, BORDER());
+    w.noninteractive.fg_stroke = Stroke::new(1.0, TEXT());
     w.noninteractive.corner_radius = r;
-    w.inactive.bg_fill = RAISED;
-    w.inactive.weak_bg_fill = RAISED;
-    w.inactive.bg_stroke = Stroke::new(1.0, BORDER);
-    w.inactive.fg_stroke = Stroke::new(1.0, TEXT);
+    w.inactive.bg_fill = RAISED();
+    w.inactive.weak_bg_fill = RAISED();
+    w.inactive.bg_stroke = Stroke::new(1.0, BORDER());
+    w.inactive.fg_stroke = Stroke::new(1.0, TEXT());
     w.inactive.corner_radius = r;
-    w.hovered.bg_fill = HOVER;
-    w.hovered.weak_bg_fill = HOVER;
-    w.hovered.bg_stroke = Stroke::new(1.0, MUTED);
-    w.hovered.fg_stroke = Stroke::new(1.0, TEXT);
+    w.hovered.bg_fill = HOVER();
+    w.hovered.weak_bg_fill = HOVER();
+    w.hovered.bg_stroke = Stroke::new(1.0, MUTED());
+    w.hovered.fg_stroke = Stroke::new(1.0, TEXT());
     w.hovered.corner_radius = r;
-    w.active.bg_fill = BORDER;
-    w.active.weak_bg_fill = BORDER;
-    w.active.bg_stroke = Stroke::new(1.0, ACCENT);
-    w.active.fg_stroke = Stroke::new(1.0, TEXT);
+    w.active.bg_fill = BORDER();
+    w.active.weak_bg_fill = BORDER();
+    w.active.bg_stroke = Stroke::new(1.0, ACCENT());
+    w.active.fg_stroke = Stroke::new(1.0, TEXT());
     w.active.corner_radius = r;
-    w.open.bg_fill = RAISED;
-    w.open.weak_bg_fill = RAISED;
+    w.open.bg_fill = RAISED();
+    w.open.weak_bg_fill = RAISED();
     w.open.corner_radius = r;
     ctx.set_visuals(v);
     ctx.all_styles_mut(|s| {
@@ -202,15 +269,15 @@ pub fn button(ui: &mut Ui, label: &str, kind: Btn, ic: Option<Icon>, enabled: bo
     let down = enabled && resp.is_pointer_button_down_on();
     let hov = enabled && resp.hovered();
     let (fill, stroke, fg) = match (kind, enabled) {
-        (_, false) => (RAISED, Stroke::new(1.0, BORDER), Color32::from_rgb(0x8A, 0x93, 0xA4)),
-        (Btn::Primary, _) => (if down { ACCENT_PRESSED } else if hov { ACCENT_HOVER } else { ACCENT }, Stroke::NONE, ON_ACCENT),
-        (Btn::Secondary, _) => (if down { BORDER } else if hov { HOVER } else { RAISED }, Stroke::new(1.0, if hov { MUTED } else { BORDER }), TEXT),
-        (Btn::Quiet, _) => (if down { BORDER } else if hov { RAISED } else { Color32::TRANSPARENT }, Stroke::NONE, TEXT),
+        (_, false) => (RAISED(), Stroke::new(1.0, BORDER()), Color32::from_rgb(0x8A, 0x93, 0xA4)),
+        (Btn::Primary, _) => (if down { ACCENT_PRESSED() } else if hov { ACCENT_HOVER() } else { ACCENT() }, Stroke::NONE, ON_ACCENT()),
+        (Btn::Secondary, _) => (if down { BORDER() } else if hov { HOVER() } else { RAISED() }, Stroke::new(1.0, if hov { MUTED() } else { BORDER() }), TEXT()),
+        (Btn::Quiet, _) => (if down { BORDER() } else if hov { RAISED() } else { Color32::TRANSPARENT }, Stroke::NONE, TEXT()),
     };
     let p = ui.painter();
     p.rect(rect, R_CTRL, fill, stroke, egui::StrokeKind::Inside);
     if resp.has_focus() {
-        p.rect_stroke(rect.expand(2.0), R_CTRL + 2.0, Stroke::new(2.0, TEXT), egui::StrokeKind::Outside);
+        p.rect_stroke(rect.expand(2.0), R_CTRL + 2.0, Stroke::new(2.0, TEXT()), egui::StrokeKind::Outside);
     }
     let galley = ui.painter().layout_no_wrap(label.to_string(), FontId::new(14.5, FontFamily::Proportional), fg);
     let total = galley.size().x + icw;
@@ -223,23 +290,23 @@ pub fn button(ui: &mut Ui, label: &str, kind: Btn, ic: Option<Icon>, enabled: bo
     resp
 }
 
-fn card(fill: Color32, stroke: Stroke) -> egui::Frame {
+pub fn card(fill: Color32, stroke: Stroke) -> egui::Frame {
     egui::Frame::new().fill(fill).stroke(stroke).corner_radius(R_CARD).inner_margin(egui::Margin::same(S3 as i8))
 }
 
 pub fn label_muted(ui: &mut Ui, t: &str) {
-    ui.add(egui::Label::new(RichText::new(t).color(MUTED)).wrap());
+    ui.add(egui::Label::new(RichText::new(t).color(MUTED())).wrap());
 }
 
 fn meter(ui: &mut Ui, level: f32, w: f32, active: bool) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 8.0), Sense::hover());
     let p = ui.painter();
-    p.rect_filled(rect, 4.0, BG);
-    p.rect_stroke(rect, 4.0, Stroke::new(1.0, BORDER), egui::StrokeKind::Inside);
+    p.rect_filled(rect, 4.0, BG());
+    p.rect_stroke(rect, 4.0, Stroke::new(1.0, BORDER()), egui::StrokeKind::Inside);
     if active {
         let f = (level * 3.0).clamp(0.0, 1.0);
         if f > 0.01 {
-            p.rect_filled(Rect::from_min_size(rect.min, Vec2::new((rect.width() * f).max(8.0), 8.0)), 4.0, ACCENT);
+            p.rect_filled(Rect::from_min_size(rect.min, Vec2::new((rect.width() * f).max(8.0), 8.0)), 4.0, ACCENT());
         }
     }
 }
@@ -350,14 +417,14 @@ pub struct MainView<'a> {
 
 fn status_icon(face: Face) -> (Icon, Color32) {
     match face {
-        Face::Idle => (Icon::Check, MUTED),
-        Face::Working => (Icon::Dots, ACCENT),
-        Face::Listening => (Icon::Ear, ACCENT),
-        Face::Hearing => (Icon::Mic, ACCENT),
-        Face::Speaking => (Icon::Speaker, ACCENT),
-        Face::Muted => (Icon::MicOff, WARNING),
-        Face::Done => (Icon::Check, SUCCESS),
-        Face::Error => (Icon::Cross, ERROR),
+        Face::Idle => (Icon::Check, MUTED()),
+        Face::Working => (Icon::Dots, ACCENT()),
+        Face::Listening => (Icon::Ear, ACCENT()),
+        Face::Hearing => (Icon::Mic, ACCENT()),
+        Face::Speaking => (Icon::Speaker, ACCENT()),
+        Face::Muted => (Icon::MicOff, WARNING()),
+        Face::Done => (Icon::Check, SUCCESS()),
+        Face::Error => (Icon::Cross, ERROR()),
     }
 }
 
@@ -381,20 +448,20 @@ pub fn main_screen(ui: &mut Ui, v: &mut MainView) -> Vec<UiAct> {
         // idle: status centred under the character
         let a_idle = 1.0 - t * 2.0;
         if a_idle > 0.02 {
-            let g = p.layout_no_wrap(status_txt.to_string(), sfont.clone(), TEXT.linear_multiply(a_idle));
+            let g = p.layout_no_wrap(status_txt.to_string(), sfont.clone(), TEXT().linear_multiply(a_idle));
             let total = g.size().x + 24.0;
             let y = hrect.top() + 136.0 + 28.0;
             let x0 = hrect.center().x - total / 2.0;
             icon(p, ic, Pos2::new(x0 + 9.0, y), 8.0, icol.linear_multiply(a_idle));
-            p.galley(Pos2::new(x0 + 24.0, y - g.size().y / 2.0), g, TEXT);
+            p.galley(Pos2::new(x0 + 24.0, y - g.size().y / 2.0), g, TEXT());
         }
         // active: name and status beside the character
         let a_act = t * 2.0 - 1.0;
         if a_act > 0.02 {
             let x = hrect.left() + 52.0 + 14.0;
-            p.text(Pos2::new(x, hrect.top() + 14.0), egui::Align2::LEFT_CENTER, "Brian", FontId::new(20.0, FontFamily::Proportional), TEXT.linear_multiply(a_act));
+            p.text(Pos2::new(x, hrect.top() + 14.0), egui::Align2::LEFT_CENTER, "Brian", FontId::new(20.0, FontFamily::Proportional), TEXT().linear_multiply(a_act));
             icon(p, ic, Pos2::new(x + 9.0, hrect.top() + 40.0), 8.0, icol.linear_multiply(a_act));
-            p.text(Pos2::new(x + 24.0, hrect.top() + 40.0), egui::Align2::LEFT_CENTER, status_txt, sfont, TEXT.linear_multiply(a_act));
+            p.text(Pos2::new(x + 24.0, hrect.top() + 40.0), egui::Align2::LEFT_CENTER, status_txt, sfont, TEXT().linear_multiply(a_act));
         }
     }
     {
@@ -409,12 +476,12 @@ pub fn main_screen(ui: &mut Ui, v: &mut MainView) -> Vec<UiAct> {
     if v.bypass {
         ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
-            icon(ui.painter(), Icon::Warn, r.center(), 8.0, WARNING);
-            ui.label(RichText::new("Bypass is on. Brian will not ask before risky actions.").color(WARNING).size(13.0));
+            icon(ui.painter(), Icon::Warn, r.center(), 8.0, WARNING());
+            ui.label(RichText::new("Bypass is on. Brian will not ask before risky actions.").color(WARNING()).size(13.0));
         });
     }
     if let Some(e) = v.hotkey_err {
-        ui.label(RichText::new(e).color(WARNING));
+        ui.label(RichText::new(e).color(WARNING()));
     }
     ui.add_space(S1);
 
@@ -452,7 +519,7 @@ pub fn main_screen(ui: &mut Ui, v: &mut MainView) -> Vec<UiAct> {
     }
     if let Some((id, text)) = v.saved {
         ui.add_space(S1);
-        card(RAISED, Stroke::new(1.0, BORDER)).show(ui, |ui| {
+        card(RAISED(), Stroke::new(1.0, BORDER())).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.add(egui::Label::new(RichText::new(clip(text, 120)).size(14.0)).wrap());
@@ -478,16 +545,16 @@ pub fn main_screen(ui: &mut Ui, v: &mut MainView) -> Vec<UiAct> {
 }
 
 pub fn permission_card(ui: &mut Ui, cf: &ConfirmInfo, acts: &mut Vec<UiAct>) {
-    card(RAISED, Stroke::new(1.5, WARNING)).show(ui, |ui| {
+    card(RAISED(), Stroke::new(1.5, WARNING())).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
-            icon(ui.painter(), Icon::Warn, r.center(), 10.0, WARNING);
-            ui.label(RichText::new("Brian needs your OK").size(16.0).strong().color(WARNING));
+            icon(ui.painter(), Icon::Warn, r.center(), 10.0, WARNING());
+            ui.label(RichText::new("Brian needs your OK").size(16.0).strong().color(WARNING()));
         });
-        ui.add(egui::Label::new(RichText::new(cf.desc).color(TEXT)).wrap());
+        ui.add(egui::Label::new(RichText::new(cf.desc).color(TEXT())).wrap());
         if !cf.hint.is_empty() {
-            ui.add(egui::Label::new(RichText::new(cf.hint).size(13.0).color(MUTED)).wrap());
+            ui.add(egui::Label::new(RichText::new(cf.hint).size(13.0).color(MUTED())).wrap());
         }
         ui.horizontal_wrapped(|ui| {
             let allow = match cf.remember {
@@ -528,14 +595,14 @@ fn activity(ui: &mut Ui, v: &MainView) {
 
 fn row(ui: &mut Ui, r: &ViewRow, details: bool) {
     let (ic, col, label) = match r.kind {
-        RowKind::Heard => (Some(Icon::Mic), TEXT, "You said"),
-        RowKind::Ok => (Some(Icon::Check), SUCCESS, "Done"),
-        RowKind::Fail => (Some(Icon::Cross), ERROR, "Failed"),
-        RowKind::Error => (Some(Icon::Warn), ERROR, "Error"),
-        RowKind::Done => (Some(Icon::Check), SUCCESS, "Finished"),
-        RowKind::Ignored => (Some(Icon::Ear), MUTED, "Not acted on"),
-        RowKind::Info => (Some(Icon::Info), MUTED, "Info"),
-        RowKind::Latency => (None, MUTED, "Timing"),
+        RowKind::Heard => (Some(Icon::Mic), TEXT(), "You said"),
+        RowKind::Ok => (Some(Icon::Check), SUCCESS(), "Done"),
+        RowKind::Fail => (Some(Icon::Cross), ERROR(), "Failed"),
+        RowKind::Error => (Some(Icon::Warn), ERROR(), "Error"),
+        RowKind::Done => (Some(Icon::Check), SUCCESS(), "Finished"),
+        RowKind::Ignored => (Some(Icon::Ear), MUTED(), "Not acted on"),
+        RowKind::Info => (Some(Icon::Info), MUTED(), "Info"),
+        RowKind::Latency => (None, MUTED(), "Timing"),
     };
     let _ = label;
     if r.kind == RowKind::Done {
@@ -544,12 +611,12 @@ fn row(ui: &mut Ui, r: &ViewRow, details: bool) {
             let mut lines = r.text.lines();
             ui.horizontal_top(|ui| {
                 let (rc, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
-                icon(ui.painter(), Icon::Check, rc.center(), 9.0, SUCCESS);
-                ui.add(egui::Label::new(RichText::new(lines.next().unwrap_or("Done").trim_start_matches("Done: ")).color(TEXT).size(15.5)).wrap());
+                icon(ui.painter(), Icon::Check, rc.center(), 9.0, SUCCESS());
+                ui.add(egui::Label::new(RichText::new(lines.next().unwrap_or("Done").trim_start_matches("Done: ")).color(TEXT()).size(15.5)).wrap());
             });
             if details {
                 for l in lines {
-                    ui.label(RichText::new(l).size(13.0).color(MUTED));
+                    ui.label(RichText::new(l).size(13.0).color(MUTED()));
                 }
             }
         });
@@ -562,7 +629,7 @@ fn row(ui: &mut Ui, r: &ViewRow, details: bool) {
         }
         let txt_owned = if details && !r.detail.is_empty() { format!("{} ({})", r.text, r.detail) } else { r.text.to_string() };
         let txt = txt_owned.trim_start_matches("Failed: ");
-        let c = if matches!(r.kind, RowKind::Latency | RowKind::Info | RowKind::Ignored) { MUTED } else { TEXT };
+        let c = if matches!(r.kind, RowKind::Latency | RowKind::Info | RowKind::Ignored) { MUTED() } else { TEXT() };
         ui.add(egui::Label::new(RichText::new(txt).color(c).size(if r.kind == RowKind::Latency { 13.0 } else { 14.5 })).wrap());
     });
 }
@@ -717,7 +784,7 @@ pub enum SAct {
 }
 
 fn field(ui: &mut Ui, label: &str) {
-    ui.label(RichText::new(label).size(13.0).color(MUTED));
+    ui.label(RichText::new(label).size(13.0).color(MUTED()));
 }
 
 pub fn settings_page(ui: &mut Ui, section: &mut Section, c: &mut SettingsCtx) -> Vec<SAct> {
@@ -743,15 +810,15 @@ pub fn settings_page(ui: &mut Ui, section: &mut Section, c: &mut SettingsCtx) ->
                     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, s.label()));
                     let p = ui.painter();
                     if sel {
-                        p.rect_filled(rect, R_CTRL, RAISED);
-                        p.rect_filled(Rect::from_min_size(rect.min + Vec2::new(0.0, 7.0), Vec2::new(3.0, 20.0)), 1.5, ACCENT);
+                        p.rect_filled(rect, R_CTRL, RAISED());
+                        p.rect_filled(Rect::from_min_size(rect.min + Vec2::new(0.0, 7.0), Vec2::new(3.0, 20.0)), 1.5, ACCENT());
                     } else if resp.hovered() {
                         p.rect_filled(rect, R_CTRL, Color32::from_rgb(0x1D, 0x22, 0x2A));
                     }
                     if resp.has_focus() {
-                        p.rect_stroke(rect, R_CTRL, Stroke::new(2.0, TEXT), egui::StrokeKind::Inside);
+                        p.rect_stroke(rect, R_CTRL, Stroke::new(2.0, TEXT()), egui::StrokeKind::Inside);
                     }
-                    p.text(Pos2::new(rect.left() + 14.0, rect.center().y), egui::Align2::LEFT_CENTER, s.label(), FontId::new(14.5, FontFamily::Proportional), if sel { TEXT } else { MUTED });
+                    p.text(Pos2::new(rect.left() + 14.0, rect.center().y), egui::Align2::LEFT_CENTER, s.label(), FontId::new(14.5, FontFamily::Proportional), if sel { TEXT() } else { MUTED() });
                     if resp.clicked() {
                         *section = s;
                     }
@@ -759,7 +826,7 @@ pub fn settings_page(ui: &mut Ui, section: &mut Section, c: &mut SettingsCtx) ->
             });
             let x = ui.cursor().left() + 2.0;
             let top = ui.cursor().top();
-            ui.painter().line_segment([Pos2::new(x, top), Pos2::new(x, top + body_h)], Stroke::new(1.0, BORDER));
+            ui.painter().line_segment([Pos2::new(x, top), Pos2::new(x, top + body_h)], Stroke::new(1.0, BORDER()));
             ui.add_space(S3);
             ui.vertical(|ui| {
                 section_body(ui, *section, c, body_h, &mut acts);
@@ -784,7 +851,7 @@ pub fn settings_page(ui: &mut Ui, section: &mut Section, c: &mut SettingsCtx) ->
             acts.push(SAct::Close);
         }
         if let Some((ok, m)) = c.save_msg {
-            let (i, col) = if ok { (Icon::Check, SUCCESS) } else { (Icon::Cross, ERROR) };
+            let (i, col) = if ok { (Icon::Check, SUCCESS()) } else { (Icon::Cross, ERROR()) };
             let (r, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
             icon(ui.painter(), i, r.center(), 8.0, col);
             ui.label(RichText::new(m).color(col));
@@ -810,6 +877,14 @@ fn section_body(ui: &mut Ui, s: Section, c: &mut SettingsCtx, h: f32, acts: &mut
 
 fn general(ui: &mut Ui, c: &mut SettingsCtx, acts: &mut Vec<SAct>) {
     let e = &mut *c.edit;
+    field(ui, "Appearance");
+    ui.horizontal(|ui| {
+        for (v, l) in [("light", "Light"), ("dark", "Dark"), ("system", "Match Windows")] {
+            if ui.selectable_label(e.appearance == v, l).clicked() {
+                e.appearance = v.to_string();
+            }
+        }
+    });
     field(ui, "Gemini API key");
     ui.add(egui::TextEdit::singleline(&mut e.api_key).password(!*c.show_key).desired_width(ui.available_width().min(360.0)).hint_text("Uses GEMINI_API_KEY if empty").margin(Vec2::new(S3, 8.0)));
     ui.horizontal(|ui| {
@@ -822,7 +897,7 @@ fn general(ui: &mut Ui, c: &mut SettingsCtx, acts: &mut Vec<SAct>) {
         label_muted(ui, "Testing the key");
     }
     if let Some((ok, m)) = c.test_msg {
-        ui.label(RichText::new(format!("{} {m}", if ok { "Works:" } else { "Failed:" })).color(if ok { SUCCESS } else { ERROR }));
+        ui.label(RichText::new(format!("{} {m}", if ok { "Works:" } else { "Failed:" })).color(if ok { SUCCESS() } else { ERROR() }));
     }
     field(ui, "Model");
     ui.horizontal(|ui| {
@@ -892,7 +967,7 @@ fn rules_section(ui: &mut Ui, c: &mut SettingsCtx) {
     label_muted(ui, "Rules Brian must never break. They are checked in code before every action. A rule can only make Brian stricter; it never allows what safety or permissions block. They are removed or switched off only here, by clicking.");
     ui.add_space(S2);
     ui.label(RichText::new("Rules that cannot be broken").size(15.0).strong());
-    card(RAISED, Stroke::new(1.0, BORDER)).show(ui, |ui| {
+    card(RAISED(), Stroke::new(1.0, BORDER())).show(ui, |ui| {
         ui.set_width(ui.available_width());
         if cur.rules.is_empty() {
             label_muted(ui, "No rules yet. Build one below, or say \"add a rule: never open WhatsApp\".");
@@ -926,7 +1001,7 @@ fn rules_section(ui: &mut Ui, c: &mut SettingsCtx) {
     });
     ui.add_space(S2);
     ui.label(RichText::new(if r.editing.is_some() { "Edit the rule" } else { "New rule" }).size(15.0).strong());
-    card(RAISED, Stroke::new(1.0, BORDER)).show(ui, |ui| {
+    card(RAISED(), Stroke::new(1.0, BORDER())).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
             egui::ComboBox::from_id_salt("rule_effect").selected_text(if r.effect == Effect::Never { "Never" } else { "Always ask before" }).show_ui(ui, |ui| {
@@ -961,7 +1036,7 @@ fn rules_section(ui: &mut Ui, c: &mut SettingsCtx) {
     });
     ui.add_space(S2);
     ui.label(RichText::new("Rules Brian tries to follow").size(15.0).strong());
-    card(RAISED, Stroke::new(1.0, BORDER)).show(ui, |ui| {
+    card(RAISED(), Stroke::new(1.0, BORDER())).show(ui, |ui| {
         ui.set_width(ui.available_width());
         label_muted(ui, "Brian tries to follow these, but can't promise. They go into what Brian reads, above its memory and below its safety rules.");
         for (i, t) in cur.text.iter().enumerate() {
@@ -999,7 +1074,7 @@ fn rules_section(ui: &mut Ui, c: &mut SettingsCtx) {
     });
     ui.add_space(S2);
     ui.label(RichText::new("Test a command").size(15.0).strong());
-    card(RAISED, Stroke::new(1.0, BORDER)).show(ui, |ui| {
+    card(RAISED(), Stroke::new(1.0, BORDER())).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.add(egui::TextEdit::singleline(&mut r.test).hint_text("type a command, nothing is run").desired_width(f32::INFINITY));
         if !r.test.trim().is_empty() {
@@ -1089,15 +1164,15 @@ fn memory_section(ui: &mut Ui, c: &mut SettingsCtx, acts: &mut Vec<SAct>) {
     });
     label_muted(ui, "Facts are only taken from your own words to Brian. Each one shows as \"Saved\" with an Undo. Press Save below to keep these switches.");
     let n = &mem.counts;
-    ui.label(RichText::new(format!("{} facts, {} how-tos, {} records, {} KB", n.facts, n.howtos, n.episodes, n.bytes_on_disk / 1024)).color(MUTED));
+    ui.label(RichText::new(format!("{} facts, {} how-tos, {} records, {} KB", n.facts, n.howtos, n.episodes, n.bytes_on_disk / 1024)).color(MUTED()));
     if let Some(e) = &mem.write_error {
-        ui.label(RichText::new(format!("Brian could not save its memory: {e}")).color(WARNING));
+        ui.label(RichText::new(format!("Brian could not save its memory: {e}")).color(WARNING()));
     }
     ui.add_space(S2);
 
     // 1. right now
     ui.label(RichText::new("Right now").size(15.0).strong());
-    card(RAISED, Stroke::new(1.0, BORDER)).show(ui, |ui| {
+    card(RAISED(), Stroke::new(1.0, BORDER())).show(ui, |ui| {
         ui.set_width(ui.available_width());
         if mem.short.is_empty() {
             label_muted(ui, "Nothing yet. Brian keeps your last few tasks for a few minutes so \"now write to Sam\" works.");
@@ -1113,7 +1188,7 @@ fn memory_section(ui: &mut Ui, c: &mut SettingsCtx, acts: &mut Vec<SAct>) {
 
     // 2. what we did
     ui.label(RichText::new("What we did").size(15.0).strong());
-    card(RAISED, Stroke::new(1.0, BORDER)).show(ui, |ui| {
+    card(RAISED(), Stroke::new(1.0, BORDER())).show(ui, |ui| {
         ui.set_width(ui.available_width());
         if mem.episodes.is_empty() {
             label_muted(ui, "Nothing yet.");
@@ -1138,7 +1213,7 @@ fn memory_section(ui: &mut Ui, c: &mut SettingsCtx, acts: &mut Vec<SAct>) {
 
     // 3. facts
     ui.label(RichText::new("Facts").size(15.0).strong());
-    card(RAISED, Stroke::new(1.0, BORDER)).show(ui, |ui| {
+    card(RAISED(), Stroke::new(1.0, BORDER())).show(ui, |ui| {
         ui.set_width(ui.available_width());
         if mem.facts.is_empty() {
             label_muted(ui, "Nothing yet. Say \"remember that Sam is my brother\" and it shows up here.");
@@ -1157,7 +1232,7 @@ fn memory_section(ui: &mut Ui, c: &mut SettingsCtx, acts: &mut Vec<SAct>) {
             if list.is_empty() {
                 continue;
             }
-            ui.label(RichText::new(title).size(13.0).color(MUTED));
+            ui.label(RichText::new(title).size(13.0).color(MUTED()));
             for g in list {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(&g.entity.name).strong());
@@ -1179,7 +1254,7 @@ fn memory_section(ui: &mut Ui, c: &mut SettingsCtx, acts: &mut Vec<SAct>) {
                 }
                 let hist: Vec<&crate::memory::Edge> = g.history.iter().collect();
                 if !hist.is_empty() {
-                    egui::CollapsingHeader::new(RichText::new("History").size(13.0).color(MUTED)).id_salt(("mem_hist", g.entity.id)).show(ui, |ui| {
+                    egui::CollapsingHeader::new(RichText::new("History").size(13.0).color(MUTED())).id_salt(("mem_hist", g.entity.id)).show(ui, |ui| {
                         for e in hist {
                             label_muted(ui, &clip(&e.text, 110));
                         }
@@ -1188,7 +1263,7 @@ fn memory_section(ui: &mut Ui, c: &mut SettingsCtx, acts: &mut Vec<SAct>) {
             }
         }
         if !mem.archived.is_empty() {
-            egui::CollapsingHeader::new(RichText::new("Archived").size(13.0).color(MUTED)).id_salt("mem_archived").show(ui, |ui| {
+            egui::CollapsingHeader::new(RichText::new("Archived").size(13.0).color(MUTED())).id_salt("mem_archived").show(ui, |ui| {
                 for e in &mem.archived {
                     ui.horizontal_wrapped(|ui| {
                         label_muted(ui, &clip(&e.text, 100));
@@ -1207,7 +1282,7 @@ fn memory_section(ui: &mut Ui, c: &mut SettingsCtx, acts: &mut Vec<SAct>) {
 
     // 4. how-tos
     ui.label(RichText::new("How-tos").size(15.0).strong());
-    card(RAISED, Stroke::new(1.0, BORDER)).show(ui, |ui| {
+    card(RAISED(), Stroke::new(1.0, BORDER())).show(ui, |ui| {
         ui.set_width(ui.available_width());
         if mem.howtos.is_empty() {
             label_muted(ui, "Nothing yet. After a job, say \"remember how to do that\" to keep its steps.");
@@ -1296,7 +1371,7 @@ fn voice(ui: &mut Ui, c: &mut SettingsCtx, acts: &mut Vec<SAct>) {
             }
             any = true;
             ui.add_space(S1);
-            ui.label(RichText::new(format!("{} ({}) Â· {}", l.label, l.accent, if female { "Female" } else { "Male" })).size(13.0).color(MUTED).strong());
+            ui.label(RichText::new(format!("{} ({}) Â· {}", l.label, l.accent, if female { "Female" } else { "Male" })).size(13.0).color(MUTED()).strong());
             for v in list {
                 voice_row(ui, v, l.accent, c.edit.voice_name == v.name, c.playing == Some(v.name.as_str()), acts, &mut c.edit.voice_name);
             }
@@ -1316,38 +1391,38 @@ fn voice_row(ui: &mut Ui, v: &VoiceInfo, accent: &str, selected: bool, playing: 
     row.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &v.friendly));
     let p = ui.painter();
     if selected {
-        p.rect(rect, R_CTRL, RAISED, Stroke::new(1.0, ACCENT), egui::StrokeKind::Inside);
+        p.rect(rect, R_CTRL, RAISED(), Stroke::new(1.0, ACCENT()), egui::StrokeKind::Inside);
     } else if row.hovered() {
         p.rect_filled(rect, R_CTRL, Color32::from_rgb(0x1D, 0x22, 0x2A));
     }
     if row.has_focus() {
-        p.rect_stroke(rect, R_CTRL, Stroke::new(2.0, TEXT), egui::StrokeKind::Inside);
+        p.rect_stroke(rect, R_CTRL, Stroke::new(2.0, TEXT()), egui::StrokeKind::Inside);
     }
     if selected {
-        icon(p, Icon::Check, Pos2::new(rect.left() + 16.0, rect.center().y), 8.0, ACCENT);
+        icon(p, Icon::Check, Pos2::new(rect.left() + 16.0, rect.center().y), 8.0, ACCENT());
     }
-    let name = p.layout_no_wrap(v.friendly.clone(), FontId::new(14.5, FontFamily::Proportional), TEXT);
+    let name = p.layout_no_wrap(v.friendly.clone(), FontId::new(14.5, FontFamily::Proportional), TEXT());
     let nw = name.size().x;
-    p.galley(Pos2::new(rect.left() + 34.0, rect.center().y - name.size().y / 2.0), name, TEXT);
+    p.galley(Pos2::new(rect.left() + 34.0, rect.center().y - name.size().y / 2.0), name, TEXT());
     let mut x = rect.left() + 34.0 + nw + S2;
     if v.best {
-        let t = p.layout_no_wrap("Best quality".into(), FontId::new(12.0, FontFamily::Proportional), ON_ACCENT);
+        let t = p.layout_no_wrap("Best quality".into(), FontId::new(12.0, FontFamily::Proportional), ON_ACCENT());
         let r = Rect::from_min_size(Pos2::new(x, rect.center().y - 9.0), Vec2::new(t.size().x + 12.0, 18.0));
-        p.rect_filled(r, 9.0, ACCENT);
-        p.galley(Pos2::new(r.left() + 6.0, r.center().y - t.size().y / 2.0), t, ON_ACCENT);
+        p.rect_filled(r, 9.0, ACCENT());
+        p.galley(Pos2::new(r.left() + 6.0, r.center().y - t.size().y / 2.0), t, ON_ACCENT());
         x = r.right() + S2;
     }
     if play_rect.left() - x > 70.0 {
-        p.text(Pos2::new(x, rect.center().y), egui::Align2::LEFT_CENTER, accent, FontId::new(13.0, FontFamily::Proportional), MUTED);
+        p.text(Pos2::new(x, rect.center().y), egui::Align2::LEFT_CENTER, accent, FontId::new(13.0, FontFamily::Proportional), MUTED());
     }
     // play button
     let hv = pr.hovered();
-    p.rect(play_rect, R_CTRL, if hv { HOVER } else { RAISED }, Stroke::new(1.0, if hv { MUTED } else { BORDER }), egui::StrokeKind::Inside);
+    p.rect(play_rect, R_CTRL, if hv { HOVER() } else { RAISED() }, Stroke::new(1.0, if hv { MUTED() } else { BORDER() }), egui::StrokeKind::Inside);
     if pr.has_focus() {
-        p.rect_stroke(play_rect.expand(1.0), R_CTRL, Stroke::new(2.0, TEXT), egui::StrokeKind::Outside);
+        p.rect_stroke(play_rect.expand(1.0), R_CTRL, Stroke::new(2.0, TEXT()), egui::StrokeKind::Outside);
     }
-    icon(p, if playing { Icon::Square } else { Icon::Play }, Pos2::new(play_rect.left() + 16.0, play_rect.center().y), 7.0, TEXT);
-    p.text(Pos2::new(play_rect.left() + 30.0, play_rect.center().y), egui::Align2::LEFT_CENTER, if playing { "Stop" } else { "Play" }, FontId::new(13.5, FontFamily::Proportional), TEXT);
+    icon(p, if playing { Icon::Square } else { Icon::Play }, Pos2::new(play_rect.left() + 16.0, play_rect.center().y), 7.0, TEXT());
+    p.text(Pos2::new(play_rect.left() + 30.0, play_rect.center().y), egui::Align2::LEFT_CENTER, if playing { "Stop" } else { "Play" }, FontId::new(13.5, FontFamily::Proportional), TEXT());
     if pr.clicked() {
         acts.push(if playing { SAct::StopPlay } else { SAct::Play(v.name.clone()) });
     } else if row.clicked() && !selected {
@@ -1368,16 +1443,16 @@ fn permissions(ui: &mut Ui, c: &mut SettingsCtx, acts: &mut Vec<SAct>) {
             acts.push(if m == PermMode::Bypass { SAct::RequestBypass } else { SAct::SetMode(m) });
         }
         egui::Frame::new().inner_margin(egui::Margin { left: 26, right: 0, top: 0, bottom: 6 }).show(ui, |ui| {
-            ui.add(egui::Label::new(RichText::new(desc).size(13.0).color(MUTED)).wrap());
+            ui.add(egui::Label::new(RichText::new(desc).size(13.0).color(MUTED())).wrap());
         });
     }
     if c.bypass_confirm {
-        card(RAISED, Stroke::new(1.5, WARNING)).show(ui, |ui| {
+        card(RAISED(), Stroke::new(1.5, WARNING())).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
-                icon(ui.painter(), Icon::Warn, r.center(), 10.0, WARNING);
-                ui.add(egui::Label::new(RichText::new("Brian will delete, send, buy and run commands without asking. Esc still stops it.").color(WARNING)).wrap());
+                icon(ui.painter(), Icon::Warn, r.center(), 10.0, WARNING());
+                ui.add(egui::Label::new(RichText::new("Brian will delete, send, buy and run commands without asking. Esc still stops it.").color(WARNING())).wrap());
             });
             ui.horizontal(|ui| {
                 if button(ui, "Turn on", Btn::Primary, None, true, Some(100.0)).clicked() {
@@ -1503,18 +1578,22 @@ mod tests {
 
     #[test]
     fn text_contrast_is_at_least_4_5() {
-        for bg in [BG, PANEL, RAISED, HOVER, Color32::from_rgb(0x1F, 0x2E, 0x27)] {
-            for fg in [TEXT, MUTED, SUCCESS, WARNING, ERROR] {
+        for light in [true, false] {
+        pal::set_light(light);
+        for bg in [BG(), PANEL(), RAISED(), HOVER()] {
+            for fg in [TEXT(), MUTED(), SUCCESS(), WARNING(), ERROR()] {
                 assert!(ratio(fg, bg) >= 4.5, "{fg:?} on {bg:?} = {}", ratio(fg, bg));
             }
         }
-        for fill in [ACCENT, ACCENT_HOVER, ACCENT_PRESSED] {
-            assert!(ratio(ON_ACCENT, fill) >= 4.5, "on accent {fill:?} = {}", ratio(ON_ACCENT, fill));
+        for fill in [ACCENT(), ACCENT_HOVER(), ACCENT_PRESSED()] {
+            assert!(ratio(ON_ACCENT(), fill) >= 4.5, "on accent {fill:?} = {}", ratio(ON_ACCENT(), fill));
         }
-        for fill in [RECORD, Color32::from_rgb(0xA0, 0x3A, 0x31), Color32::from_rgb(0xB1, 0x42, 0x3A)] {
+        for fill in [RECORD(), Color32::from_rgb(0xA0, 0x3A, 0x31), Color32::from_rgb(0xB1, 0x42, 0x3A)] {
             assert!(ratio(Color32::WHITE, fill) >= 4.5, "white on {fill:?} = {}", ratio(Color32::WHITE, fill));
         }
-        assert!(ratio(ACCENT, BG) >= 3.0, "focus ring / accent graphics against the background");
+        assert!(ratio(ACCENT(), BG()) >= 3.0, "focus ring / accent graphics against the background");
+        }
+        pal::set_light(true);
     }
 }
 
@@ -1619,12 +1698,12 @@ mod plain_tests {
 
 /// The one line that replaces the old buttons: how to talk, and the live state while the key is held.
 fn talk_line(ui: &mut Ui, v: &MainView) {
-    let stroke = Stroke::new(1.0, if v.recording { RECORD } else { BORDER });
-    card(if v.recording { RAISED } else { PANEL }, stroke).show(ui, |ui| {
+    let stroke = Stroke::new(1.0, if v.recording { RECORD() } else { BORDER() });
+    card(if v.recording { RAISED() } else { PANEL() }, stroke).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
-            icon(ui.painter(), if v.recording { Icon::Ear } else { Icon::Mic }, r.center(), 11.0, if v.recording { RECORD } else { ACCENT });
+            icon(ui.painter(), if v.recording { Icon::Ear } else { Icon::Mic }, r.center(), 11.0, if v.recording { RECORD() } else { ACCENT() });
             ui.vertical(|ui| {
                 if v.recording {
                     ui.label(RichText::new("Listening. Release to send").size(16.0).strong());
@@ -1640,7 +1719,7 @@ fn talk_line(ui: &mut Ui, v: &MainView) {
                 } else {
                     "Double-click the bubble to start and stop talking.".to_string()
                 };
-                ui.label(RichText::new(sub).size(13.0).color(MUTED));
+                ui.label(RichText::new(sub).size(13.0).color(MUTED()));
             });
         });
         if v.recording {
@@ -1682,14 +1761,14 @@ pub fn talk_key_row(ui: &mut Ui, pick: PickView, talk_label: &str, pick_msg: Opt
             }
         }
         PickView::Warn(k) => {
-            card(RAISED, Stroke::new(1.5, WARNING)).show(ui, |ui| {
+            card(RAISED(), Stroke::new(1.5, WARNING())).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
-                    icon(ui.painter(), Icon::Warn, r.center(), 9.0, WARNING);
-                    ui.label(RichText::new(format!("Use {k} as the talk key?")).strong().color(WARNING));
+                    icon(ui.painter(), Icon::Warn, r.center(), 9.0, WARNING());
+                    ui.label(RichText::new(format!("Use {k} as the talk key?")).strong().color(WARNING()));
                 });
-                ui.add(egui::Label::new(RichText::new(crate::hotkey::WARNING_TEXT).color(TEXT)).wrap());
+                ui.add(egui::Label::new(RichText::new(crate::hotkey::WARNING_TEXT).color(TEXT())).wrap());
                 ui.horizontal(|ui| {
                     if button(ui, "Use it anyway", Btn::Primary, Some(Icon::Check), true, Some(150.0)).clicked() {
                         acts.push(SAct::TalkWarnYes);
@@ -1702,7 +1781,7 @@ pub fn talk_key_row(ui: &mut Ui, pick: PickView, talk_label: &str, pick_msg: Opt
         }
     }
     if let Some((ok, m)) = pick_msg {
-        ui.add(egui::Label::new(RichText::new(m).size(13.0).color(if ok { SUCCESS } else { WARNING })).wrap());
+        ui.add(egui::Label::new(RichText::new(m).size(13.0).color(if ok { SUCCESS() } else { WARNING() })).wrap());
     }
     ui.add_space(S1);
 }
@@ -1711,21 +1790,21 @@ pub fn talk_key_row(ui: &mut Ui, pick: PickView, talk_label: &str, pick_msg: Opt
 fn say_card(ui: &mut Ui, kind: crate::speech::BoxKind, text: &str) {
     use crate::speech::BoxKind as K;
     let (ic, col) = match kind {
-        K::Error => (Icon::Cross, ERROR),
-        K::Listening => (Icon::Ear, ACCENT),
-        K::Heard => (Icon::Mic, MUTED),
-        K::Progress => (Icon::Dots, MUTED),
-        K::Say => (Icon::Speaker, ACCENT),
+        K::Error => (Icon::Cross, ERROR()),
+        K::Listening => (Icon::Ear, ACCENT()),
+        K::Heard => (Icon::Mic, MUTED()),
+        K::Progress => (Icon::Dots, MUTED()),
+        K::Say => (Icon::Speaker, ACCENT()),
     };
-    card(PANEL, Stroke::new(1.0, BORDER)).show(ui, |ui| {
+    card(PANEL(), Stroke::new(1.0, BORDER())).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_top(|ui| {
             let (r, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
             icon(ui.painter(), ic, Pos2::new(r.center().x, r.top() + 11.0), 9.0, col);
             let c = match kind {
-                K::Error => ERROR,
-                K::Progress => MUTED,
-                _ => TEXT,
+                K::Error => ERROR(),
+                K::Progress => MUTED(),
+                _ => TEXT(),
             };
             ui.add(egui::Label::new(RichText::new(clip(text, 400)).size(15.0).color(c)).wrap());
         });

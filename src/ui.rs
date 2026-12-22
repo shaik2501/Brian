@@ -30,13 +30,14 @@ pub fn run(settings: Settings, instance: crate::single::Instance) -> anyhow::Res
         egui::IconData { rgba, width: 128, height: 128 }
     };
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title("Brian").with_inner_size([560.0, 720.0]).with_min_inner_size([380.0, 480.0]).with_icon(icon),
+        viewport: egui::ViewportBuilder::default().with_title("Brian").with_inner_size([900.0, 760.0]).with_min_inner_size([380.0, 480.0]).with_icon(icon),
         ..Default::default()
     };
     let r = eframe::run_native(
         "Brian",
         options,
         Box::new(move |cc| {
+            view::pal::choose(&crate::settings::Settings::load().appearance);
             view::apply_theme(&cc.egui_ctx);
             exclude_from_capture(cc);
             if let Some(rs) = &cc.wgpu_render_state {
@@ -180,7 +181,12 @@ struct BrianApp {
     faces: HashMap<u8, egui::TextureHandle>,
     flash: Option<(Face, Instant)>,
     // settings page
-    settings_open: bool,
+    page: crate::pages::Page,
+    theme_applied: String,
+    hist: Vec<crate::history::Entry>,
+    hist_at: Option<Instant>,
+    hist_ui: crate::pages::HistUi,
+    usage_limits: (u32, u32),
     section: Section,
     mem_ui: view::MemUi,
     rules_ui: view::RulesUi,
@@ -275,7 +281,12 @@ impl BrianApp {
             level: 0.0,
             faces: HashMap::new(),
             flash: None,
-            settings_open: false,
+            page: crate::pages::Page::Home,
+            theme_applied: String::new(),
+            hist: Vec::new(),
+            hist_at: None,
+            hist_ui: crate::pages::HistUi::default(),
+            usage_limits: (0, 0),
             section: Section::General,
             mem_ui: view::MemUi::default(),
             rules_ui: view::RulesUi::default(),
@@ -893,15 +904,98 @@ impl BrianApp {
                 UiAct::Run => self.submit_text(),
                 UiAct::Stop => self.stop_task(),
                 UiAct::Continue => self.agent.control(Control::Continue),
-                UiAct::OpenSettings => {
-                    self.settings_open = true;
+                UiAct::OpenSettings => self.go_page(crate::pages::page_for_open_settings()),
+                UiAct::Allow(id) => self.answer_permission(id, true, false),
+                UiAct::Deny(id) => self.answer_permission(id, false, false),
+            }
+        }
+    }
+
+    // ---- pages ----
+
+    /// Every way to another page goes through here (the gear button, the sidebar, the tray).
+    fn go_page(&mut self, p: crate::pages::Page) {
+        use crate::pages::Page;
+        if self.page == Page::Settings && p != Page::Settings {
+            self.cancel_pick("");
+        }
+        match p {
+            Page::Settings => {
+                if self.page != Page::Settings {
                     self.edit = self.settings.read().unwrap().clone();
                     self.mics = audio::input_devices();
                     self.ensure_tts();
                 }
-                UiAct::Allow(id) => self.answer_permission(id, true, false),
-                UiAct::Deny(id) => self.answer_permission(id, false, false),
             }
+            Page::Activity => {
+                self.hist = crate::history::load();
+                self.hist_at = Some(Instant::now());
+            }
+            Page::Usage => {
+                let s = self.settings.read().unwrap();
+                self.usage_limits = (s.usage_rpm, s.usage_rpd);
+            }
+            Page::Home => {}
+        }
+        self.page = p;
+    }
+
+    fn sidebar_footer(&self) -> String {
+        let s = self.settings.read().unwrap();
+        let used: u64 = crate::usage::snapshot().today(&crate::usage::day_key(crate::memory::Now::system().unix, crate::memory::Now::system().tz_min)).values().map(|c| c.requests).sum();
+        crate::pages::footer_line(&s.vision_engine, used, s.usage_rpd)
+    }
+
+    fn usage_screen(&mut self, ui: &mut egui::Ui) {
+        let (engine, rpm, rpd) = {
+            let s = self.settings.read().unwrap();
+            (s.vision_engine.clone(), s.usage_rpm, s.usage_rpd)
+        };
+        let now = crate::memory::Now::system();
+        let day = crate::usage::day_key(now.unix, now.tz_min);
+        let store = crate::usage::snapshot();
+        let v = crate::pages::UsageView { store: &store, month: day[..7].to_string(), today: day, per_minute: crate::usage::per_minute(), rpm, rpd, last_429: store.last_429.map(|t| crate::history::when(t, now.tz_min)), engine: &engine };
+        let mut limits = self.usage_limits;
+        let act = crate::pages::usage_page(ui, &v, &mut limits);
+        self.usage_limits = limits;
+        if let Some(crate::pages::UsageAct::SaveLimits(a, b)) = act {
+            let mut s = self.settings.write().unwrap();
+            s.usage_rpm = a;
+            s.usage_rpd = b;
+            let _ = s.save();
+        }
+    }
+
+    fn activity_screen(&mut self, ui: &mut egui::Ui) {
+        if self.hist_at.map_or(true, |t| t.elapsed() > Duration::from_secs(3)) {
+            self.hist = crate::history::load();
+            self.hist_at = Some(Instant::now());
+        }
+        let tz = crate::memory::Now::system().tz_min;
+        let all = std::mem::take(&mut self.hist);
+        let act = crate::pages::activity_page(ui, &all, &mut self.hist_ui, tz);
+        self.hist = all;
+        match act {
+            Some(crate::pages::HistAct::Delete(id)) => {
+                crate::history::delete(id);
+                self.hist = crate::history::load();
+            }
+            Some(crate::pages::HistAct::DeleteAll) => {
+                crate::history::delete_all();
+                self.hist.clear();
+            }
+            Some(crate::pages::HistAct::Export(md)) => {
+                let list = crate::history::filter(&self.hist, &self.hist_ui.query, &self.hist_ui.outcome);
+                let text = crate::history::export(&list, md, tz);
+                let dir = crate::files::known_folder("Documents").unwrap_or_else(|| std::path::PathBuf::from("."));
+                let name = format!("Brian-activity-{}.{}", crate::usage::day_key(crate::memory::Now::system().unix, tz), if md { "md" } else { "txt" });
+                let p = dir.join(name);
+                self.hist_ui.msg = Some(match std::fs::write(&p, text) {
+                    Ok(()) => format!("Saved {}", p.display()),
+                    Err(e) => format!("Could not save: {e}"),
+                });
+            }
+            None => {}
         }
     }
 
@@ -1171,7 +1265,7 @@ impl BrianApp {
             view::permission_card(ui, &cf, &mut acts);
         }
         if let Some(r) = self.log.iter().rev().find(|r| !matches!(r.kind, Kind::Latency)) {
-            ui.add(egui::Label::new(RichText::new(&r.text).color(MUTED)).truncate());
+            ui.add(egui::Label::new(RichText::new(&r.text).color(MUTED())).truncate());
         }
         self.apply_acts(acts);
     }
@@ -1279,7 +1373,7 @@ impl BrianApp {
             match a {
                 SAct::Close => {
                     self.cancel_pick("");
-                    self.settings_open = false;
+                    self.page = crate::pages::Page::Home;
                 }
                 SAct::Quit => self.quit(ctx, "Quit Brian (Settings)"),
                 SAct::TestKey => {
@@ -1623,14 +1717,43 @@ impl eframe::App for BrianApp {
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = &root.ctx().clone();
         let now = ctx.input(|i| i.time);
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin::same(MARGIN as i8))).show(root, |ui| {
-            if self.compact {
-                self.compact_ui(ui);
-            } else if self.settings_open {
-                self.settings_screen(ui, ctx);
-            } else {
-                self.main_screen(ui, now);
+        // light, dark or Windows' choice (applied again only when it changes)
+        let want = self.settings.read().unwrap().appearance.clone();
+        if want != self.theme_applied {
+            view::pal::choose(&want);
+            view::apply_theme(ctx);
+            self.theme_applied = want;
+        }
+        if self.compact {
+            egui::CentralPanel::default().frame(egui::Frame::new().fill(BG()).inner_margin(egui::Margin::same(MARGIN as i8))).show(root, |ui| self.compact_ui(ui));
+            return;
+        }
+        use crate::pages::{self, Page, SideAct};
+        let pref = self.settings.read().unwrap().sidebar_collapsed;
+        let collapsed = pages::collapsed_for(ctx.content_rect().width(), pref);
+        let target = if collapsed { pages::SIDEBAR_W_COLLAPSED } else { pages::SIDEBAR_W };
+        let rm = self.reduce_motion;
+        let sw = ctx.animate_value_with_time(egui::Id::new("sidebar_w"), target, if rm { 0.0 } else { 0.16 });
+        let footer = self.sidebar_footer();
+        let cur = self.page;
+        let mut side_act = None;
+        egui::Panel::left("sidebar").exact_size(sw).resizable(false).frame(egui::Frame::new().fill(PANEL()).stroke(egui::Stroke::new(1.0, BORDER()))).show(root, |ui| {
+            side_act = pages::sidebar(ui, cur, collapsed, &footer, rm);
+        });
+        match side_act {
+            Some(SideAct::Go(p)) => self.go_page(p),
+            Some(SideAct::ToggleCollapse) => {
+                let mut s = self.settings.write().unwrap();
+                s.sidebar_collapsed = !s.sidebar_collapsed;
+                let _ = s.save();
             }
+            None => {}
+        }
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(BG()).inner_margin(egui::Margin::same(MARGIN as i8))).show(root, |ui| match self.page {
+            Page::Settings => self.settings_screen(ui, ctx),
+            Page::Activity => self.activity_screen(ui),
+            Page::Usage => self.usage_screen(ui),
+            Page::Home => self.main_screen(ui, now),
         });
     }
 }
@@ -1724,7 +1847,7 @@ pub fn ui_preview(dir: &str) -> anyhow::Result<()> {
             let tex = face_tex.get(&(face as u8)).unwrap().clone();
             let hint = String::new();
             let img = r.render(w, h, ppp, |ui| {
-                egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin::same(MARGIN as i8))).show(ui, |ui| {
+                egui::CentralPanel::default().frame(egui::Frame::new().fill(BG()).inner_margin(egui::Margin::same(MARGIN as i8))).show(ui, |ui| {
                     let confirm = if conf { Some(ConfirmInfo { id: 1, desc: perm_desc, remember: Some("send in Gmail"), hint: &hint }) } else { None };
                     let mut v = MainView { face: Some(&tex), state: face, status, ptt: "F9", recording: rec, busy, bypass: false, hotkey_err: None, waiting_answer: conf, level: if rec { 0.22 } else { 0.0 }, say, confirm, rows: &rows, details: &mut details, input: &mut input, gear_rect: &mut gear, reduce_motion: false, saved: None };
                     view::main_screen(ui, &mut v);
@@ -1800,6 +1923,7 @@ pub fn ui_preview(dir: &str) -> anyhow::Result<()> {
             }
         }
     }
+    preview_pages(dir, &mut outputs)?;
     std::fs::write(format!("{dir}/coords.txt"), &coords)?;
     print!("{coords}");
     for o in outputs {
@@ -1977,7 +2101,7 @@ fn render_settings(r: &mut crate::preview::Renderer, w: f32, h: f32, ppp: f32, s
     let mut mem_ui = view::MemUi::default();
     let mut rules_ui = view::RulesUi::default();
     r.render(w, h, ppp, |ui| {
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin::same(MARGIN as i8))).show(ui, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(BG()).inner_margin(egui::Margin::same(MARGIN as i8))).show(ui, |ui| {
             let mut cx = SettingsCtx {
                 edit: &mut edit,
                 models: &["gemini-3.1-flash-lite".to_string()],
@@ -2015,7 +2139,8 @@ mod layout_tests {
 
     /// Rightmost column (physical px) holding anything other than the page background, between the title and the footer.
     fn rightmost(img: &image::RgbaImage, ppp: f32) -> u32 {
-        let bg = [0x14u8, 0x17, 0x1C];
+        let b = crate::view::pal::BG();
+        let bg = [b.r(), b.g(), b.b()];
         let (y0, y1) = ((64.0 * ppp) as u32, img.height() - (64.0 * ppp) as u32);
         let mut right = 0;
         for y in y0..y1 {
@@ -2057,4 +2182,102 @@ mod layout_tests {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------- --ui-preview pages (sidebar, light and dark)
+
+/// Renders the shell (sidebar plus a page) for both themes at 1280x800 with fake data.
+fn preview_pages(dir: &str, outputs: &mut Vec<String>) -> anyhow::Result<()> {
+    use crate::pages::{self, Page};
+    use view::*;
+    let (w, h) = (1280.0f32, 800.0f32);
+    let mut r = crate::preview::Renderer::new();
+    let hint = String::new();
+    let voices = tts::voices_from_names(&tts::SPEAKER_NAMES.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    let now = 1_766_400_000i64;
+    let ent = |i: i64, cmd: &str, out: &str, acts: &[&str]| crate::history::Entry { id: i as u64, ts: now - i * 3600, command: cmd.into(), app: "chrome.exe".into(), window: "Lofi mix - YouTube".into(), outcome: out.into(), steps: 4, secs: 14, engine: "Gemini".into(), tokens: 5200, actions: acts.iter().map(|s| s.to_string()).collect() };
+    let hist = vec![
+        ent(1, "play some lofi on YouTube", "Done", &["Opened Chrome", "Typed 'lofi'", "Pressed Enter"]),
+        ent(2, "move my three newest PDFs to Documents", "Done", &["Files: moved 3 files to Documents"]),
+        ent(3, "send the report to Sam", "Denied", &["Asked before sending, you said no"]),
+        ent(4, "open the settings page", "Stopped", &["Opened Settings"]),
+    ];
+    let mut store = crate::usage::Store::default();
+    let c = crate::usage::Counts { requests: 37, prompt: 120_000, output: 4_200, thinking: 9_000, total: 133_200 };
+    store.record("2026-12-22", "gemini-3.1-flash-lite", &c);
+    store.record("2026-12-21", "gemini-3.1-flash-lite", &c);
+    store.record_local("2026-12-22");
+    store.last_429 = Some(now - 5400);
+    for (theme, light) in [("light", true), ("dark", false)] {
+        pal::set_light(light);
+        view::apply_theme(&r.ctx);
+        let mut face_tex: HashMap<u8, egui::TextureHandle> = HashMap::new();
+        for f in [Face::Idle, Face::Working] {
+            face_tex.insert(f as u8, r.ctx.load_texture(format!("pf{theme}{}", f as u8), view::face_image(f, 256), egui::TextureOptions::LINEAR));
+        }
+        let rows_data: Vec<(RowKind, String, String)> = vec![
+            (RowKind::Heard, "Open Gmail and read the latest email from Sam".into(), String::new()),
+            (RowKind::Ok, view::plain_action("open_url https://mail.google.com", true), "412 ms".into()),
+            (RowKind::Ok, view::plain_action("left click x1 at (400,300) [First email]", true), "96 ms".into()),
+        ];
+        let perm_desc = "Press \"Send message\" on Gmail (Chrome)?\nTo: sam@example.com";
+        let mut shots: Vec<(String, Page, Option<Section>, &str)> = vec![
+            ("home-idle".into(), Page::Home, None, "idle"),
+            ("home-running".into(), Page::Home, None, "running"),
+            ("home-permission".into(), Page::Home, None, "perm"),
+            ("home-saved-toast".into(), Page::Home, None, "saved"),
+            ("activity".into(), Page::Activity, None, ""),
+            ("usage".into(), Page::Usage, None, ""),
+        ];
+        for s in Section::ALL {
+            shots.push((format!("settings-{}", s.label().to_lowercase().replace(' ', "-").replace('&', "and")), Page::Settings, Some(s), ""));
+        }
+        for (name, page, sec, mode) in shots {
+            let tex = face_tex.get(&(if mode == "running" || mode == "perm" { Face::Working } else { Face::Idle } as u8)).unwrap().clone();
+            let img = r.render(w, h, 1.0, |ui| {
+                egui::Panel::left("sidebar").exact_size(pages::SIDEBAR_W).resizable(false).frame(egui::Frame::new().fill(PANEL()).stroke(egui::Stroke::new(1.0, BORDER()))).show(ui, |ui| {
+                    pages::sidebar(ui, page, false, "Gemini today: 37 / 500", false);
+                });
+                egui::CentralPanel::default().frame(egui::Frame::new().fill(BG()).inner_margin(egui::Margin::same(MARGIN as i8))).show(ui, |ui| match page {
+                    Page::Home => {
+                        let busy = mode == "running" || mode == "perm";
+                        let rows: Vec<ViewRow> = if busy { rows_data.iter().map(|(k, t, d)| ViewRow { kind: *k, text: t, detail: d, alpha: 1.0 }).collect() } else { vec![] };
+                        let (mut details, mut input, mut gear) = (false, String::new(), Rect::NOTHING);
+                        let confirm = if mode == "perm" { Some(ConfirmInfo { id: 1, desc: perm_desc, remember: Some("send in Gmail"), hint: &hint }) } else { None };
+                        let saved = if mode == "saved" { Some((1u64, "Moved 3 files to Documents")) } else { None };
+                        let face = if busy { Face::Working } else { Face::Idle };
+                        let mut v = MainView { face: Some(&tex), state: face, status: if busy { "Looking at the screen" } else { "Idle" }, ptt: "F9", recording: false, busy, bypass: false, hotkey_err: None, waiting_answer: mode == "perm", level: 0.0, say: None, confirm, rows: &rows, details: &mut details, input: &mut input, gear_rect: &mut gear, reduce_motion: false, saved };
+                        view::main_screen(ui, &mut v);
+                    }
+                    Page::Activity => {
+                        let mut st = pages::HistUi::default();
+                        pages::activity_page(ui, &hist, &mut st, 0);
+                    }
+                    Page::Usage => {
+                        let v = pages::UsageView { store: &store, today: "2026-12-22".into(), month: "2026-12".into(), per_minute: 4, rpm: 15, rpd: 500, last_429: Some("2026-12-22 09:30".into()), engine: "gemini" };
+                        let mut lim = (15, 500);
+                        pages::usage_page(ui, &v, &mut lim);
+                    }
+                    Page::Settings => {
+                        let mut edit = Settings::default();
+                        edit.api_key = "preview-not-a-real-key".into();
+                        edit.appearance = theme.to_string();
+                        let mut vui = VoiceUi::default();
+                        let (mut reduce, mut cursor, mut bub, mut show_key) = (false, true, true, false);
+                        let allowed = vec![crate::perms::Allowed { category: "send".into(), place: "mail.google.com".into(), command: String::new() }];
+                        let mut section = sec.unwrap_or(Section::General);
+                        let mem_view = view::MemView::default();
+                        let (mut mem_ui, mut rules_ui) = (view::MemUi::default(), view::RulesUi::default());
+                        let mut cx = SettingsCtx { edit: &mut edit, models: &["gemini-3.1-flash-lite".to_string()], mics: &["Microphone Array (Realtek)".to_string()], show_key: &mut show_key, testing: false, test_msg: Some((true, "Key works. 42 models found.")), save_msg: Some((true, "Saved")), live_mode: PermMode::Remember, allowed: &allowed, bypass_confirm: false, voices: &voices, voice_ui: &mut vui, playing: None, tts_note: "", reduce_motion: &mut reduce, show_cursor: &mut cursor, bubble_on: &mut bub, talk_label: "F9", pick: PickView::Idle, pick_msg: None, mem: &mem_view, mem_ui: &mut mem_ui, rules_ui: &mut rules_ui };
+                        view::settings_page(ui, &mut section, &mut cx);
+                    }
+                });
+            });
+            let p = format!("{dir}/{theme}-{name}.png");
+            img.save(&p)?;
+            outputs.push(p);
+        }
+    }
+    pal::set_light(true);
+    Ok(())
 }

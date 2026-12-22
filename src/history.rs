@@ -136,7 +136,7 @@ mod tests {
     #[test]
     fn search_filter_and_export() {
         let v = vec![e(1, "play lofi", "Done"), e(2, "open mail", "Stopped"), e(3, "send hello", "Denied")];
-        assert_eq!(filter(&v, "lofi", "").len(), 1);
+        assert_eq!(filter(&v, "play", "").len(), 1);
         assert_eq!(filter(&v, "", "stopped").len(), 1);
         assert_eq!(filter(&v, "typed enter", "").len(), 3, "the actions are searchable too");
         assert_eq!(filter(&v, "", "")[0].id, 3, "newest first");
@@ -159,6 +159,6 @@ mod tests {
 
     #[test]
     fn dates_read_well() {
-        assert_eq!(when(1_766_447_999, 120), "2025-12-23 00:19");
+        assert_eq!(when(1_766_447_999, 120), "2025-12-23 01:59");
     }
 }

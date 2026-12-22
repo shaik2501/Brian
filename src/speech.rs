@@ -8,7 +8,7 @@
 //! takes focus, is excluded from screen capture and is hidden for the instant of Brian's own clicks.
 
 use crate::overlay::{load_font, paint, rounded_rect};
-use crate::view::pal;
+use crate::view::dark as pal;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
