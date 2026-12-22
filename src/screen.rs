@@ -174,3 +174,129 @@ pub fn thumb_diff(a: &[u8], b: &[u8]) -> f32 {
 pub fn thumb_changed(a: &[u8], b: &[u8]) -> bool {
     a.len() != b.len() || a.iter().zip(b).any(|(x, y)| (*x as i32 - *y as i32).abs() > 8)
 }
+
+/// A full-resolution grayscale copy of a region of the screen (the work window), for noticing small changes.
+#[derive(Clone)]
+pub struct Fine {
+    pub w: usize,
+    pub h: usize,
+    pub luma: Vec<u8>,
+}
+
+/// Grab `region` (screen pixels: left, top, right, bottom; None = the whole selection) at full resolution.
+pub fn fine(sel: Sel, region: Option<(i32, i32, i32, i32)>) -> Result<Fine> {
+    let g = grab(sel)?;
+    let (gw, gh) = (g.w as i32, g.h as i32);
+    let (l, t, r, b) = match region {
+        Some((l, t, r, b)) => ((l - g.x).clamp(0, gw), (t - g.y).clamp(0, gh), (r - g.x).clamp(0, gw), (b - g.y).clamp(0, gh)),
+        None => (0, 0, gw, gh),
+    };
+    let (l, t, r, b) = if r - l < 8 || b - t < 8 { (0, 0, gw, gh) } else { (l, t, r, b) };
+    let (w, h) = ((r - l) as usize, (b - t) as usize);
+    let mut luma = Vec::with_capacity(w * h);
+    for y in t..b {
+        let row = (y as usize * g.w as usize + l as usize) * 4;
+        for x in 0..w {
+            let i = row + x * 4;
+            luma.push(((g.rgba[i] as u32 * 77 + g.rgba[i + 1] as u32 * 150 + g.rgba[i + 2] as u32 * 29) >> 8) as u8);
+        }
+    }
+    Ok(Fine { w, h, luma })
+}
+
+/// Did something real change between two grabs of the same region? Every pixel is compared. A thin blinking caret
+/// (a line only a few pixels wide) is not a change; a 13 px tick or a 14 px change of text is.
+pub fn fine_changed(a: &Fine, b: &Fine) -> bool {
+    if a.w != b.w || a.h != b.h || a.luma.len() != b.luma.len() {
+        return true;
+    }
+    let (mut minx, mut miny, mut maxx, mut maxy, mut n) = (usize::MAX, usize::MAX, 0usize, 0usize, 0usize);
+    for y in 0..a.h {
+        let row = y * a.w;
+        for x in 0..a.w {
+            if (a.luma[row + x] as i32 - b.luma[row + x] as i32).abs() > 24 {
+                n += 1;
+                minx = minx.min(x);
+                maxx = maxx.max(x);
+                miny = miny.min(y);
+                maxy = maxy.max(y);
+            }
+        }
+    }
+    n >= 10 && maxx + 1 - minx >= 5 && maxy + 1 - miny >= 5
+}
+
+#[cfg(test)]
+mod fine_tests {
+    use super::*;
+
+    fn blank(w: usize, h: usize) -> Fine {
+        Fine { w, h, luma: vec![235; w * h] }
+    }
+
+    fn draw(f: &mut Fine, x0: usize, y0: usize, w: usize, h: usize, v: u8) {
+        for y in y0..y0 + h {
+            for x in x0..x0 + w {
+                f.luma[y * f.w + x] = v;
+            }
+        }
+    }
+
+    /// OFF -> ON: the knob moves inside a 14 x 13 switch (the pill is drawn in both states)
+    fn switch(f: &mut Fine, x: usize, y: usize, on: bool) {
+        draw(f, x, y, 14, 13, 150);
+        if on { draw(f, x + 7, y + 2, 5, 9, 20) } else { draw(f, x + 2, y + 2, 5, 9, 20) }
+    }
+
+    #[test]
+    fn a_14_by_13_px_change_is_noticed_at_every_position() {
+        for off in 0..100usize {
+            let (x, y) = (30 + off * 7 % 331, 20 + off * 13 % 233);
+            let (mut a, mut b) = (blank(400, 300), blank(400, 300));
+            switch(&mut a, x, y, false);
+            switch(&mut b, x, y, true);
+            assert!(fine_changed(&a, &b), "switch at ({x},{y})");
+        }
+    }
+
+    #[test]
+    fn a_13_by_13_px_tick_is_noticed_at_every_position() {
+        for off in 0..100usize {
+            let (x, y) = (10 + off * 11 % 367, 15 + off * 7 % 261);
+            let (mut a, mut b) = (blank(400, 300), blank(400, 300));
+            for f in [&mut a, &mut b] {
+                draw(f, x, y, 13, 1, 90);
+                draw(f, x, y + 12, 13, 1, 90);
+                draw(f, x, y, 1, 13, 90);
+                draw(f, x + 12, y, 1, 13, 90);
+            }
+            // the tick mark: two short diagonal strokes, about 20 px
+            for i in 0..4 {
+                b.luma[(y + 6 + i) * 400 + x + 3 + i] = 20;
+                b.luma[(y + 9 - i) * 400 + x + 6 + i + 1] = 20;
+                b.luma[(y + 7 + i) * 400 + x + 3 + i] = 20;
+            }
+            for i in 0..4 {
+                b.luma[(y + 6 - i) * 400 + x + 10 - i + 1] = 20;
+                b.luma[(y + 7 - i) * 400 + x + 10 - i + 1] = 20;
+            }
+            assert!(fine_changed(&a, &b), "tick at ({x},{y})");
+        }
+    }
+
+    #[test]
+    fn a_blinking_caret_2_by_18_px_is_not_a_change() {
+        for off in 0..100usize {
+            let (x, y) = (5 + off * 13 % 380, 5 + off * 17 % 270);
+            let (a, mut b) = (blank(400, 300), blank(400, 300));
+            draw(&mut b, x, y, 2, 18, 20);
+            assert!(!fine_changed(&a, &b), "caret at ({x},{y})");
+        }
+    }
+
+    #[test]
+    fn identical_grabs_and_different_sizes() {
+        assert!(!fine_changed(&blank(50, 50), &blank(50, 50)));
+        assert!(fine_changed(&blank(50, 50), &blank(60, 50)));
+    }
+}

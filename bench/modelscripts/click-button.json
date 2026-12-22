@@ -1,0 +1,1 @@
+{"steps":[{"calls":[{"name":"click","x":222,"y":315,"target":"Archive later button"}]},{"calls":[{"name":"done","summary":"Clicked the Archive later button on the practice page."}]}]}

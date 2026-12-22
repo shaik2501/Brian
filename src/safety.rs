@@ -821,3 +821,27 @@ mod page_tile_tests {
         assert!(page_tiles(&[("Button", "Back")]).is_empty());
     }
 }
+
+/// The element list of a browser window holds only the browser's own buttons and tabs: the page's accessibility tree
+/// is built lazily and was not ready yet, so the list should be read again.
+pub fn only_browser_chrome(elems: &[(&str, &str)]) -> bool {
+    !elems.is_empty()
+        && elems.iter().all(|(ct, n)| {
+            let l = n.trim().to_lowercase();
+            *ct == "Tab" || *ct == "TabItem" || CHROME_UI.contains(&l.as_str()) || NOT_TILES.contains(&l.as_str()) || l == "address and search bar" || l.starts_with("search tabs") || l.contains("memory usage")
+        })
+}
+
+#[cfg(test)]
+mod chrome_only_tests {
+    use super::only_browser_chrome;
+    #[test]
+    fn a_list_with_only_browser_buttons_is_not_the_page() {
+        let chrome: Vec<(&str, &str)> = vec![("Button", "Minimize"), ("Button", "Back"), ("Edit", "Address and search bar"), ("Tab", "PRACTICE - Filing box tools - Memory usage - 18.1 MB"), ("Button", "New Tab")];
+        assert!(only_browser_chrome(&chrome));
+        let mut page = chrome.clone();
+        page.push(("Button", "Archive later"));
+        assert!(!only_browser_chrome(&page));
+        assert!(!only_browser_chrome(&[]));
+    }
+}

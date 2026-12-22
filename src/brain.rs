@@ -238,7 +238,7 @@ impl Watch {
             if prev.map_or(false, |p| p.keys == o.keys && !p.changed) {
                 return Some("the same action was repeated and the screen did not change".into());
             }
-            return Some("the action had no effect: the screen did not change".into());
+            return Some("Brian saw no change on the screen after the action (a very small change or one the picture does not show can be missed). First check whether the picture or the element states already show what you wanted; only if they do not, try another way".into());
         }
         // going back and forth between two states: A B A B
         let n = self.recent.len();

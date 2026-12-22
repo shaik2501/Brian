@@ -1,0 +1,14 @@
+{"steps":[
+{"calls":[{"name":"click_element","find":{"type":"Edit","name":"Search titles"}}]},
+{"calls":[{"name":"type_text","text":"river"}]},
+{"calls":[{"name":"click_element","find":{"type":"ComboBox","name":"cat"}}]},
+{"calls":[{"name":"click_element","find":{"type":"ListItem","name":"Maps"}}]},
+{"calls":[{"name":"click_element","find":{"type":"CheckBox","name":"Available only"}}]},
+{"calls":[{"name":"click_element","find":{"type":"Button","name":"Search"}}]},
+{"calls":[{"name":"click_element","find":{"name":"The River Atlas of Marrow Vale"}}]},
+{"calls":[{"name":"click_element","find":{"type":"Edit","name":"Shelf code"}}]},
+{"calls":[{"name":"type_text","text":"M-204"}]},
+{"calls":[{"name":"click_element","find":{"type":"Edit","name":"Year"}}]},
+{"calls":[{"name":"type_text","text":"1987"}]},
+{"calls":[{"name":"click_element","find":{"type":"Button","name":"Save log"}}]},
+{"calls":[{"name":"done","summary":"Opened the River Atlas of Marrow Vale and saved shelf code M-204 and year 1987."}]}]}

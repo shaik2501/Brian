@@ -20,6 +20,8 @@ param(
     # several runs share one settings folder (saved routines survive between them); default is a fresh folder per run
     [string]$KeepState = '',
     [switch]$UseWindowArg,
+    # play bench\modelscripts\<task>.json through a local pretend model instead of Gemini (needs Node, no requests are made)
+    [switch]$ModelScripts,
     [string]$MemorySeed,
     # which brain looks at the screen; written into the test's own settings.toml only
     [ValidateSet('gemini','local','gemini_then_local')][string]$Engine = 'gemini',
@@ -224,6 +226,16 @@ function Invoke-BenchTask {
             $o = Join-Path $work 'out.txt'; $e = Join-Path $work 'err.txt'
             $brianArgs = '--text "' + $Task.Command + '"'; if ($Task.ContainsKey('Answers')) { foreach ($a in $Task.Answers) { $brianArgs += ' --answer "' + $a + '"' } }
             if ($UseWindowArg) { $brianArgs += ' --window "' + $Task.Window + '"' }
+            if ($ModelScripts) {
+                $scriptFile = Join-Path $PSScriptRoot ('modelscripts\' + $Task.Name + '.json')
+                if (-not (Test-Path -LiteralPath $scriptFile)) { throw "no model script for $($Task.Name): $scriptFile" }
+                $mport = Get-Random -Minimum 20000 -Maximum 40000
+                $script:modelLog = Join-Path $rawDir ('{0}-{1}.model.txt' -f $Task.Name, $Rep)
+                if (Test-Path -LiteralPath $script:modelLog) { Remove-Item -LiteralPath $script:modelLog -Force }
+                $script:modelProc = Start-Process -FilePath 'node' -ArgumentList @((Join-Path $PSScriptRoot 'model-server.js'), $scriptFile, $mport, $script:modelLog) -WindowStyle Hidden -PassThru
+                Start-Sleep -Milliseconds 700
+                $env:BRIAN_TEST_INSTANCE = 'benchmodel'; $env:BRIAN_TEST_MODEL_URL = "http://127.0.0.1:$mport"; $env:GEMINI_API_KEY = 'test-dummy-key'
+            }
             $brian = Start-Process -FilePath $copy -ArgumentList $brianArgs -WorkingDirectory $work -WindowStyle Hidden -PassThru -RedirectStandardOutput $o -RedirectStandardError $e
             $lastPoll = 0
             while (-not $brian.HasExited) {
@@ -261,6 +273,7 @@ function Invoke-BenchTask {
         }
     } finally {
         if ($brian -and -not $brian.HasExited) { try { Stop-Process -Id $brian.Id -Force -ErrorAction SilentlyContinue } catch { } }
+        if ($script:modelProc) { try { Stop-Process -Id $script:modelProc.Id -Force -ErrorAction SilentlyContinue } catch { }; $script:modelProc = $null; Remove-Item Env:\BRIAN_TEST_MODEL_URL, Env:\BRIAN_TEST_INSTANCE, Env:\GEMINI_API_KEY -ErrorAction SilentlyContinue }
         Stop-OurChrome $profile $dbg
         try { $bl = Join-Path $work 'logs\brian.log'; if (Test-Path -LiteralPath $bl) { Copy-Item -LiteralPath $bl -Destination (Join-Path $rawDir ('{0}-{1}.brianlog.txt' -f $Task.Name, $Rep)) } } catch { }
         # the job's own trace (also written for headless runs)

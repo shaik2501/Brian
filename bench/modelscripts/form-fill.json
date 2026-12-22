@@ -1,0 +1,11 @@
+{"steps":[
+{"calls":[{"name":"click","x":185,"y":272,"target":"Full name field"}]},
+{"calls":[{"name":"type_text","text":"Mira Okafor"}]},
+{"calls":[{"name":"click_element","find":{"type":"ComboBox","name":"Department"}}]},
+{"calls":[{"name":"click_element","find":{"type":"ListItem","name":"Logistics"}}]},
+{"calls":[{"name":"click_element","find":{"type":"CheckBox","name":"Send me the staff newsletter"}}]},
+{"calls":[{"name":"click_element","find":{"name":"Start date"}}]},
+{"calls":[{"name":"type_text","text":"14 March 2027"}]},
+{"calls":[{"name":"click_element","find":{"type":"RadioButton","name":"Phone"}}]},
+{"calls":[{"name":"click_element","find":{"type":"Button","name":"Save profile"}}]},
+{"calls":[{"name":"done","summary":"The profile was saved."}]}]}

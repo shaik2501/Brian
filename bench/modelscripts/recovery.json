@@ -1,0 +1,1 @@
+{"steps":[{"calls":[{"name":"click","x":105,"y":318,"target":"Turn on sync"}]},{"calls":[{"name":"click_element","find":{"type":"Button","name":"Turn on sync"}}]},{"calls":[{"name":"done","summary":"Sync is turned on."}]}]}

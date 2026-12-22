@@ -2087,13 +2087,28 @@ fn gather_elems(s: &Settings, em: &Emitter, frame: &screen::Frame) -> (Vec<uia::
         return (Vec::new(), 0, String::new());
     }
     let t = Instant::now();
-    let elems = match uia::collect((frame.screen_x, frame.screen_y, frame.screen_w, frame.screen_h), 60, Duration::from_millis(150)) {
+    let collect = || uia::collect((frame.screen_x, frame.screen_y, frame.screen_w, frame.screen_h), 60, Duration::from_millis(150));
+    let mut elems = match collect() {
         Ok(v) => v,
         Err(e) => {
             em.log(format!("Element list skipped: {e}"));
             Vec::new()
         }
     };
+    // a browser builds its page tree on first use: a list of only toolbar buttons and tabs is read once more
+    {
+        let offered: Vec<(&str, &str)> = elems.iter().map(|e| (e.ctype, e.name.as_str())).collect();
+        if crate::safety::only_browser_chrome(&offered) {
+            drop(offered);
+            std::thread::sleep(Duration::from_millis(500));
+            if let Ok(v) = collect() {
+                if v.len() > elems.len() {
+                    em.log(format!("The page was not in the element list yet; read again ({} -> {} elements)", elems.len(), v.len()));
+                    elems = v;
+                }
+            }
+        }
+    }
     let ms = t.elapsed().as_millis();
     let win = apps::foreground_info().0;
     let names: Vec<String> = elems.iter().map(|e| e.name.clone()).collect();
@@ -2655,6 +2670,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
         let mut finished: Option<String> = None;
         let mut abort_rest = false;
         let mut prev_thumb: Option<Vec<u8>> = None;
+        let mut prev_fine: Option<screen::Fine> = None;
         let mut fg0: isize = 0;
         let mut settle_total: u128 = 0;
         let mut step_changed = false;
@@ -3522,6 +3538,11 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                 }
                 em.send(AgentEvent::Status("Acting".into()));
                 let enter_win = matches!(&action, Action::PressKeys { keys } if { let k = keys.to_lowercase(); k.split('+').any(|p| matches!(p.trim(), "enter" | "return" | "win" | "windows")) });
+                // the finer look is only inside the working window (the clock, the taskbar and other windows do not count)
+                let fine_region = if tgt.hwnd != 0 { Some(tgt.rect) } else { None };
+                if prev_fine.is_none() || enter_win {
+                    prev_fine = screen::fine(sel, fine_region).ok();
+                }
                 if prev_thumb.is_none() || enter_win {
                     prev_thumb = screen::thumb(sel).ok();
                     fg0 = foreground();
@@ -3619,6 +3640,9 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                             let screen_changed = match (&prev_thumb, &t) {
                                 (Some(a), Some(b)) => screen::thumb_changed(a, b),
                                 _ => false,
+                            } || match (&prev_fine, screen::fine(sel, fine_region).ok()) {
+                                (Some(a), Some(b)) => screen::fine_changed(a, &b),
+                                _ => false,
                             };
                             if screen_changed || foreground() != fgb || apps::foreground_info().0 != title0 || uia::focused_center() != focus0 {
                                 worked = true;
@@ -3707,12 +3731,19 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                     std::thread::sleep(Duration::from_millis(60));
                     screen::thumb(sel).ok()
                 };
+                let after_fine = screen::fine(sel, fine_region).ok();
                 let changed = match (&prev_thumb, &after) {
                     (Some(a), Some(b)) => screen::thumb_changed(a, b),
+                    _ => false,
+                } || match (&prev_fine, &after_fine) {
+                    (Some(a), Some(b)) => screen::fine_changed(a, b),
                     _ => false,
                 } || foreground() != fgb || r.as_ref().is_ok_and(|s| s.contains("is selected; type now"));
                 if after.is_some() {
                     prev_thumb = after;
+                }
+                if after_fine.is_some() {
+                    prev_fine = after_fine;
                 }
                 fg0 = foreground();
                 step_actions += 1;

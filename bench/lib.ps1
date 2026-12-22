@@ -296,7 +296,7 @@ $script:BenchTaskTable = @(
     @{ Name = 'profile-ask'; Page = 'profiles.html'; Window = 'Who'
        Title = 'Ask which profile, wait for the answer, then search'
        Command = 'In Chrome on the practice page, open the profile screen, then search for Dune on the home page.'
-       Answers = @('Ivy')
+       Answers = @('choose Ivy')
        Check = {
            param($ev, $out, $ctx)
            $p = @(Get-Acts $ev 'profile')

@@ -2,7 +2,46 @@ use anyhow::{anyhow, Result};
 use serde_json::Value;
 use std::{sync::OnceLock, time::Duration};
 
-const BASE: &str = "https://generativelanguage.googleapis.com/v1beta";
+const REAL_BASE: &str = "https://generativelanguage.googleapis.com/v1beta";
+
+/// The address of a local pretend model for tests: only with BRIAN_TEST_INSTANCE set and a host of exactly 127.0.0.1.
+pub fn test_model_url() -> Option<String> {
+    std::env::var("BRIAN_TEST_INSTANCE").ok().filter(|s| !s.trim().is_empty())?;
+    let u = std::env::var("BRIAN_TEST_MODEL_URL").ok()?;
+    accept_test_url(&u)
+}
+
+fn accept_test_url(u: &str) -> Option<String> {
+    let rest = u.strip_prefix("http://127.0.0.1:")?;
+    let port: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let after = &rest[port.len()..];
+    if port.is_empty() || !(after.is_empty() || after.starts_with('/')) {
+        return None;
+    }
+    Some(format!("http://127.0.0.1:{port}{}", after.trim_end_matches('/')))
+}
+
+fn base() -> String {
+    test_model_url().unwrap_or_else(|| REAL_BASE.to_string())
+}
+
+/// The key header value: the real key goes only to Google; a local pretend model gets a dummy word.
+fn key_for_send(key: &str) -> String {
+    if test_model_url().is_some() { "test-dummy-key".to_string() } else { key.to_string() }
+}
+
+#[cfg(test)]
+mod test_url_tests {
+    use super::accept_test_url;
+    #[test]
+    fn only_the_loopback_address_is_accepted() {
+        assert_eq!(accept_test_url("http://127.0.0.1:8765").as_deref(), Some("http://127.0.0.1:8765"));
+        assert_eq!(accept_test_url("http://127.0.0.1:8765/v1beta/").as_deref(), Some("http://127.0.0.1:8765/v1beta"));
+        for bad in ["http://localhost:8765", "http://127.0.0.1.evil.com:80", "http://127.0.0.1@evil.com:80", "https://127.0.0.1:8765", "http://127.0.0.1", "http://127.0.0.1:80evil", "http://10.0.0.1:80"] {
+            assert_eq!(accept_test_url(bad), None, "{bad}");
+        }
+    }
+}
 
 fn client() -> &'static reqwest::Client {
     static C: OnceLock<reqwest::Client> = OnceLock::new();
@@ -61,10 +100,10 @@ async fn generate_once(key: &str, model: &str, body: &Value, timeout_s: u64) -> 
         return Err((ApiError { status: CAP_STATUS, message: format!("request cap reached ({} requests, BRIAN_MAX_REQUESTS)", request_cap().unwrap_or(0)) }, None));
     }
     record(model);
-    let url = format!("{BASE}/models/{model}:generateContent");
+    let url = format!("{}/models/{model}:generateContent", base());
     let resp = client()
         .post(url)
-        .header("x-goog-api-key", key)
+        .header("x-goog-api-key", key_for_send(key))
         .timeout(Duration::from_secs(timeout_s.max(1)))
         .json(body)
         .send()
@@ -145,11 +184,11 @@ pub async fn list_models(key: &str) -> Result<Vec<String>> {
     let mut out = Vec::new();
     let mut token: Option<String> = None;
     loop {
-        let mut url = format!("{BASE}/models?pageSize=200");
+        let mut url = format!("{}/models?pageSize=200", base());
         if let Some(t) = &token {
             url.push_str(&format!("&pageToken={t}"));
         }
-        let resp = client().get(url).header("x-goog-api-key", key).send().await.map_err(|e| anyhow!("network error: {}", e.without_url()))?;
+        let resp = client().get(url).header("x-goog-api-key", key_for_send(key)).send().await.map_err(|e| anyhow!("network error: {}", e.without_url()))?;
         let v = parse(resp).await?;
         if let Some(arr) = v["models"].as_array() {
             for m in arr {
@@ -277,10 +316,10 @@ pub async fn stream_open(key: &str, model: &str, body: &Value, timeout_s: u64) -
         return Err(ApiError { status: CAP_STATUS, message: format!("request cap reached ({} requests, BRIAN_MAX_REQUESTS)", request_cap().unwrap_or(0)) }.into());
     }
     record(model);
-    let url = format!("{BASE}/models/{model}:streamGenerateContent?alt=sse");
+    let url = format!("{}/models/{model}:streamGenerateContent?alt=sse", base());
     let resp = client()
         .post(url)
-        .header("x-goog-api-key", key)
+        .header("x-goog-api-key", key_for_send(key))
         .timeout(Duration::from_secs(timeout_s.max(1)))
         .json(body)
         .send()
