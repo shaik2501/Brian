@@ -9,16 +9,18 @@ pub enum Page {
     Home,
     Activity,
     Usage,
+    Remote,
     Settings,
 }
 
 impl Page {
-    pub const TOP: [Page; 3] = [Page::Home, Page::Activity, Page::Usage];
+    pub const TOP: [Page; 4] = [Page::Home, Page::Activity, Page::Usage, Page::Remote];
     pub fn label(&self) -> &'static str {
         match self {
             Page::Home => "Home",
             Page::Activity => "Activity",
             Page::Usage => "Usage",
+            Page::Remote => "Remote control",
             Page::Settings => "Settings",
         }
     }
@@ -27,6 +29,7 @@ impl Page {
             Page::Home => SideIcon::Home,
             Page::Activity => SideIcon::List,
             Page::Usage => SideIcon::Chart,
+            Page::Remote => SideIcon::Phone,
             Page::Settings => SideIcon::Base(Icon::Gear),
         }
     }
@@ -37,6 +40,7 @@ pub enum SideIcon {
     Home,
     List,
     Chart,
+    Phone,
     Base(Icon),
 }
 
@@ -45,6 +49,13 @@ fn side_icon(p: &egui::Painter, ic: SideIcon, c: Pos2, r: f32, col: Color32) {
     let l = |a: (f32, f32), b: (f32, f32)| p.line_segment([Pos2::new(c.x + a.0 * r, c.y + a.1 * r), Pos2::new(c.x + b.0 * r, c.y + b.1 * r)], st);
     match ic {
         SideIcon::Base(i) => crate::view::icon(p, i, c, r, col),
+        SideIcon::Phone => {
+            l((-0.45, -0.85), (0.45, -0.85));
+            l((-0.45, 0.85), (0.45, 0.85));
+            l((-0.45, -0.85), (-0.45, 0.85));
+            l((0.45, -0.85), (0.45, 0.85));
+            l((-0.12, 0.62), (0.12, 0.62));
+        }
         SideIcon::Home => {
             l((-0.8, 0.1), (0.0, -0.7));
             l((0.0, -0.7), (0.8, 0.1));
@@ -85,7 +96,7 @@ pub fn sidebar(ui: &mut Ui, current: Page, collapsed: bool, footer: &(String, Le
     let mut act = None;
     let w = ui.available_width();
     let h = 40.0;
-    let ids: Vec<egui::Id> = [Page::Home, Page::Activity, Page::Usage, Page::Settings].iter().map(|p| egui::Id::new(("side", p.label()))).collect();
+    let ids: Vec<egui::Id> = [Page::Home, Page::Activity, Page::Usage, Page::Remote, Page::Settings].iter().map(|p| egui::Id::new(("side", p.label()))).collect();
     let mut item = |ui: &mut Ui, p: Page, act: &mut Option<SideAct>| {
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, p.label()));
@@ -444,7 +455,7 @@ mod tests {
     #[test]
     fn every_open_settings_path_lands_on_the_settings_page() {
         assert_eq!(page_for_open_settings(), Page::Settings);
-        assert_eq!(Page::TOP.iter().chain([Page::Settings].iter()).count(), 4);
+        assert_eq!(Page::TOP.iter().chain([Page::Settings].iter()).count(), 5);
         assert_eq!(Page::Settings.label(), "Settings");
     }
 }
@@ -467,4 +478,143 @@ mod more_tests {
         assert_eq!(footer("gemini", 500, 500, true), ("Gemini limit reached, using local model".to_string(), Level::Red));
         assert_eq!(footer("local", 900, 500, false).1, Level::Normal);
     }
+}
+
+// ---------------------------------------------------------------- Remote control
+
+#[derive(Clone, Default)]
+pub struct RemoteView {
+    pub running: bool,
+    pub error: Option<String>,
+    /// (QR text, seconds left) of the live code; None when there is none or it ran out
+    pub code: Option<(String, u64)>,
+    pub expired: bool,
+    pub status: String,
+    pub address: String,
+    pub fingerprint: String,
+    /// (id, name, paired, last used, online now)
+    pub devices: Vec<(u64, String, String, String, bool)>,
+    pub remote_job: Option<String>,
+}
+
+pub enum RemoteAct {
+    Toggle(bool),
+    NewCode,
+    Remove(u64),
+    Stop,
+    TurnOff,
+}
+
+fn qr(ui: &mut Ui, text: &str) {
+    let Ok(code) = qrcode::QrCode::new(text.as_bytes()) else {
+        label_muted(ui, "Could not draw the code.");
+        return;
+    };
+    let n = code.width();
+    let cells = code.to_colors();
+    let px = 6.0;
+    let quiet = 2.0;
+    let side = (n as f32 + 2.0 * quiet) * px;
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, 4.0, Color32::WHITE);
+    for y in 0..n {
+        for x in 0..n {
+            if cells[y * n + x] == qrcode::Color::Dark {
+                let r = Rect::from_min_size(rect.min + Vec2::new((x as f32 + quiet) * px, (y as f32 + quiet) * px), Vec2::splat(px));
+                p.rect_filled(r, 0.0, Color32::BLACK);
+            }
+        }
+    }
+}
+
+pub fn remote_page(ui: &mut Ui, v: &RemoteView) -> Option<RemoteAct> {
+    let mut act = None;
+    heading(ui, "Remote control", "Send Brian a command from your phone, on your home Wi-Fi only. Off unless you turn it on.");
+    egui::ScrollArea::vertical().id_salt("remote").auto_shrink([false, false]).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        card(RAISED(), Stroke::new(1.0, BORDER())).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let mut on = v.running;
+            if ui.checkbox(&mut on, "Allow phone control").changed() {
+                act = Some(RemoteAct::Toggle(on));
+            }
+            if let Some(e) = &v.error {
+                ui.add_space(S1);
+                ui.label(RichText::new(e).color(ERROR()).size(13.5));
+            } else if !v.running {
+                label_muted(ui, "Phone control is off. Nothing is listening.");
+            }
+            if let Some(j) = &v.remote_job {
+                ui.add_space(S1);
+                ui.label(RichText::new(format!("Running a command from {j}")).color(WARNING()));
+                ui.horizontal(|ui| {
+                    if button(ui, "Stop", Btn::Secondary, None, true, None).clicked() {
+                        act = Some(RemoteAct::Stop);
+                    }
+                    if button(ui, "Turn off remote", Btn::Quiet, None, true, None).clicked() {
+                        act = Some(RemoteAct::TurnOff);
+                    }
+                });
+            }
+        });
+        if v.running {
+            ui.add_space(S2);
+            card(RAISED(), Stroke::new(1.0, BORDER())).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("Pair a phone").size(15.0).strong());
+                match &v.code {
+                    Some((payload, left)) => {
+                        ui.add_space(S1);
+                        ui.vertical_centered(|ui| qr(ui, payload));
+                        ui.vertical_centered(|ui| {
+                            ui.label(RichText::new(format!("Expires in {}:{:02}", left / 60, left % 60)).color(MUTED()));
+                        });
+                    }
+                    None => {
+                        label_muted(ui, if v.expired { "Code expired." } else { "No code yet." });
+                    }
+                }
+                ui.add_space(S1);
+                label_muted(ui, &v.status);
+                if button(ui, "New QR code", Btn::Secondary, None, true, None).clicked() {
+                    act = Some(RemoteAct::NewCode);
+                }
+            });
+            ui.add_space(S2);
+            card(RAISED(), Stroke::new(1.0, BORDER())).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("Connection").size(15.0).strong());
+                label_muted(ui, &format!("Phone page: https://{} \u{b7} Home Wi-Fi only", v.address));
+                ui.add_space(S1);
+                label_muted(ui, "What to expect: the phone shows a one-time warning that the connection is not private, because Brian made its own certificate. Compare this fingerprint with the one in the phone's certificate details, then continue. Do not install any certificate.");
+                ui.label(RichText::new(&v.fingerprint).monospace().size(12.0));
+                ui.add_space(S1);
+                label_muted(ui, "Windows Firewall may ask once whether Brian may listen. Allow it for private networks only. Brian never changes firewall rules itself.");
+            });
+        }
+        ui.add_space(S2);
+        card(RAISED(), Stroke::new(1.0, BORDER())).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Paired phones").size(15.0).strong());
+            if v.devices.is_empty() {
+                label_muted(ui, "No phone is paired.");
+            }
+            for (id, name, paired, last, online) in &v.devices {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(if *online { "\u{25CF}" } else { "\u{25CB}" }).color(if *online { SUCCESS() } else { MUTED() }));
+                    ui.label(RichText::new(name).strong());
+                    if *online {
+                        label_muted(ui, "Online now");
+                    }
+                });
+                label_muted(ui, &format!("Paired {paired}. Last used {last}."));
+                if button(ui, "Remove", Btn::Quiet, None, true, None).clicked() {
+                    act = Some(RemoteAct::Remove(*id));
+                }
+                ui.add_space(S1);
+            }
+        });
+    });
+    act
 }

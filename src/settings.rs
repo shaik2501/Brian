@@ -56,6 +56,8 @@ pub struct Settings {
     pub vad_end_ms: u32,
     /// write what you said into brian.log (off by default; only its length is logged otherwise)
     pub log_transcripts: bool,
+    /// the phone remote's port (Settings > Advanced); the remote itself is always off at start
+    pub remote_port: u16,
     /// check free GPU/RAM before loading the local model, embedder and helpers
     pub memory_guard: bool,
     /// "off", "normal" or "verbose": the technical job trace in logs\
@@ -176,6 +178,7 @@ impl Default for Settings {
             mic_preroll: true,
             vad_end_ms: 500,
             log_transcripts: false,
+            remote_port: 8443,
             memory_guard: true,
             log_level: "normal".into(),
             bubble: false,

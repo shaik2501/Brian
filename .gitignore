@@ -52,3 +52,5 @@ connector_keys.dat
 skills/
 /bench/ui-preview*/
 routines.json
+remote_cert.json
+remote_devices.json

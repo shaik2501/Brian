@@ -1589,6 +1589,9 @@ fn advanced(ui: &mut Ui, c: &mut SettingsCtx) {
         ui.label("Hands-free: stop after silence, ms (0 = off)");
         ui.add(egui::DragValue::new(&mut e.vad_end_ms).range(0..=3000).speed(50.0));
         ui.end_row();
+        ui.label("Phone remote port (advanced)");
+        ui.add(egui::DragValue::new(&mut e.remote_port).range(1024..=65535));
+        ui.end_row();
         ui.label("Check memory before loading models");
         ui.checkbox(&mut e.memory_guard, "");
         ui.end_row();

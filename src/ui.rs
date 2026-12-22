@@ -973,7 +973,7 @@ impl BrianApp {
                 let s = self.settings.read().unwrap();
                 self.usage_limits = (s.usage_rpm, s.usage_rpd);
             }
-            Page::Home => {}
+            Page::Home | Page::Remote => {}
         }
         self.page = p;
     }
@@ -985,6 +985,104 @@ impl BrianApp {
     }
 
     /// At 80 % of the daily limit: one notice and one short spoken line, once a day.
+    /// The Remote control page and the phone link: what the page shows, what the phone asked for.
+    fn remote_view(&self) -> crate::pages::RemoteView {
+        let now = Instant::now();
+        crate::remote::with(|s| {
+            let left = s.core.code_left(now);
+            let (ip, port) = s.addr.clone().unwrap_or_default();
+            let status = match &s.core.status {
+                None | Some(crate::remote::PairStatus::Off) => String::new(),
+                Some(crate::remote::PairStatus::Waiting) => "Waiting for a phone to scan\u{2026}".into(),
+                Some(crate::remote::PairStatus::Pairing(n)) => format!("Pairing with {n}\u{2026}"),
+                Some(crate::remote::PairStatus::Paired(n)) => format!("Paired with {n}"),
+                Some(crate::remote::PairStatus::Failed(m)) => m.clone(),
+            };
+            let unix = crate::memory::Now::system().unix;
+            crate::pages::RemoteView {
+                running: crate::remote::running(),
+                error: s.error.clone(),
+                code: s.core.code.as_ref().and_then(|(c, _)| left.map(|l| (crate::remote::qr_payload(&ip, port, c), l))),
+                expired: s.core.code.is_some() && left.is_none() || matches!(&s.core.status, Some(crate::remote::PairStatus::Failed(m)) if m.starts_with("Code expired")),
+                status,
+                address: format!("{ip}:{port}"),
+                fingerprint: s.fingerprint.clone(),
+                devices: s.core.devices.iter().map(|d| (d.id, d.name.clone(), crate::history::when(d.paired_at, 0), crate::history::when(d.last_used, 0), unix - d.last_used < 10)).collect(),
+                remote_job: s.live.remote_job.clone(),
+            }
+        })
+    }
+
+    fn remote_screen(&mut self, ui: &mut egui::Ui) {
+        let v = self.remote_view();
+        if v.code.is_some() || v.running {
+            ui.ctx().request_repaint_after(Duration::from_millis(500));
+        }
+        match crate::pages::remote_page(ui, &v) {
+            Some(crate::pages::RemoteAct::Toggle(true)) => {
+                let port = self.settings.read().unwrap().remote_port;
+                match crate::remote::start(port) {
+                    Ok(()) => {
+                        crate::remote::with(|s| s.core.new_code(Instant::now()));
+                    }
+                    Err(e) => crate::remote::with(|s| s.error = Some(e)),
+                }
+            }
+            Some(crate::pages::RemoteAct::Toggle(false)) | Some(crate::pages::RemoteAct::TurnOff) => crate::remote::stop(),
+            Some(crate::pages::RemoteAct::NewCode) => {
+                crate::remote::with(|s| s.core.new_code(Instant::now()));
+            }
+            Some(crate::pages::RemoteAct::Remove(id)) => {
+                crate::remote::with(|s| s.core.remove(id));
+                crate::remote::save_devices();
+            }
+            Some(crate::pages::RemoteAct::Stop) => self.stop_task(),
+            None => {}
+        }
+    }
+
+    /// Every frame: publish what the phone may see, then act on what the phone asked (the same paths as the keyboard).
+    fn remote_tick(&mut self) {
+        if !crate::remote::running() {
+            return;
+        }
+        let steps: Vec<String> = self.log.iter().rev().filter(|r| matches!(r.kind, Kind::Action(_) | Kind::Done | Kind::Error)).take(12).map(|r| view::clip(&r.text, 120)).collect::<Vec<_>>().into_iter().rev().collect();
+        let confirm = self.confirm.as_ref().map(|(id, d, _)| (*id, view::clip(d, 200)));
+        let (busy, locked) = (self.busy, crate::remote::session_locked());
+        let events = crate::remote::with(|s| {
+            s.live.busy = busy;
+            s.live.locked = locked;
+            s.live.steps = steps;
+            s.live.confirm = confirm;
+            if !busy {
+                s.live.remote_job = None;
+            }
+            std::mem::take(&mut s.events)
+        });
+        for ev in events {
+            match ev {
+                crate::remote::RemoteEvent::Command { text, device } => {
+                    if self.busy || crate::remote::session_locked() {
+                        continue;
+                    }
+                    crate::runlog::line(&format!("remote command from {device}"));
+                    self.show_text(BoxKind::Progress, &format!("Remote command from {device}: {}", view::clip(&text, 80)), false);
+                    self.push_log(Kind::Action(true), format!("Remote command from {device}: {}", view::clip(&text, 80)), 0.0, 0.0);
+                    crate::remote::with(|s| s.live.remote_job = Some(device));
+                    self.new_task();
+                    self.agent.run(Command::Text(text));
+                }
+                crate::remote::RemoteEvent::Stop => self.stop_task(),
+                crate::remote::RemoteEvent::Answer { id, allow } => {
+                    if self.confirm.as_ref().is_some_and(|(cid, _, _)| *cid == id) {
+                        self.answer_permission(id, allow, false);
+                    }
+                }
+                crate::remote::RemoteEvent::TurnOff => crate::remote::stop(),
+            }
+        }
+    }
+
     fn usage_alert_tick(&mut self) {
         if self.alert_at.map_or(false, |t| t.elapsed() < Duration::from_secs(5)) {
             return;
@@ -1667,6 +1765,7 @@ impl BrianApp {
         crate::mcp::disconnect_all();
         crate::everything::stop();
         crate::usage::flush();
+        crate::remote::stop();
         if self.busy {
             // stop the task first so no action is left half done: the agent checks between actions
             self.stop_task();
@@ -1779,6 +1878,7 @@ impl eframe::App for BrianApp {
         }
         self.tick_meter();
         self.usage_alert_tick();
+        self.remote_tick();
         self.vad_tick();
 
         if self.busy || self.recorder.is_some() || self.level > 0.0 || self.item.is_some() || self.confirm.is_some() || matches!(self.pick, Pick::Capturing(_)) {
@@ -1827,6 +1927,7 @@ impl eframe::App for BrianApp {
             Page::Settings => self.settings_screen(ui, ctx),
             Page::Activity => self.activity_screen(ui),
             Page::Usage => self.usage_screen(ui),
+            Page::Remote => self.remote_screen(ui),
             Page::Home => self.main_screen(ui, now),
         });
     }
@@ -2318,6 +2419,10 @@ fn preview_pages(dir: &str, outputs: &mut Vec<String>) -> anyhow::Result<()> {
             ("home-saved-toast".into(), Page::Home, None, "saved"),
             ("activity".into(), Page::Activity, None, ""),
             ("usage".into(), Page::Usage, None, ""),
+            ("remote-off".into(), Page::Remote, None, "off"),
+            ("remote-waiting".into(), Page::Remote, None, "waiting"),
+            ("remote-paired".into(), Page::Remote, None, "paired"),
+            ("remote-expired".into(), Page::Remote, None, "expired"),
         ];
         for s in Section::ALL {
             shots.push((format!("settings-{}", s.label().to_lowercase().replace(' ', "-").replace('&', "and")), Page::Settings, Some(s), ""));
@@ -2342,6 +2447,28 @@ fn preview_pages(dir: &str, outputs: &mut Vec<String>) -> anyhow::Result<()> {
                     Page::Activity => {
                         let mut st = pages::HistUi::default();
                         pages::activity_page(ui, &hist, &mut st, 0);
+                    }
+                    Page::Remote => {
+                        let mut v = pages::RemoteView { address: "192.168.1.20:8443".into(), fingerprint: "3F:9A:07:C1:5D:22:E8:41:B0:6C:9D:14:A7:53:0E:BB:72:19:CC:80:4A:F6:35:DE:91:27:68:0B:E4:5C:AD:13".into(), ..Default::default() };
+                        match mode {
+                            "waiting" => {
+                                v.running = true;
+                                v.code = Some(("https://192.168.1.20:8443/pair#123456".into(), 102));
+                                v.status = "Waiting for a phone to scan\u{2026}".into();
+                            }
+                            "paired" => {
+                                v.running = true;
+                                v.status = "Paired with Android phone, Chrome".into();
+                                v.devices = vec![(1, "Android phone, Chrome".into(), "2026-12-22 14:05".into(), "2026-12-22 14:20".into(), true), (2, "iPhone, Safari".into(), "2026-12-10 09:00".into(), "2026-12-18 19:30".into(), false)];
+                            }
+                            "expired" => {
+                                v.running = true;
+                                v.expired = true;
+                                v.status = "Code expired, make a new one".into();
+                            }
+                            _ => {}
+                        }
+                        pages::remote_page(ui, &v);
                     }
                     Page::Usage => {
                         let v = pages::UsageView { store: &store, today: "2026-12-22".into(), month: "2026-12".into(), per_minute: 4, rpm: 15, rpd: 500, last_429: Some("2026-12-22 09:30".into()), engine: "gemini", mem: crate::memmon::snapshot() };

@@ -5,6 +5,7 @@ mod routines;
 mod uicache;
 mod memguard;
 mod memmon;
+mod remote;
 mod cdp;
 mod ocr;
 mod everything;
