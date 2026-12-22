@@ -533,6 +533,26 @@ pub fn may_launch(now: Instant, last_real_input: Option<Instant>, waiting_since:
 }
 
 #[cfg(test)]
+mod free_spot_tests {
+    use super::*;
+
+    #[test]
+    fn a_new_window_keeps_its_size_and_avoids_every_visible_window() {
+        let area = (0, 0, 1920, 1080);
+        let others = vec![(0, 0, 1000, 1080), (1000, 0, 1500, 600)];
+        let (x, y) = free_spot(&others, area, (400, 500));
+        let r = (x, y, x + 400, y + 500);
+        assert!(others.iter().all(|o| !overlaps(*o, r)), "{r:?}");
+        // nothing free: the least covered spot, still the same size
+        let full = vec![(0, 0, 1920, 1080)];
+        let (x, y) = free_spot(&full, area, (400, 500));
+        assert!(x >= 0 && y >= 0 && x + 400 <= 1920 && y + 500 <= 1080);
+        // an empty screen: the first corner
+        assert_eq!(free_spot(&[], area, (400, 500)), (0, 0));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1049,6 +1069,41 @@ pub fn visibility_fix(scene: &Scene, id: isize) -> Option<Op> {
 }
 
 /// A window's size after moving between monitors of different scale, kept inside the work area.
+fn overlap_area(a: Rect, b: Rect) -> i64 {
+    let w = (a.2.min(b.2) - a.0.max(b.0)).max(0) as i64;
+    let h = (a.3.min(b.3) - a.1.max(b.1)).max(0) as i64;
+    w * h
+}
+
+/// Where a window of `size` goes inside `area` so that it covers as little as possible of the windows that are
+/// visible (`others`: every real visible window, not only the active one). A spot that covers nothing wins; otherwise
+/// the spot with the least covered area. The window keeps its own size.
+pub fn free_spot(others: &[Rect], area: Rect, size: (i32, i32)) -> (i32, i32) {
+    let (w, h) = (size.0.min(area.2 - area.0), size.1.min(area.3 - area.1));
+    let (maxx, maxy) = (area.2 - w, area.3 - h);
+    let mut best: Option<((i32, i32), i64)> = None;
+    let mut y = area.1;
+    loop {
+        let mut x = area.0;
+        loop {
+            let r = (x, y, x + w, y + h);
+            let cost: i64 = others.iter().map(|o| overlap_area(r, *o)).sum();
+            if best.map_or(true, |(_, c)| cost < c) {
+                best = Some(((x, y), cost));
+            }
+            if cost == 0 || x >= maxx {
+                break;
+            }
+            x = (x + 40).min(maxx);
+        }
+        if best.is_some_and(|(_, c)| c == 0) || y >= maxy {
+            break;
+        }
+        y = (y + 40).min(maxy);
+    }
+    best.map(|b| b.0).unwrap_or((area.0, area.1))
+}
+
 pub fn fit_size(cur: (i32, i32), src_scale: u32, dst_scale: u32, area: Rect) -> (i32, i32) {
     let (s, d) = (src_scale.max(1) as i64, dst_scale.max(1) as i64);
     let (w, h) = ((cur.0 as i64 * d / s) as i32, (cur.1 as i64 * d / s) as i32);

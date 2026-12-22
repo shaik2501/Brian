@@ -224,7 +224,14 @@ pub fn move_to_area(id: isize, mon: (i32, i32, i32, i32), src_scale: u32, dst_sc
             return false;
         }
         let (w, hh) = crate::target::fit_size((r.right - r.left, r.bottom - r.top), src_scale, dst_scale, mon);
-        let target = if keep_maximized && was_max { (mon.0, mon.1, mon.2, mon.3) } else { (mon.0 + 40, mon.1 + 40, mon.0 + 40 + w, mon.1 + 40 + hh) };
+        let target = if keep_maximized && was_max {
+            (mon.0, mon.1, mon.2, mon.3)
+        } else {
+            // the window keeps its own size and goes where it covers the least of what is visible
+            let others: Vec<crate::target::Rect> = scene().wins.iter().filter(|o| o.id != id && o.real() && !o.minimized).map(|o| o.rect).collect();
+            let (x, y) = crate::target::free_spot(&others, mon, (w, hh));
+            (x, y, x + w, y + hh)
+        };
         if was_max {
             return place_noactivate(h, target);
         }
@@ -237,7 +244,12 @@ pub fn move_to_area(id: isize, mon: (i32, i32, i32, i32), src_scale: u32, dst_sc
 pub fn move_to_rect(id: isize, left: i32, right: i32, mon: (i32, i32, i32, i32)) -> bool {
     unsafe {
         let h = hw(id);
-        let rect = (left, mon.1, left + (right - left).max(320), mon.3);
+        // keep the app's own size where it fits the gap; never stretch it to the height of the screen or to another window's size
+        let mut cur = RECT::default();
+        let (cw, ch) = if GetWindowRect(h, &mut cur).is_ok() { (cur.right - cur.left, cur.bottom - cur.top) } else { (right - left, mon.3 - mon.1) };
+        let gap = (right - left).max(320);
+        let (w, hh) = (cw.min(gap).max(320.min(gap)), ch.min(mon.3 - mon.1).max(240.min(mon.3 - mon.1)));
+        let rect = (left, mon.1, left + w, mon.1 + hh);
         if IsZoomed(h).as_bool() {
             return place_noactivate(h, rect);
         }

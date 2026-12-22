@@ -13,6 +13,25 @@ pub enum Intent {
     FocusApp(String),
     Scroll { down: bool },
     Keys { keys: &'static str, label: &'static str },
+    /// a Windows Settings page by name ("open the display settings"): opened through its ms-settings address, never by keys
+    Settings(String),
+}
+
+/// "open the display settings", "show bluetooth settings", "go to sound settings", "display settings".
+pub fn settings_request(s: &str) -> Option<String> {
+    let l = s.trim().trim_end_matches(['.', '!', '?']).to_lowercase();
+    let mut r = l.as_str();
+    for pre in ["please ", "can you ", "could you "] {
+        r = r.strip_prefix(pre).unwrap_or(r);
+    }
+    for pre in ["open up ", "open ", "show me ", "show ", "go to ", "take me to ", "bring up "] {
+        r = r.strip_prefix(pre).unwrap_or(r);
+    }
+    r = r.strip_prefix("the ").unwrap_or(r);
+    r = r.strip_prefix("windows ").filter(|x| x.contains("settings")).unwrap_or(r);
+    let page = r.strip_suffix(" settings").or_else(|| r.strip_suffix(" settings page"))?;
+    crate::apps::settings_page_uri(page.trim())?;
+    Some(page.trim().to_string())
 }
 
 impl Intent {
@@ -25,10 +44,11 @@ impl Intent {
             Intent::FocusApp(a) => format!("focus {a}"),
             Intent::Scroll { down } => format!("scroll {}", if *down { "down" } else { "up" }),
             Intent::Keys { label, .. } => label.to_string(),
+            Intent::Settings(p) => format!("open {p} settings"),
         }
     }
     fn is_open_or_search(&self) -> bool {
-        matches!(self, Intent::OpenApp(_) | Intent::OpenSite { .. } | Intent::Search { .. })
+        matches!(self, Intent::OpenApp(_) | Intent::OpenSite { .. } | Intent::Search { .. } | Intent::Settings(_))
     }
 }
 
@@ -220,6 +240,9 @@ fn parse_whole(s: &str) -> Option<Intent> {
         _ => {}
     }
 
+    if let Some(p) = settings_request(s) {
+        return Some(Intent::Settings(p));
+    }
     // search forms
     // "search youtube for Q", "search on youtube for Q"
     for pre in ["search ", "search on ", "search in "] {
@@ -450,6 +473,7 @@ pub fn execute(it: &Intent, stopped: &dyn Fn() -> bool, pointer: &dyn Fn(i32, i3
                 Err(format!("{NO_CHANGE}already at the {}, or this page can't scroll", if *down { "bottom" } else { "top" }))
             }
         }
+        Intent::Settings(page) => crate::apps::open_item(None, Some(page)).map(|_| format!("opened the {page} settings")).map_err(e),
         Intent::Keys { keys, label } => {
             let media = keys.starts_with("volume") || *keys == "playpause";
             if !media {
@@ -524,6 +548,10 @@ mod tests {
         assert_eq!(whole("switch to the gmail tab"), Intent::SwitchTab("gmail".into()));
         assert_eq!(whole("switch to spotify"), Intent::FocusApp("spotify".into()));
         assert_eq!(whole("Scroll down."), Intent::Scroll { down: true });
+        assert_eq!(whole("open the display settings"), Intent::Settings("display".into()));
+        assert_eq!(whole("show bluetooth settings"), Intent::Settings("bluetooth".into()));
+        assert_eq!(whole("Open the Display settings."), Intent::Settings("display".into()));
+        assert!(settings_request("open the zorb settings").is_none() && settings_request("open settings").is_none());
         assert_eq!(whole("page up"), Intent::Keys { keys: "pageup", label: "page up" });
         assert_eq!(whole("go to the bottom"), Intent::Keys { keys: "ctrl+end", label: "go to bottom" });
         assert_eq!(whole("go back"), Intent::Keys { keys: "alt+left", label: "go back" });

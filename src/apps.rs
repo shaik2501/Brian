@@ -525,9 +525,9 @@ pub fn launch_app(name: &str) -> Result<String> {
     } else if let Some(a) = alias(&l) {
         a.to_string()
     } else {
-        return match launch_store_app(n)? {
+        return match launch_store_app(n).unwrap_or(None) {
             Some(r) => Ok(r),
-            None if start_search_allowed(false, false) && start_search_launch(n)?.is_some() => Ok(format!("Opening {n} (found by searching Start)")),
+            None if start_search_allowed(false, false) && start_search_launch(n).unwrap_or(None).is_some() => Ok(format!("Opening {n} (found by searching Start)")),
             None => Err(anyhow!("I can't find an app called {n}. Open it in the browser instead? (ask the user; do not guess another app)")),
         };
     };

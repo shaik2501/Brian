@@ -801,7 +801,7 @@ pub fn run(args: &Value, roots: &Roots, log: &mut OpLog, io: &mut dyn Io, cancel
             if dst.exists() {
                 return Err(format!("{new} already exists; choose another name"));
             }
-            match io.ask(&format!("Rename {} to {}?", name_of(&src), new)) {
+            match io.ask(&format!("Rename {} to {}?\nFolder: {}", name_of(&src), new, src.parent().map(|p| p.display().to_string()).unwrap_or_default())) {
                 None => return Ok("stopped".into()),
                 Some(false) => return Ok("The user said no; nothing was renamed. Tell them and stop.".into()),
                 Some(true) => {}
@@ -1229,5 +1229,17 @@ mod tests {
             assert!(r.check(p).is_err(), "{p}");
         }
         assert!(r.check("Downloads").is_ok() || known_folder("Downloads").is_none());
+    }
+}
+
+#[cfg(test)]
+mod rename_card_tests {
+    use super::*;
+    #[test]
+    fn the_rename_card_shows_the_full_folder_path() {
+        let src = std::path::PathBuf::from(r"D:\Projects\Reports\a.txt");
+        let card = format!("Rename {} to {}?\nFolder: {}", name_of(&src), "b.txt", src.parent().map(|p| p.display().to_string()).unwrap_or_default());
+        assert!(card.contains(r"Folder: D:\Projects\Reports"));
+        assert!(include_str!("files.rs").contains("Folder: {}"));
     }
 }

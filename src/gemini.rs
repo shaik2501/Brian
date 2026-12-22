@@ -57,6 +57,9 @@ fn retry_delay(msg_body: &str) -> Option<u64> {
 }
 
 async fn generate_once(key: &str, model: &str, body: &Value, timeout_s: u64) -> std::result::Result<Value, (ApiError, Option<u64>)> {
+    if cap_reached() {
+        return Err((ApiError { status: CAP_STATUS, message: format!("request cap reached ({} requests, BRIAN_MAX_REQUESTS)", request_cap().unwrap_or(0)) }, None));
+    }
     record(model);
     let url = format!("{BASE}/models/{model}:generateContent");
     let resp = client()
@@ -114,7 +117,13 @@ pub async fn generate(key: &str, model: &str, body: &Value, timeout_s: u64, on_r
                         return Err(e.into());
                     }
                 }
+                if e.status == 503 && BACKUP_READY.load(std::sync::atomic::Ordering::SeqCst) {
+                    // busy ("high demand"): the backup model is tried at once instead of paying for retries here
+                    REQ_FAST503.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    return Err(e.into());
+                }
                 if attempt < backoff.len() && retryable(e.status) {
+                    REQ_RETRIES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let mut wait = backoff[attempt];
                     if let Some(d) = rd {
                         if d <= 3000 {
@@ -214,7 +223,33 @@ pub fn has_budget(model: &str, rpm: u32) -> bool {
     wait_time(model, rpm).is_zero()
 }
 
+/// Requests sent to Google by this process, for test runs: total (every HTTP call), retries inside `generate`, hedges.
+pub static REQ_TOTAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub static REQ_RETRIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub static REQ_HEDGES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// 503 replies that moved straight to the backup model.
+pub static REQ_FAST503: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// While a backup model is available, a 503 is not retried on the same model.
+pub static BACKUP_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Test instances: BRIAN_MAX_REQUESTS=N stops sending after N requests.
+pub fn request_cap() -> Option<usize> {
+    std::env::var("BRIAN_MAX_REQUESTS").ok().and_then(|v| v.trim().parse().ok())
+}
+
+pub fn cap_reached() -> bool {
+    request_cap().is_some_and(|c| REQ_TOTAL.load(std::sync::atomic::Ordering::SeqCst) >= c)
+}
+
+pub fn request_counts() -> String {
+    use std::sync::atomic::Ordering::SeqCst;
+    format!("total={} retries={} hedges={} fast_503_switches={}", REQ_TOTAL.load(SeqCst), REQ_RETRIES.load(SeqCst), REQ_HEDGES.load(SeqCst), REQ_FAST503.load(SeqCst))
+}
+
+pub const CAP_STATUS: u16 = 499;
+
 fn record(model: &str) {
+    REQ_TOTAL.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let mut g = budgets().lock().unwrap();
     g.entry(model.to_string()).or_default().times.push_back(Instant::now());
 }
@@ -238,6 +273,9 @@ pub struct SseStream {
 
 pub async fn stream_open(key: &str, model: &str, body: &Value, timeout_s: u64) -> Result<SseStream> {
     CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if cap_reached() {
+        return Err(ApiError { status: CAP_STATUS, message: format!("request cap reached ({} requests, BRIAN_MAX_REQUESTS)", request_cap().unwrap_or(0)) }.into());
+    }
     record(model);
     let url = format!("{BASE}/models/{model}:streamGenerateContent?alt=sse");
     let resp = client()

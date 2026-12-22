@@ -215,12 +215,58 @@ pub fn page_tools_on() -> bool {
 
 const PAGE_TOOL_NAMES: [&str; 3] = ["page_read", "page_click", "page_wait"];
 
+/// What this job can use. A tool (and the prompt paragraph about it) is sent only when it can matter.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct JobTools {
+    pub files: bool,
+    pub chat: bool,
+    pub monitors: bool,
+}
+
+impl Default for JobTools {
+    fn default() -> Self {
+        JobTools { files: true, chat: true, monitors: true }
+    }
+}
+
+static JOB_TOOLS: std::sync::Mutex<JobTools> = std::sync::Mutex::new(JobTools { files: true, chat: true, monitors: true });
+
+pub fn job_tools() -> JobTools {
+    *JOB_TOOLS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What the words of the command allow. An empty command (not heard yet) allows everything.
+pub fn tools_for_command(cmd: &str) -> JobTools {
+    let c = cmd.to_lowercase();
+    if c.trim().is_empty() {
+        return JobTools::default();
+    }
+    let any = |ws: &[&str]| ws.iter().any(|w| c.contains(w));
+    JobTools {
+        files: any(&["file", "folder", "copy", "move ", "rename", "find ", "document", "pdf", "download", "director", "desktop", "picture", "zip", "\\", ".txt", ".doc", ".xls", ".png", ".jpg", "drive", "paste", "save "]),
+        chat: any(&["chat", "gemini", "chatgpt", "claude", "copilot", "antigravity", "grok", "perplexity", "assistant", "ask ", "reply"]),
+        monitors: true,
+    }
+}
+
+pub fn set_job_command(cmd: &str) {
+    *JOB_TOOLS.lock().unwrap_or_else(|e| e.into_inner()) = tools_for_command(cmd);
+}
+
+/// switch_monitor only helps when the job has no work window of its own (the screenshot follows the work window).
+pub fn set_monitors(on: bool) {
+    JOB_TOOLS.lock().unwrap_or_else(|e| e.into_inner()).monitors = on;
+}
+
 pub fn declarations() -> Value {
     let mut v = base_declarations();
-    if !page_tools_on() {
-        if let Some(a) = v[0]["functionDeclarations"].as_array_mut() {
-            a.retain(|d| !PAGE_TOOL_NAMES.contains(&d["name"].as_str().unwrap_or("")));
-        }
+    let jt = job_tools();
+    let page = page_tools_on();
+    if let Some(a) = v[0]["functionDeclarations"].as_array_mut() {
+        a.retain(|d| {
+            let n = d["name"].as_str().unwrap_or("");
+            !(PAGE_TOOL_NAMES.contains(&n) && !page) && !(n == "files" && !jt.files) && !(n == "wait_for_reply" && !jt.chat) && !(n == "switch_monitor" && !jt.monitors)
+        });
     }
     let extra = crate::mcp::offered_decls();
     if !extra.is_empty() {

@@ -828,7 +828,7 @@ pub fn settings_page(ui: &mut Ui, section: &mut Section, c: &mut SettingsCtx) ->
                         p.rect_filled(rect, R_CTRL, RAISED());
                         p.rect_filled(Rect::from_min_size(rect.min + Vec2::new(0.0, 7.0), Vec2::new(3.0, 20.0)), 1.5, ACCENT());
                     } else if resp.hovered() {
-                        p.rect_filled(rect, R_CTRL, Color32::from_rgb(0x1D, 0x22, 0x2A));
+                        p.rect_filled(rect, R_CTRL, HOVER());
                     }
                     if resp.has_focus() {
                         p.rect_stroke(rect, R_CTRL, Stroke::new(2.0, TEXT()), egui::StrokeKind::Inside);
@@ -1411,7 +1411,7 @@ fn voice(ui: &mut Ui, c: &mut SettingsCtx, acts: &mut Vec<SAct>) {
             }
             any = true;
             ui.add_space(S1);
-            ui.label(RichText::new(format!("{} ({}) Â· {}", l.label, l.accent, if female { "Female" } else { "Male" })).size(13.0).color(MUTED()).strong());
+            ui.label(RichText::new(format!("{} ({}) - {}", l.label, l.accent, if female { "Female" } else { "Male" })).size(13.0).color(MUTED()).strong());
             for v in list {
                 voice_row(ui, v, l.accent, c.edit.voice_name == v.name, c.playing == Some(v.name.as_str()), acts, &mut c.edit.voice_name);
             }
@@ -1433,7 +1433,7 @@ fn voice_row(ui: &mut Ui, v: &VoiceInfo, accent: &str, selected: bool, playing: 
     if selected {
         p.rect(rect, R_CTRL, RAISED(), Stroke::new(1.0, ACCENT()), egui::StrokeKind::Inside);
     } else if row.hovered() {
-        p.rect_filled(rect, R_CTRL, Color32::from_rgb(0x1D, 0x22, 0x2A));
+        p.rect_filled(rect, R_CTRL, HOVER());
     }
     if row.has_focus() {
         p.rect_stroke(rect, R_CTRL, Stroke::new(2.0, TEXT()), egui::StrokeKind::Inside);

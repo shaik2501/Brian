@@ -304,6 +304,35 @@ pub struct Elem {
     pub cx: i32,
     pub cy: i32,
     pub el: IUIAutomationElement,
+    /// inside an open dialog or pop-up (listed first)
+    pub dialog: bool,
+}
+
+/// Put the elements of an open dialog first and number them again from 1.
+/// New order of items by their dialog flag: dialog items first, page order kept inside each group.
+pub fn dialog_order(flags: &[bool]) -> Vec<usize> {
+    let mut idx: Vec<usize> = (0..flags.len()).collect();
+    idx.sort_by_key(|&i| !flags[i]);
+    idx
+}
+
+#[cfg(test)]
+mod dialog_tests {
+    #[test]
+    fn dialog_elements_come_first_in_page_order() {
+        assert_eq!(super::dialog_order(&[false, false, true, false, true]), vec![2, 4, 0, 1, 3]);
+        assert_eq!(super::dialog_order(&[false, false]), vec![0, 1]);
+    }
+}
+
+pub fn dialog_first(mut v: Vec<Elem>) -> Vec<Elem> {
+    if v.iter().any(|e| e.dialog) {
+        v.sort_by_key(|e| !e.dialog); // stable: the page order is kept inside each group
+        for (i, e) in v.iter_mut().enumerate() {
+            e.id = i + 1;
+        }
+    }
+    v
 }
 
 struct SendBox(Vec<Elem>);
@@ -324,8 +353,30 @@ fn type_label(id: i32) -> Option<&'static str> {
         50019 => "Tab",
         50007 => "ListItem",
         50024 => "TreeItem",
+        50020 => "Text",
         _ => return None,
     })
+}
+
+/// Cut a name to `limit` characters and say so: the model must never mistake a cut text for the whole text.
+pub fn clip_name(name: &str, limit: usize) -> String {
+    let total = name.chars().count();
+    if total <= limit {
+        return name.to_string();
+    }
+    format!("{}\u{2026}[cut: first {limit} of {total} characters]", name.chars().take(limit).collect::<String>())
+}
+
+#[cfg(test)]
+mod clip_tests {
+    use super::clip_name;
+    #[test]
+    fn clipped_text_is_marked_and_short_text_is_whole() {
+        assert_eq!(clip_name("short", 10), "short");
+        let long = "x".repeat(130);
+        let c = clip_name(&long, 120);
+        assert!(c.contains("[cut: first 120 of 130 characters]") && c.starts_with(&"x".repeat(120)));
+    }
 }
 
 fn collect_inner(hwnd: HWND, mon: (i32, i32, u32, u32), max: usize) -> Result<Vec<Elem>> {
@@ -337,7 +388,7 @@ fn collect_inner(hwnd: HWND, mon: (i32, i32, u32, u32), max: usize) -> Result<Ve
             let _ = cache.AddProperty(p);
         }
         let mut types: Option<IUIAutomationCondition> = None;
-        for t in [50000, 50005, 50004, 50003, 50002, 50013, 50011, 50019, 50007, 50024] {
+        for t in [50000, 50005, 50004, 50003, 50002, 50013, 50011, 50019, 50007, 50024, 50020] {
             let c = a.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(t)).map_err(|e| anyhow!("cond: {e}"))?;
             types = Some(match types {
                 None => c,
@@ -349,7 +400,28 @@ fn collect_inner(hwnd: HWND, mon: (i32, i32, u32, u32), max: usize) -> Result<Ve
         let arr = root.FindAllBuildCache(TreeScope_Descendants, &cond, &cache).map_err(|e| anyhow!("FindAll: {e}"))?;
         let n = arr.Length().unwrap_or(0);
         let (mx, my, mw, mh) = mon;
+        // open dialogs / pop-ups (ARIA role dialog or alertdialog): the elements inside them are marked and listed first
+        let mut dialogs: Vec<(i32, i32, i32, i32)> = Vec::new();
+        for role in ["dialog", "alertdialog"] {
+            if let Ok(c) = a.CreatePropertyCondition(UIA_AriaRolePropertyId, &VARIANT::from(BSTR::from(role))) {
+                if let Ok(found) = root.FindAll(TreeScope_Descendants, &c) {
+                    for k in 0..found.Length().unwrap_or(0) {
+                        if let Ok(d) = found.GetElement(k) {
+                            if d.CurrentIsOffscreen().map(|b| b.as_bool()).unwrap_or(false) {
+                                continue;
+                            }
+                            if let Ok(r) = d.CurrentBoundingRectangle() {
+                                if r.right > r.left && r.bottom > r.top {
+                                    dialogs.push((r.left, r.top, r.right, r.bottom));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let mut out = Vec::new();
+        let mut texts = 0usize;
         for i in 0..n {
             let Ok(e) = arr.GetElement(i) else { continue };
             let Ok(r) = e.CachedBoundingRectangle() else { continue };
@@ -370,13 +442,23 @@ fn collect_inner(hwnd: HWND, mon: (i32, i32, u32, u32), max: usize) -> Result<Ve
             }
             let ct = e.CachedControlType().map(|c| c.0).unwrap_or(0);
             let Some(label) = type_label(ct) else { continue };
-            let name: String = name.chars().take(48).collect();
-            out.push(Elem { id: out.len() + 1, ctype: label, name, cx, cy, el: e });
+            // readable text (a sentence on the page) is listed so it can be copied exactly; short labels are not
+            let name = if label == "Text" {
+                if name.chars().count() < 30 || texts >= 6 {
+                    continue;
+                }
+                texts += 1;
+                clip_name(&name, 400)
+            } else {
+                clip_name(&name, 120)
+            };
+            let dialog = dialogs.iter().any(|d| cx >= d.0 && cx <= d.2 && cy >= d.1 && cy <= d.3);
+            out.push(Elem { id: out.len() + 1, ctype: label, name, cx, cy, el: e, dialog });
             if out.len() >= max {
                 break;
             }
         }
-        Ok(out)
+        Ok(dialog_first(out))
     }
 }
 

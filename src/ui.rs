@@ -60,6 +60,100 @@ pub fn run(settings: Settings, instance: crate::single::Instance) -> anyhow::Res
     r.map_err(|e| anyhow::anyhow!("gui: {e}"))
 }
 
+/// Set by `--ui-tour <folder>` before the window opens.
+pub static TOUR_DIR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+static TOUR_SHOT: std::sync::Mutex<Option<std::sync::Arc<egui::ColorImage>>> = std::sync::Mutex::new(None);
+
+/// One stop of the tour: (image name, page, settings section, first-run screen).
+pub fn tour_stops() -> Vec<(String, crate::pages::Page, view::Section, bool)> {
+    use crate::pages::Page;
+    let mut v = vec![("first-run".to_string(), Page::Home, view::Section::General, true), ("home".to_string(), Page::Home, view::Section::General, false)];
+    for p in [Page::Activity, Page::Usage, Page::Remote] {
+        v.push((p.label().to_lowercase().replace(' ', "-"), p, view::Section::General, false));
+    }
+    for s in view::Section::ALL {
+        v.push((format!("settings-{}", s.label().to_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join("-")), Page::Settings, s, false));
+    }
+    v
+}
+
+/// Walks the real window through every stop, in the light and then the dark theme, saving what the app's own
+/// renderer drew (the window itself is never captured from the screen). Nothing is sent anywhere.
+pub struct Tour {
+    dir: String,
+    stops: Vec<(String, crate::pages::Page, view::Section, bool)>,
+    pass: usize,
+    i: usize,
+    wait: u32,
+    asked: bool,
+    started: bool,
+}
+
+impl Tour {
+    fn new(dir: String) -> Tour {
+        let _ = std::fs::create_dir_all(&dir);
+        Tour { dir, stops: tour_stops(), pass: 0, i: 0, wait: 0, asked: false, started: false }
+    }
+    fn onboarding(&self) -> bool {
+        self.stops.get(self.i).is_some_and(|s| s.3)
+    }
+    fn theme(&self) -> &'static str {
+        if self.pass == 0 { "light" } else { "dark" }
+    }
+}
+
+impl BrianApp {
+    fn tour_tick(&mut self, ctx: &egui::Context) {
+        let Some(mut t) = self.tour.take() else { return };
+        ctx.request_repaint();
+        self.window_hidden = false;
+        if t.i >= t.stops.len() {
+            t.pass += 1;
+            t.i = 0;
+            t.started = false;
+            if t.pass >= 2 {
+                crate::runlog::line("ui tour finished");
+                println!("[tour] done: images in {}", t.dir);
+                crate::tray::remove_now();
+                std::process::exit(0);
+            }
+        }
+        if !t.started {
+            let (_, page, section, _) = t.stops[t.i].clone();
+            self.settings.write().unwrap().appearance = t.theme().into();
+            self.section = section;
+            self.page = crate::pages::Page::Home;
+            self.go_page(page);
+            self.section = section;
+            t.started = true;
+            t.wait = 8;
+            t.asked = false;
+        } else if t.wait > 0 {
+            t.wait -= 1;
+        } else if !t.asked {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(|img| {
+                *TOUR_SHOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(img);
+            })));
+            t.asked = true;
+        } else {
+            let shot = TOUR_SHOT.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(img) = shot {
+                let (w, h) = (img.size()[0] as u32, img.size()[1] as u32);
+                let bytes: Vec<u8> = img.pixels().iter().flat_map(|p| p.to_array()).collect();
+                if let Some(buf) = image::RgbaImage::from_raw(w, h, bytes) {
+                    let name = format!("{}/{}-{:02}-{}.png", t.dir, t.theme(), t.i + 1, t.stops[t.i].0);
+                    let _ = buf.save(&name);
+                    println!("[tour] saved {name}");
+                }
+                t.i += 1;
+                t.started = false;
+            }
+        }
+        self.tour = Some(t);
+    }
+}
+
 /// A main-window size that is safe to send: finite, at least the minimum, at most the monitor.
 pub fn sane_main_size(s: Vec2, monitor: Vec2) -> Option<Vec2> {
     if !s.x.is_finite() || !s.y.is_finite() || s.x < 1.0 || s.y < 1.0 {
@@ -186,6 +280,8 @@ struct BrianApp {
     hist: Vec<crate::history::Entry>,
     /// the kind of risk behind the open card ("" = unknown, which counts as irreversible)
     confirm_kind: String,
+    /// `--ui-tour <folder>`: visit every page and save an image of each
+    tour: Option<Tour>,
     hist_at: Option<Instant>,
     hist_ui: crate::pages::HistUi,
     usage_limits: (u32, u32),
@@ -293,6 +389,7 @@ impl BrianApp {
             theme_applied: String::new(),
             hist: Vec::new(),
             confirm_kind: String::new(),
+            tour: TOUR_DIR.get().map(|d| Tour::new(d.clone())),
             hist_at: None,
             hist_ui: crate::pages::HistUi::default(),
             usage_limits: (0, 0),
@@ -1943,6 +2040,7 @@ impl eframe::App for BrianApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let now = ctx.input(|i| i.time);
         self.window_rules(ctx);
+        self.tour_tick(ctx);
 
         let events = self.hotkeys.as_ref().map(|h| h.poll()).unwrap_or_default();
         for ev in events {
@@ -2042,7 +2140,7 @@ impl eframe::App for BrianApp {
             Page::Activity => self.activity_screen(ui),
             Page::Usage => self.usage_screen(ui),
             Page::Remote => self.remote_screen(ui),
-            Page::Home if !self.settings.read().unwrap().onboarded => self.onboarding_screen(ui),
+            Page::Home if self.tour.as_ref().map_or(!self.settings.read().unwrap().onboarded, |t| t.onboarding()) => self.onboarding_screen(ui),
             Page::Home => self.main_screen(ui, now),
         });
     }

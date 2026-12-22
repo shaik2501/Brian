@@ -100,6 +100,13 @@ fn main() -> anyhow::Result<()> {
         attach_console();
         return ui::bubble_demo();
     }
+    // --ui-tour <folder>: the real window, every page and Settings tab, saved from the app's own renderer. Use with
+    // BRIAN_TEST_INSTANCE=<name> so it runs beside the real Brian. Nothing is sent to Gemini; no voice, mic or hotkeys.
+    let tour_dir = args.iter().position(|a| a == "--ui-tour").and_then(|i| args.get(i + 1).cloned());
+    if let Some(d) = &tour_dir {
+        attach_console();
+        let _ = ui::TOUR_DIR.set(d.clone());
+    }
     if let Some(i) = args.iter().position(|a| a == "--ui-preview") {
         attach_console();
         let dir = args.get(i + 1).cloned().unwrap_or_else(|| "ui-preview".into());
@@ -163,6 +170,8 @@ fn main() -> anyhow::Result<()> {
     }
     if let Some(i) = args.iter().position(|a| a == "--text") {
         attach_console();
+        // headless runs write brian.log and last-job.log too
+        runlog::init(runlog::log_dir());
         let cmd = args.get(i + 1).cloned().unwrap_or_default();
         // optional: work in the open window whose title contains this text (tests do not depend on the mouse)
         if let Some(j) = args.iter().position(|a| a == "--window") {
@@ -208,6 +217,7 @@ fn main() -> anyhow::Result<()> {
                     }
                     Done { summary, steps, total_ms } => {
                         println!("[done] {summary} ({steps} steps, {:.1}s)", total_ms as f64 / 1000.0);
+                        println!("[requests] {}", gemini::request_counts());
                         // Let the cursor's fade-out finish before exiting.
                         std::thread::sleep(std::time::Duration::from_millis(300));
                         return Ok(());
@@ -218,6 +228,9 @@ fn main() -> anyhow::Result<()> {
                     }
                     Error(m) => {
                         println!("[error] {m}");
+                        println!("[requests] {}", gemini::request_counts());
+                        // let the job's trace reach last-job.log before the process ends
+                        std::thread::sleep(std::time::Duration::from_millis(300));
                         std::process::exit(1);
                     }
                 }
@@ -248,8 +261,10 @@ fn main() -> anyhow::Result<()> {
     };
     install_session_end_logger();
     apps::start_foreground_tracker();
-    stt::start(&settings);
-    audio::warm_start(&settings.mic_device, settings.mic_preroll);
+    if tour_dir.is_none() {
+        stt::start(&settings);
+        audio::warm_start(&settings.mic_device, settings.mic_preroll);
+    }
     // The GUI constructs the AgentHandle itself (needs egui ctx repaint) per DESIGN.md.
     let r = ui::run(settings, instance);
     runlog::line(&format!("exit: window loop ended ({})", if r.is_ok() { "ok" } else { "error" }));

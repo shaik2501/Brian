@@ -114,3 +114,51 @@ mod wiring_tests {
         assert!(include_str!("agent.rs").contains("cdp_task(sh"), "page tools run through the cancellable helper");
     }
 }
+
+#[cfg(test)]
+mod after26_tests {
+    use crate::tools;
+
+    #[test]
+    fn tour_visits_every_page_section_and_the_first_run_screen() {
+        let s = crate::ui::tour_stops();
+        assert_eq!(s.len(), 2 + 3 + crate::view::Section::ALL.len());
+        assert!(s.iter().any(|x| x.3 && x.0 == "first-run"));
+        assert!(s.iter().any(|x| x.0 == "settings-advanced") && s.iter().any(|x| x.0 == "remote-control"));
+    }
+
+    #[test]
+    fn tools_and_prompt_paragraphs_follow_the_job() {
+        let names = |v: &serde_json::Value| v[0]["functionDeclarations"].as_array().unwrap().iter().map(|d| d["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let full = {
+            tools::set_job_command("");
+            tools::set_monitors(true);
+            (names(&tools::declarations()), tools::declarations().to_string().len(), crate::agent::system_text().len())
+        };
+        assert!(full.0.contains(&"files".to_string()) && full.0.contains(&"switch_monitor".to_string()) && full.0.contains(&"wait_for_reply".to_string()));
+        tools::set_job_command("press the Archive later button on the practice page");
+        tools::set_monitors(false);
+        let small = (names(&tools::declarations()), tools::declarations().to_string().len(), crate::agent::system_text().len());
+        for gone in ["files", "switch_monitor", "wait_for_reply"] {
+            assert!(!small.0.contains(&gone.to_string()), "{gone}");
+        }
+        assert!(small.0.contains(&"click_element".to_string()) && small.0.contains(&"open_item".to_string()) && small.0.contains(&"launch_app".to_string()));
+        assert!(small.1 < full.1 && small.2 < full.2);
+        let sys = crate::agent::system_text();
+        assert!(!sys.contains("MONITORS:") && !sys.contains("CHAT JOBS:") && !sys.contains("FILES:"));
+        println!("PROMPT SIZE bytes: all tools {} decls + {} system; this job {} decls + {} system", full.1, full.2, small.1, small.2);
+        // a file job gets the files tool and its paragraph back
+        tools::set_job_command("copy report.pdf to my Documents folder");
+        assert!(names(&tools::declarations()).contains(&"files".to_string()) && crate::agent::system_text().contains("FILES:"));
+        tools::set_job_command("");
+        tools::set_monitors(true);
+    }
+
+    #[test]
+    fn request_counts_line_has_all_four_counters() {
+        let l = crate::gemini::request_counts();
+        for k in ["total=", "retries=", "hedges=", "fast_503_switches="] {
+            assert!(l.contains(k), "{l}");
+        }
+    }
+}

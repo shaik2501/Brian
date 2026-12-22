@@ -63,7 +63,7 @@ impl Recorder {
         if self.bad {
             return;
         }
-        if matches!(tool, "done" | "plan" | "remember" | "heard" | "wait_for_reply") {
+        if matches!(tool, "done" | "plan" | "remember" | "heard" | "wait_for_reply" | "switch_monitor") {
             return; // bookkeeping, not an action
         }
         if !replayable(tool) || self.steps.len() >= MAX_STEPS {
@@ -112,7 +112,12 @@ pub fn open_window_for(app: &str, wins: &[(String, String, bool)]) -> Option<Str
     }
     wins.iter()
         .filter(|(t, _, b)| !*b && !t.trim().is_empty())
-        .find(|(t, e, _)| norm(t).contains(&want) || norm(e.trim_end_matches(".exe")) == want)
+        .find(|(t, e, _)| {
+            let (tn, en) = (norm(t), norm(e.trim_end_matches(".exe")));
+            // the exe is the app; a Store/web app window carries the app's name in its title (ApplicationFrameHost, or an
+            // Edge/Chrome app window whose title starts with it); a page that merely mentions the name does not count
+            en == want || tn.starts_with(&want) || (en == "applicationframehost" && tn.contains(&want))
+        })
         .map(|(t, _, _)| t.clone())
 }
 
@@ -286,5 +291,31 @@ mod tests {
         assert_eq!(load_from(&p), v);
         assert!(lookup(&v, "GO to example").is_some());
         let _ = std::fs::remove_file(&p);
+    }
+}
+
+#[cfg(test)]
+mod launch_reuse_tests {
+    #[test]
+    fn web_app_windows_count_but_pages_that_mention_the_name_do_not() {
+        let w = |t: &str, e: &str| (t.to_string(), e.to_string(), false);
+        let wins = vec![w("Disney+ Hotstar - Microsoft Edge", "msedge.exe"), w("how to use the calculator - Google Chrome", "chrome.exe")];
+        assert_eq!(super::open_window_for("Disney Hotstar", &wins).as_deref(), Some("Disney+ Hotstar - Microsoft Edge"));
+        assert_eq!(super::open_window_for("calculator", &wins), None);
+    }
+}
+
+#[cfg(test)]
+mod save_tests {
+    use super::*;
+    #[test]
+    fn a_job_with_a_monitor_switch_and_a_mapped_click_is_saved() {
+        let mut r = Recorder::default();
+        r.add("switch_monitor", &json!({"index": 2}), None);
+        r.add("click_element", &json!({}), Some(Ident { name: "Archive later".into(), ctype: "Button".into(), aid: String::new() }));
+        let mut all = Vec::new();
+        record_success(&mut all, "press archive later", &r, false, 1);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].steps.len(), 1);
     }
 }
