@@ -246,3 +246,22 @@ mod tests {
         assert_eq!(back.last_429, Some(5));
     }
 }
+
+#[cfg(test)]
+mod alert_tests {
+    use super::*;
+    #[test]
+    fn the_alert_fires_once_at_80_percent() {
+        let day = today_key();
+        with(|l| {
+            l.store = Store::default();
+            l.alerted_day.clear();
+        });
+        let c = Counts { requests: 1, ..Counts::default() };
+        with(|l| (0..39).for_each(|_| l.store.record(&day, "m", &c)));
+        assert!(alert(50).is_none());
+        with(|l| l.store.record(&day, "m", &c));
+        assert!(alert(50).is_some());
+        assert!(alert(50).is_none(), "only once a day");
+    }
+}

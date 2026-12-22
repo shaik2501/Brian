@@ -385,6 +385,7 @@ pub enum UiAct {
     Run,
     Stop,
     OpenSettings,
+    AllowAlways(u64),
     Allow(u64),
     Deny(u64),
     Continue,
@@ -464,15 +465,7 @@ pub fn main_screen(ui: &mut Ui, v: &mut MainView) -> Vec<UiAct> {
             p.text(Pos2::new(x + 24.0, hrect.top() + 40.0), egui::Align2::LEFT_CENTER, status_txt, sfont, TEXT().linear_multiply(a_act));
         }
     }
-    {
-        let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(hrect).layout(egui::Layout::right_to_left(egui::Align::TOP)));
-        let ui = &mut ui;
-        let r = button(ui, "Settings", Btn::Secondary, Some(Icon::Gear), true, None);
-        *v.gear_rect = r.rect;
-        if r.clicked() {
-            acts.push(UiAct::OpenSettings);
-        }
-    }
+
     if v.bypass {
         ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
@@ -544,6 +537,23 @@ pub fn main_screen(ui: &mut Ui, v: &mut MainView) -> Vec<UiAct> {
     acts
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum PermBtn {
+    Once,
+    Deny,
+    Always(String),
+}
+
+/// The buttons of a permission card, in order: "Allow once" first (the primary one), then Deny, then the smaller
+/// "Always allow", only when the permission mode and the kind of action offer it (`remember` is Some).
+pub fn perm_buttons(id: u64, remember: Option<&str>) -> Vec<(UiAct, PermBtn)> {
+    let mut v = vec![(UiAct::Allow(id), PermBtn::Once), (UiAct::Deny(id), PermBtn::Deny)];
+    if let Some(r) = remember {
+        v.push((UiAct::AllowAlways(id), PermBtn::Always(r.to_string())));
+    }
+    v
+}
+
 pub fn permission_card(ui: &mut Ui, cf: &ConfirmInfo, acts: &mut Vec<UiAct>) {
     card(RAISED(), Stroke::new(1.5, WARNING())).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -557,15 +567,15 @@ pub fn permission_card(ui: &mut Ui, cf: &ConfirmInfo, acts: &mut Vec<UiAct>) {
             ui.add(egui::Label::new(RichText::new(cf.hint).size(13.0).color(MUTED())).wrap());
         }
         ui.horizontal_wrapped(|ui| {
-            let allow = match cf.remember {
-                Some(r) => format!("Allow, and don't ask again to {r}"),
-                None => "Allow".to_string(),
-            };
-            if button(ui, &allow, Btn::Primary, Some(Icon::Check), true, None).clicked() {
-                acts.push(UiAct::Allow(cf.id));
-            }
-            if button(ui, "Deny", Btn::Secondary, Some(Icon::Cross), true, Some(88.0)).clicked() {
-                acts.push(UiAct::Deny(cf.id));
+            for b in perm_buttons(cf.id, cf.remember) {
+                let (label, kind, ic, w) = match &b.1 {
+                    PermBtn::Once => ("Allow once".to_string(), Btn::Primary, Some(Icon::Check), None),
+                    PermBtn::Deny => ("Deny".to_string(), Btn::Secondary, Some(Icon::Cross), Some(88.0)),
+                    PermBtn::Always(r) => (format!("Always allow to {r}"), Btn::Quiet, None, None),
+                };
+                if button(ui, &label, kind, ic, true, w).clicked() {
+                    acts.push(b.0.clone());
+                }
             }
         });
     });
@@ -1814,4 +1824,19 @@ fn say_card(ui: &mut Ui, kind: crate::speech::BoxKind, text: &str) {
 /// The permission question in plain words: without the "Confirm needed:" prefix.
 pub fn plain_question(desc: &str) -> String {
     desc.trim().trim_start_matches("Confirm needed:").trim().to_string()
+}
+
+#[cfg(test)]
+mod perm_button_tests {
+    use super::*;
+    #[test]
+    fn the_first_button_is_never_an_always_allow() {
+        for rem in [None, Some("send in Gmail")] {
+            let b = perm_buttons(9, rem);
+            assert_eq!(b[0], (UiAct::Allow(9), PermBtn::Once), "Allow once comes first");
+            assert_eq!(b[1].1, PermBtn::Deny);
+            assert_eq!(b.iter().filter(|x| matches!(x.1, PermBtn::Always(_))).count(), rem.is_some() as usize);
+            assert!(!matches!(b[0].1, PermBtn::Always(_)));
+        }
+    }
 }

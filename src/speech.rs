@@ -241,7 +241,7 @@ pub fn layout_perm(m: &dyn Measure, p: &PermContent, max_h: f32) -> BoxLayout {
     let max_h = max_h.max(MAX_H_FLOOR);
     let area = MAX_W - 2.0 * PAD;
     let desc_all = wrap(m, p.desc.trim(), TEXT_SIZE, area);
-    let rem_text = p.remember.as_ref().map(|r| format!("Allow remembers this: Brian won't ask again to {r}."));
+    let rem_text = p.remember.as_ref().map(|r| format!("Allow only does it once. To stop asking to {r}, use \"Always allow\" in the Brian window."));
     let rem_all = rem_text.as_ref().map(|t| wrap(m, t, SMALL_SIZE, area)).unwrap_or_default();
     let hint_all = if p.hint.is_empty() { Vec::new() } else { wrap(m, &p.hint, SMALL_SIZE, area) };
     let title_h = LINE_H + 4.0;
@@ -290,7 +290,7 @@ pub fn layout_perm(m: &dyn Measure, p: &PermContent, max_h: f32) -> BoxLayout {
     }
     y += 8.0;
     let bw = (area - 8.0) / 2.0;
-    let label = if p.remember.is_some() { "Allow, remember" } else { "Allow" };
+    let label = "Allow once";
     let h = y + BTN_H + PAD;
     BoxLayout {
         w: MAX_W,

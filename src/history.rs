@@ -110,13 +110,13 @@ pub fn export(v: &[&Entry], markdown: bool, tz_min: i32) -> String {
     }
     for e in v {
         if markdown {
-            s.push_str(&format!("## {}: {}\n\n- Result: {} ({} steps, {} s)\n- App: {}{}\n- Engine: {}, tokens: {}\n", when(e.ts, tz_min), e.command, e.outcome, e.steps, e.secs, e.app, if e.window.is_empty() { String::new() } else { format!(" - {}", e.window) }, e.engine, e.tokens));
+            s.push_str(&format!("## {}: {}\n\n- Result: {} ({}, {} s)\n- App: {}{}\n- Engine: {}, tokens: {}\n", when(e.ts, tz_min), e.command, e.outcome, crate::pages::plural(e.steps as u64, "step"), e.secs, e.app, if e.window.is_empty() { String::new() } else { format!(" - {}", e.window) }, e.engine, e.tokens));
             for a in &e.actions {
                 s.push_str(&format!("  - {a}\n"));
             }
             s.push('\n');
         } else {
-            s.push_str(&format!("{}  {}  [{}]  {} steps, {} s, {}, {} tokens\n", when(e.ts, tz_min), e.command, e.outcome, e.steps, e.secs, e.engine, e.tokens));
+            s.push_str(&format!("{}  {}  [{}]  {}, {} s, {}, {}\n", when(e.ts, tz_min), e.command, e.outcome, crate::pages::plural(e.steps as u64, "step"), e.secs, e.engine, crate::pages::plural(e.tokens, "token")));
             for a in &e.actions {
                 s.push_str(&format!("    - {a}\n"));
             }
@@ -144,7 +144,7 @@ mod tests {
         let md = export(&all, true, 0);
         assert!(md.starts_with("# Brian activity") && md.contains("Typed 'lofi'") && md.contains("Gemini, tokens: 4200"));
         let txt = export(&all, false, 0);
-        assert!(txt.contains("[Done]") && txt.contains("12 s"));
+        assert!(txt.contains("[Done]") && txt.contains("12 s") && txt.contains("3 steps"));
     }
 
     #[test]

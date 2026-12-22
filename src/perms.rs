@@ -172,6 +172,11 @@ pub fn key_for(risk: &Risk, place: Option<&str>) -> Option<Allowed> {
     Some(Allowed { category: risk.category.into(), place, command: risk.command.clone().unwrap_or_default() })
 }
 
+/// Kinds of action that "Always allow" may be offered for. Money, deletion, uninstalling and shell commands never.
+pub fn always_allowed(category: &str) -> bool {
+    !matches!(category, "pay" | "buy" | "purchase" | "delete" | "permanent_delete" | "uninstall" | "format" | "files_delete")
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Decision {
     AllowBypass,
@@ -184,6 +189,8 @@ pub fn decide(mode: PermMode, list: &[Allowed], risk: &Risk, place: Option<&str>
     match mode {
         PermMode::Bypass => Decision::AllowBypass,
         PermMode::Ask => Decision::Ask { remember: None },
+        // pay, delete and the other irreversible kinds are asked every time, whatever the list holds
+        PermMode::Remember if !always_allowed(risk.category) => Decision::Ask { remember: None },
         PermMode::Remember => match key_for(risk, place) {
             Some(k) if list.contains(&k) => Decision::AllowRemembered,
             k => Decision::Ask { remember: k },
@@ -341,7 +348,7 @@ mod tests {
         let list = vec![key_for(&risk("send", None), Some("mail.google.com")).unwrap()];
         assert_eq!(decide(PermMode::Remember, &list, &risk("send", None), Some("mail.google.com")), Decision::AllowRemembered);
         // different category, same place
-        assert!(matches!(decide(PermMode::Remember, &list, &risk("delete", None), Some("mail.google.com")), Decision::Ask { remember: Some(_) }));
+        assert!(matches!(decide(PermMode::Remember, &list, &risk("delete", None), Some("mail.google.com")), Decision::Ask { remember: None }));
         // same category, different place / app
         assert!(matches!(decide(PermMode::Remember, &list, &risk("send", None), Some("slack.exe")), Decision::Ask { remember: Some(_) }));
         assert!(matches!(decide(PermMode::Remember, &list, &risk("send", None), Some("outlook.com")), Decision::Ask { remember: Some(_) }));
@@ -497,5 +504,23 @@ mod timeout_tests {
         assert_eq!(resolve_wait(Some(true), false, Duration::from_secs(121)), Wait::Answered(true));
         assert_eq!(resolve_wait(Some(false), false, Duration::from_secs(1)), Wait::Answered(false));
         assert_eq!(resolve_wait(None, true, Duration::from_secs(500)), Wait::Stopped);
+    }
+}
+
+#[cfg(test)]
+mod always_tests {
+    use super::*;
+    fn risk(cat: &'static str) -> Risk {
+        Risk { category: cat, reason: String::new(), command: None }
+    }
+    #[test]
+    fn irreversible_kinds_are_never_remembered() {
+        for c in ["pay", "delete", "permanent_delete", "uninstall"] {
+            assert_eq!(decide(PermMode::Remember, &[], &risk(c), Some("shop.example.com")), Decision::Ask { remember: None }, "{c}");
+        }
+        assert!(matches!(decide(PermMode::Remember, &[], &risk("send"), Some("mail.google.com")), Decision::Ask { remember: Some(_) }));
+        assert_eq!(decide(PermMode::Ask, &[], &risk("send"), Some("mail.google.com")), Decision::Ask { remember: None });
+        let k = key_for(&risk("pay"), Some("shop.example.com")).unwrap();
+        assert_eq!(decide(PermMode::Remember, &[k], &risk("pay"), Some("shop.example.com")), Decision::Ask { remember: None }, "an old entry never skips the question for money");
     }
 }

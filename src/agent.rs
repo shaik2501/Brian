@@ -46,6 +46,8 @@ pub enum PointerKind {
 pub enum Control {
     Stop,
     Confirm(u64, bool),
+    /// Allow, and remember it (only honoured for the kinds `perms::always_allowed` accepts)
+    ConfirmAlways(u64),
     /// the user spoke while the task ran (a correction, "stop", or "continue")
     Correct(String),
     /// the user clicked Continue after a pause
@@ -73,6 +75,7 @@ struct Shared {
     stop: AtomicBool,
     busy: AtomicBool,
     confirms: Mutex<Vec<(u64, bool)>>,
+    always: Mutex<Vec<u64>>,
     next_id: AtomicU64,
     no_thinking: AtomicBool,
     no_stream: AtomicBool,
@@ -114,6 +117,7 @@ impl AgentHandle {
             stop: AtomicBool::new(false),
             busy: AtomicBool::new(false),
             confirms: Mutex::new(Vec::new()),
+            always: Mutex::new(Vec::new()),
             corrections: Mutex::new(Vec::new()),
             cont: AtomicBool::new(false),
             last_target: AtomicIsize::new(0),
@@ -262,6 +266,10 @@ impl AgentHandle {
         match c {
             Control::Stop => self.shared.stop.store(true, Ordering::SeqCst),
             Control::Confirm(id, ok) => self.shared.confirms.lock().unwrap().push((id, ok)),
+            Control::ConfirmAlways(id) => {
+                self.shared.always.lock().unwrap().push(id);
+                self.shared.confirms.lock().unwrap().push((id, true));
+            }
             Control::Correct(t) => self.shared.corrections.lock().unwrap().push(t),
             Control::Continue => self.shared.cont.store(true, Ordering::SeqCst),
         }
@@ -2640,6 +2648,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                             let mut note = String::new();
                             let mut rounds = 0u32;
                             let mut timed_out = false;
+                            let mut want_always = false;
                             let mut qtext = String::new();
                             enum Verdict_ {
                                 Go,
@@ -2687,6 +2696,12 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                                     None => break Verdict_::Stopped,
                                     Some(false) => break Verdict_::Denied,
                                     Some(true) => {
+                                        want_always = {
+                                            let mut a = sh.always.lock().unwrap();
+                                            let had = a.contains(&id);
+                                            a.retain(|x| *x != id);
+                                            had
+                                        };
                                         let after = snap_now();
                                         let verdict = match &base {
                                             Some(b) => perms::recheck(b, after.as_ref()),
@@ -2729,7 +2744,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                                 Verdict_::Go => {
                                     // the click on Allow was the user's own input, not a reason to pause
                                     pause.continue_clicked();
-                                    if let Some(k) = remember {
+                                    if let Some(k) = remember.filter(|k| want_always && perms::always_allowed(&k.category)) {
                                         let mut w = sh.live.write().unwrap();
                                         if !w.allowed.contains(&k) {
                                             w.allowed.push(k);
@@ -3372,6 +3387,7 @@ mod model_tests {
             stop: AtomicBool::new(false),
             busy: AtomicBool::new(false),
             confirms: Mutex::new(Vec::new()),
+            always: Mutex::new(Vec::new()),
             next_id: AtomicU64::new(1),
             no_thinking: AtomicBool::new(false),
             no_stream: AtomicBool::new(false),
@@ -3551,6 +3567,7 @@ pub fn focus_selftest(base: &Settings) -> i32 {
         stop: AtomicBool::new(false),
         busy: AtomicBool::new(false),
         confirms: Mutex::new(Vec::new()),
+        always: Mutex::new(Vec::new()),
         next_id: AtomicU64::new(1),
         no_thinking: AtomicBool::new(false),
         no_stream: AtomicBool::new(false),

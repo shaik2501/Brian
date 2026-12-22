@@ -81,7 +81,7 @@ pub enum SideAct {
 }
 
 /// The sidebar: Home, Activity, Usage, and Settings at the bottom, then the Gemini line and the collapse button.
-pub fn sidebar(ui: &mut Ui, current: Page, collapsed: bool, footer: &str, reduce_motion: bool) -> Option<SideAct> {
+pub fn sidebar(ui: &mut Ui, current: Page, collapsed: bool, footer: &(String, Level), reduce_motion: bool) -> Option<SideAct> {
     let mut act = None;
     let w = ui.available_width();
     let h = 40.0;
@@ -122,10 +122,10 @@ pub fn sidebar(ui: &mut Ui, current: Page, collapsed: bool, footer: &str, reduce
     // Settings at the bottom
     let bottom = ui.available_height() - h - 2.0 * h - S3;
     ui.add_space(bottom.max(S2));
-    if !collapsed && !footer.is_empty() {
+    if !collapsed && !footer.0.is_empty() {
         ui.horizontal(|ui| {
             ui.add_space(16.0);
-            ui.add(egui::Label::new(RichText::new(footer).size(12.5).color(MUTED())).wrap());
+            ui.add(egui::Label::new(RichText::new(&footer.0).size(12.5).color(match footer.1 { Level::Normal => MUTED(), Level::Amber => WARNING(), Level::Red => ERROR() })).wrap());
         });
         ui.add_space(S1);
     }
@@ -164,11 +164,31 @@ fn ids_of(r: &[egui::Response], i: usize) -> egui::Id {
 
 /// The line at the bottom of the sidebar.
 pub fn footer_line(engine: &str, used: u64, limit: u32) -> String {
+    footer(engine, used, limit, false).0
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Level {
+    Normal,
+    Amber,
+    Red,
+}
+
+/// The sidebar footer and its colour: amber from 80 % of the daily limit, red at 100 %.
+pub fn footer(engine: &str, used: u64, limit: u32, backup: bool) -> (String, Level) {
     if engine == "local" {
-        "Using local model".into()
-    } else {
-        format!("Gemini today: {used} / {limit}")
+        return ("Using local model".into(), Level::Normal);
     }
+    if limit > 0 && used >= limit as u64 {
+        return (if backup { "Gemini limit reached, using local model".into() } else { format!("Gemini limit reached: {used} / {limit}") }, Level::Red);
+    }
+    let lvl = if limit > 0 && used * 100 >= limit as u64 * 80 { Level::Amber } else { Level::Normal };
+    (format!("Gemini today: {used} / {limit}"), lvl)
+}
+
+/// "1 request", "2 requests".
+pub fn plural(n: u64, one: &str) -> String {
+    if n == 1 { format!("{n} {one}") } else { format!("{n} {one}s") }
 }
 
 // ---------------------------------------------------------------- shared bits
@@ -230,12 +250,12 @@ pub fn usage_page(ui: &mut Ui, v: &UsageView, limits: &mut (u32, u32)) -> Option
                 ui.add_space(S1);
                 ui.label(RichText::new(m).size(14.0));
                 bar(ui, c.requests as f32 / v.rpd.max(1) as f32, if c.requests * 100 >= v.rpd as u64 * 80 { WARNING() } else { ACCENT() });
-                label_muted(ui, &format!("{} of {} requests, {} left. {} tokens ({} in, {} out, {} thinking).", c.requests, v.rpd, crate::usage::left_today(c.requests, v.rpd), fmt_n(c.total), fmt_n(c.prompt), fmt_n(c.output), fmt_n(c.thinking)));
+                label_muted(ui, &format!("{} of {} requests, {} left. Tokens: {} ({} in, {} out, {} thinking).", c.requests, v.rpd, crate::usage::left_today(c.requests, v.rpd), fmt_n(c.total), fmt_n(c.prompt), fmt_n(c.output), fmt_n(c.thinking)));
             }
             let local = v.store.local.get(&v.today).copied().unwrap_or(0);
             ui.add_space(S1);
             ui.label(RichText::new("Local model (free)").size(14.0));
-            label_muted(ui, &format!("{local} requests today. They count no Gemini tokens."));
+            label_muted(ui, &format!("{} today. They count no Gemini tokens.", plural(local, "request")));
         });
         ui.add_space(S2);
         card(RAISED(), Stroke::new(1.0, BORDER())).show(ui, |ui| {
@@ -257,7 +277,7 @@ pub fn usage_page(ui: &mut Ui, v: &UsageView, limits: &mut (u32, u32)) -> Option
                 label_muted(ui, "Nothing yet this month.");
             }
             for (m, c) in &month {
-                label_muted(ui, &format!("{m}: {} requests, {} tokens", c.requests, fmt_n(c.total)));
+                label_muted(ui, &format!("{m}: {}, {}", plural(c.requests, "request"), plural(c.total, "token")));
             }
             let total: Counts = month.values().fold(Counts::default(), |mut a, c| {
                 a.requests += c.requests;
@@ -265,7 +285,7 @@ pub fn usage_page(ui: &mut Ui, v: &UsageView, limits: &mut (u32, u32)) -> Option
                 a
             });
             if month.len() > 1 {
-                label_muted(ui, &format!("All models: {} requests, {} tokens", total.requests, fmt_n(total.total)));
+                label_muted(ui, &format!("All models: {}, {}", plural(total.requests, "request"), plural(total.total, "token")));
             }
         });
         ui.add_space(S2);
@@ -362,7 +382,7 @@ pub fn activity_page(ui: &mut Ui, all: &[Entry], st: &mut HistUi, tz_min: i32) -
                     ui.label(RichText::new(&e.command).size(14.5).strong());
                     ui.label(RichText::new(&e.outcome).size(13.0).color(outcome_color(&e.outcome)));
                 });
-                label_muted(ui, &format!("{}  -  {}{}  -  {} steps, {} s  -  {}, {} tokens", crate::history::when(e.ts, tz_min), e.app, if e.window.is_empty() { String::new() } else { format!(" ({})", crate::view::clip(&e.window, 40)) }, e.steps, e.secs, e.engine, fmt_n(e.tokens)));
+                label_muted(ui, &format!("{}  -  {}{}  -  {}, {} s  -  {}, {}", crate::history::when(e.ts, tz_min), e.app, if e.window.is_empty() { String::new() } else { format!(" ({})", crate::view::clip(&e.window, 40)) }, plural(e.steps as u64, "step"), e.secs, e.engine, plural(e.tokens, "token")));
                 for a in &e.actions {
                     ui.add(egui::Label::new(RichText::new(format!("- {a}")).size(13.5)).wrap());
                 }
@@ -416,4 +436,19 @@ mod tests {
 /// The page the gear button, the tray and every old "open Settings" path go to.
 pub fn page_for_open_settings() -> Page {
     Page::Settings
+}
+
+#[cfg(test)]
+mod more_tests {
+    use super::*;
+    #[test]
+    fn plurals_and_footer_levels() {
+        assert_eq!(plural(1, "request"), "1 request");
+        assert_eq!(plural(0, "step"), "0 steps");
+        assert_eq!(plural(2, "token"), "2 tokens");
+        assert_eq!(footer("gemini", 399, 500, false).1, Level::Normal);
+        assert_eq!(footer("gemini", 400, 500, false).1, Level::Amber);
+        assert_eq!(footer("gemini", 500, 500, true), ("Gemini limit reached, using local model".to_string(), Level::Red));
+        assert_eq!(footer("local", 900, 500, false).1, Level::Normal);
+    }
 }

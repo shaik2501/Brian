@@ -187,6 +187,7 @@ struct BrianApp {
     hist_at: Option<Instant>,
     hist_ui: crate::pages::HistUi,
     usage_limits: (u32, u32),
+    alert_at: Option<Instant>,
     section: Section,
     mem_ui: view::MemUi,
     rules_ui: view::RulesUi,
@@ -287,6 +288,7 @@ impl BrianApp {
             hist_at: None,
             hist_ui: crate::pages::HistUi::default(),
             usage_limits: (0, 0),
+            alert_at: None,
             section: Section::General,
             mem_ui: view::MemUi::default(),
             rules_ui: view::RulesUi::default(),
@@ -871,7 +873,6 @@ impl BrianApp {
     }
 
     fn answer_permission(&mut self, id: u64, allow: bool, by_voice: bool) {
-        let remember = self.confirm.as_ref().and_then(|c| c.2.clone());
         self.agent.control(Control::Confirm(id, allow));
         self.confirm = None;
         self.perm_note = None;
@@ -880,10 +881,7 @@ impl BrianApp {
         }
         if by_voice {
             if allow {
-                match remember {
-                    Some(r) => self.say(LineKind::Permission, &format!("Okay. I won't ask again to {r}.")),
-                    None => self.say(LineKind::Permission, "Okay, going ahead."),
-                }
+                self.say(LineKind::Permission, "Okay, going ahead.");
             }
         }
     }
@@ -906,6 +904,11 @@ impl BrianApp {
                 UiAct::Continue => self.agent.control(Control::Continue),
                 UiAct::OpenSettings => self.go_page(crate::pages::page_for_open_settings()),
                 UiAct::Allow(id) => self.answer_permission(id, true, false),
+                UiAct::AllowAlways(id) => {
+                    self.agent.control(Control::ConfirmAlways(id));
+                    self.confirm = None;
+                    self.perm_note = None;
+                }
                 UiAct::Deny(id) => self.answer_permission(id, false, false),
             }
         }
@@ -940,10 +943,29 @@ impl BrianApp {
         self.page = p;
     }
 
-    fn sidebar_footer(&self) -> String {
+    fn sidebar_footer(&self) -> (String, crate::pages::Level) {
         let s = self.settings.read().unwrap();
         let used: u64 = crate::usage::snapshot().today(&crate::usage::day_key(crate::memory::Now::system().unix, crate::memory::Now::system().tz_min)).values().map(|c| c.requests).sum();
-        crate::pages::footer_line(&s.vision_engine, used, s.usage_rpd)
+        crate::pages::footer(&s.vision_engine, used, s.usage_rpd, s.vision_engine == "gemini_then_local")
+    }
+
+    /// At 80 % of the daily limit: one notice and one short spoken line, once a day.
+    fn usage_alert_tick(&mut self) {
+        if self.alert_at.map_or(false, |t| t.elapsed() < Duration::from_secs(5)) {
+            return;
+        }
+        self.alert_at = Some(Instant::now());
+        let (engine, rpd) = {
+            let s = self.settings.read().unwrap();
+            (s.vision_engine.clone(), s.usage_rpd)
+        };
+        if engine == "local" {
+            return;
+        }
+        if let Some(line) = crate::usage::alert(rpd) {
+            self.show_text(BoxKind::Progress, &line, false);
+            self.say(LineKind::Done, "Heads up, I have used most of today's Gemini requests.");
+        }
     }
 
     fn usage_screen(&mut self, ui: &mut egui::Ui) {
@@ -1706,6 +1728,7 @@ impl eframe::App for BrianApp {
             self.update_compact(ctx);
         }
         self.tick_meter();
+        self.usage_alert_tick();
 
         if self.busy || self.recorder.is_some() || self.level > 0.0 || self.item.is_some() || self.confirm.is_some() || matches!(self.pick, Pick::Capturing(_)) {
             ctx.request_repaint_after(Duration::from_millis(16));
@@ -2236,7 +2259,7 @@ fn preview_pages(dir: &str, outputs: &mut Vec<String>) -> anyhow::Result<()> {
             let tex = face_tex.get(&(if mode == "running" || mode == "perm" { Face::Working } else { Face::Idle } as u8)).unwrap().clone();
             let img = r.render(w, h, 1.0, |ui| {
                 egui::Panel::left("sidebar").exact_size(pages::SIDEBAR_W).resizable(false).frame(egui::Frame::new().fill(PANEL()).stroke(egui::Stroke::new(1.0, BORDER()))).show(ui, |ui| {
-                    pages::sidebar(ui, page, false, "Gemini today: 37 / 500", false);
+                    pages::sidebar(ui, page, false, &("Gemini today: 37 / 500".to_string(), pages::Level::Normal), false);
                 });
                 egui::CentralPanel::default().frame(egui::Frame::new().fill(BG()).inner_margin(egui::Margin::same(MARGIN as i8))).show(ui, |ui| match page {
                     Page::Home => {
