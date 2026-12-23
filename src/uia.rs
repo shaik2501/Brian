@@ -361,6 +361,10 @@ pub fn dialog_first(mut v: Vec<Elem>) -> Vec<Elem> {
 }
 
 struct SendBox(Vec<Elem>);
+/// The elements a running walk has found, shared with the caller.
+struct Found(Vec<Elem>);
+// UI Automation elements are free-threaded in this apartment, as for SendBox
+unsafe impl Send for Found {}
 // Elements come from MTA threads of this process; they are only used on the agent thread afterwards.
 unsafe impl Send for SendBox {}
 
@@ -404,7 +408,7 @@ mod clip_tests {
     }
 }
 
-fn collect_inner(hwnd: HWND, mon: (i32, i32, u32, u32), max: usize) -> Result<Vec<Elem>> {
+fn collect_inner(hwnd: HWND, mon: (i32, i32, u32, u32), max: usize, found: &std::sync::Mutex<Found>) -> Result<Vec<Elem>> {
     let a = auto()?;
     unsafe {
         let root = a.ElementFromHandle(hwnd).map_err(|e| anyhow!("ElementFromHandle: {e}"))?;
@@ -489,6 +493,9 @@ fn collect_inner(hwnd: HWND, mon: (i32, i32, u32, u32), max: usize) -> Result<Ve
             };
             let dialog = dialogs.iter().any(|d| cx >= d.0 && cx <= d.2 && cy >= d.1 && cy <= d.3);
             out.push(Elem { id: out.len() + 1, ctype: label, name, cx, cy, rect: (r.left, r.top, r.right, r.bottom), el: e, dialog, synthetic: false });
+            if let Some(last) = out.last() {
+                found.lock().unwrap_or_else(|e| e.into_inner()).0.push(Elem { id: last.id, ctype: last.ctype, name: last.name.clone(), cx: last.cx, cy: last.cy, rect: last.rect, el: last.el.clone(), dialog: last.dialog, synthetic: false });
+            }
             if out.len() >= max {
                 break;
             }
@@ -513,14 +520,25 @@ pub fn collect_in(hwnd: HWND, mon: (i32, i32, u32, u32), max: usize, budget: std
     }
     let (tx, rx) = std::sync::mpsc::channel();
     let h = hwnd.0 as isize;
+    // what the walk has found so far, used when it runs over its budget
+    let found = std::sync::Arc::new(std::sync::Mutex::new(Found(Vec::new())));
+    let sink = found.clone();
     std::thread::spawn(move || {
-        let r = collect_inner(HWND(h as *mut _), mon, max).map(SendBox);
+        let r = collect_inner(HWND(h as *mut _), mon, max, &sink).map(SendBox);
         COLLECT_BUSY.store(false, Ordering::SeqCst);
         let _ = tx.send(r);
     });
     match rx.recv_timeout(budget) {
         Ok(r) => r.map(|b| add_dropdown_options(b.0)),
-        Err(_) => Err(anyhow!("element scan over {} ms budget", budget.as_millis())),
+        Err(_) => {
+            let part = std::mem::take(&mut found.lock().unwrap_or_else(|e| e.into_inner()).0);
+            if part.is_empty() {
+                Err(anyhow!("element scan over {} ms budget", budget.as_millis()))
+            } else {
+                crate::runlog::line(&format!("element scan over {} ms: using the {} elements found so far", budget.as_millis(), part.len()));
+                Ok(add_dropdown_options(dialog_first(part)))
+            }
+        }
     }
 }
 

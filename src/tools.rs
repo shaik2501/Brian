@@ -114,7 +114,7 @@ impl Action {
             Action::Move { x, y } => format!("move to ({x},{y})"),
             Action::Drag { x1, y1, x2, y2 } => format!("drag ({x1},{y1}) -> ({x2},{y2})"),
             Action::Scroll { x, y, amount } => format!("scroll {amount} at ({x},{y})"),
-            Action::TypeText { text, .. } => format!("type \"{}\"", text.chars().take(80).collect::<String>()),
+            Action::TypeText { text, .. } => format!("type \"{}\"{}", text.trim_end_matches('\n').chars().take(80).collect::<String>(), if text.ends_with('\n') { " and press Enter" } else { "" }),
             Action::PressKeys { keys } => format!("press {keys}"),
             Action::Wait { ms } => format!("wait {ms} ms"),
             Action::WaitReply { .. } => "wait for the reply".to_string(),
@@ -159,7 +159,14 @@ pub fn parse_call(name: &str, a: &Value) -> Result<Action, String> {
         "move" => Action::Move { x: int(&a["x"]), y: int(&a["y"]) },
         "drag" => Action::Drag { x1: int(&a["x1"]), y1: int(&a["y1"]), x2: int(&a["x2"]), y2: int(&a["y2"]) },
         "scroll" => Action::Scroll { x: int(&a["x"]), y: int(&a["y"]), amount: int(&a["amount"]) },
-        "type_text" => Action::TypeText { text: s(&a["text"]), replace: a["replace"].as_bool().unwrap_or(false) },
+        "type_text" => {
+            // submit: Enter in the same step; it is carried as a final newline, so every Enter check applies
+            let mut text = s(&a["text"]);
+            if a["submit"].as_bool().unwrap_or(false) && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            Action::TypeText { text, replace: a["replace"].as_bool().unwrap_or(false) }
+        }
         "select_tab" => Action::SelectTab { title: s(&a["title_contains"]) },
         "click_element" => Action::ClickElement { id: int(&a["id"]) },
         "press_keys" => Action::PressKeys { keys: s(&a["keys"]) },
@@ -302,7 +309,7 @@ pub fn base_declarations() -> Value {
         {"name": "scroll", "description": "Scroll the mouse wheel at a point. Positive amount scrolls down, negative up.",
          "parameters": xy(vec![("x", x()), ("y", y()), ("amount", p("INTEGER", "notches, + down / - up"))], vec!["x","y","amount"])},
         {"name": "type_text", "description": "Type text into the focused control (Unicode ok). Click the field first if needed. For a date field pass the date as year-month-day (2027-03-14); Brian types it in the field's own order and reads it back.",
-         "parameters": xy(vec![("text", p("STRING", "text to type")), ("replace", p("BOOLEAN", "true: replace the whole content of the focused text field (instant); default false appends by typing"))], vec!["text"])},
+         "parameters": xy(vec![("text", p("STRING", "text to type")), ("replace", p("BOOLEAN", "true: replace the whole content of the focused text field (instant); default false appends by typing")), ("submit", p("BOOLEAN", "true: press Enter in the same field right after typing (search boxes: one step, no click on a search button)"))], vec!["text"])},
         {"name": "press_keys", "description": "Press a key or shortcut, e.g. \"enter\", \"ctrl+l\", \"win\", \"alt+tab\", \"ctrl+shift+t\", \"f5\".",
          "parameters": xy(vec![("keys", p("STRING", "keys joined by +"))], vec!["keys"])},
         {"name": "switch_monitor", "description": "Look at another monitor (1-based index as listed in the Screen line) when the app you need is on a different monitor.",

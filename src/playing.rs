@@ -101,6 +101,20 @@ pub fn window_is_playing(stem: &str, id: isize, hosted: &[(isize, String)], play
     !stem.is_empty() && playing.iter().any(|p| p == stem)
 }
 
+/// What the model is told when the page's video (or the ad before it) is already running. From the listed controls
+/// and whether the browser is making sound.
+pub fn video_note(elems: &[(&str, &str)], sound: bool) -> Option<String> {
+    let button = |test: &dyn Fn(&str) -> bool| elems.iter().any(|(t, n)| *t == "Button" && test(n.trim().to_lowercase().as_str()));
+    let skip = button(&|n| n == "skip" || n.starts_with("skip ad"));
+    let pause = button(&|n| n == "pause" || n.starts_with("pause (") || n.starts_with("pause keyboard shortcut"));
+    if !(skip || pause || sound) {
+        return None;
+    }
+    let state = if pause { "The video on this page is playing." } else { "This browser is making sound (most likely this page's video or an ad before it)." };
+    let ad = if skip { "An ad is running: press the listed Skip button, never the ad itself." } else { "If an ad is running, wait for it; never click the ad itself." };
+    Some(format!("\n(Video: {state} A playing video, or an ad before it, counts as playing: do not press Play (that would pause it). {ad} If the video the user asked for is the one open, call done.)"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -140,5 +154,20 @@ mod tests {
         for w in s.wins.iter().filter(|w| w.exe.to_lowercase().ends_with("applicationframehost.exe")) {
             println!("frame '{}' -> {:?} protected={}", w.title, hosted_exe(w.id), crate::target::is_playing(&s, w));
         }
+    }
+}
+
+#[cfg(test)]
+mod video_tests {
+    use super::video_note;
+
+    #[test]
+    fn a_running_video_or_ad_counts_as_playing() {
+        let playing = video_note(&[("Button", "Pause (k)")], false).unwrap();
+        assert!(playing.contains("is playing") && playing.contains("do not press Play") && playing.contains("call done"));
+        let ad = video_note(&[("Button", "Skip Ads"), ("Button", "Pause keyboard shortcut k")], true).unwrap();
+        assert!(ad.contains("press the listed Skip button") && ad.contains("never the ad itself"));
+        assert!(video_note(&[("Button", "Play")], true).unwrap().contains("making sound"));
+        assert_eq!(video_note(&[("Button", "Play"), ("Hyperlink", "Pause your membership")], false), None);
     }
 }

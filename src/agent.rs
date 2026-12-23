@@ -562,7 +562,7 @@ ALWAYS act by calling functions; never just describe or promise an action in tex
 Coordinates are integers x,y in 0-1000 normalized to the screenshot (0,0 = top-left, 1000,1000 = bottom-right). Use precise coordinates read from the screenshot; never guess the position of things you cannot see. \
 OPENING THINGS: prefer open_url(url) for websites, launch_app(name) for programs and focus_window(title_contains) for windows that are already open, over the Win key and typing. After open_url or launch_app, do nothing else in that reply: wait to see the result in the next screenshot. \
 MONITORS: the screenshot shows ONE monitor (see the Screen line); it normally follows the foreground window. Brian may work on any screen: an app that is already open is used where it is, and a newly opened app goes to a screen with room. If the window or app you need is on another monitor, call switch_monitor(index) and look at the next screenshot. Never cover or move the window the user is using, never cover a full-screen video or app, and never take the keyboard focus: if a step cannot be done without that, say so and ask. \
-SEARCHING: for a search on a known site, open its search URL directly with open_url (e.g. https://www.youtube.com/results?search_query=lofi+hip+hop+music or https://www.google.com/search?q=...) instead of clicking through the site: one step instead of five. On YouTube results, click the video THUMBNAIL (the most reliable way to open a video). Never click ads or results marked Sponsored/Ad unless asked; pick the first organic result. Do not use wait unless a page is visibly loading. \
+SEARCHING: to type a query and search, call type_text once with submit=true (no separate click on a search button). For a search on a known site, do not open its home page first: open its search URL directly with open_url (e.g. https://www.youtube.com/results?search_query=lofi+hip+hop+music or https://www.google.com/search?q=...) instead of clicking through the site: one step instead of five. On YouTube results, click the video THUMBNAIL (the most reliable way to open a video). Never click ads or results marked Sponsored/Ad unless asked; pick the first organic result. Do not use wait unless a page is visibly loading. \
 NEVER invent URLs, IDs or coordinates; only use URLs the user gave, well-known site home/search URLs, or links visible on screen. If a page looks dimmed or unresponsive after clicks, reload it once with F5 or re-open the URL. open_url navigates the current browser tab by default (new_tab=true only when you need a second tab). \
 TABS: to switch browser tabs use select_tab(title_contains) instead of clicking; if no tab matches it returns the list of tab names. CURSOR: clicks may run through UI Automation without moving the user's mouse, so do not expect the cursor to be where you clicked. For replacing the whole content of a text field you may use type_text with replace=true. \
 ELEMENTS: when the step text has an Elements list, prefer click_element(id) for targets in it (it is more precise than coordinates and may not move the mouse); use coordinates only for things not in the list. Element ids are only valid for the current step. To copy or quote text, use the exact words of a Text element, or call read_text; never retype it from the picture. A name ending in [cut: ...] is not the whole text: call read_text for it. \
@@ -1080,18 +1080,32 @@ fn execute(a: &Action, f: &screen::Frame, s: &Settings, direct: Option<&uia::Ele
         }
         Action::TypeText { text, replace } => {
             crate::screenlock::check_front()?;
-            if let Some(r) = type_date_field(text, s) {
-                return r;
-            }
-            if *replace {
-                if uia::set_value_focused(text).is_ok() {
-                    readback(text, true)?;
-                    return Ok("typed via UIA SetValue (replaced)".into());
+            // a final newline is Enter: pressed only after the text is read back from the field
+            let (body, enter) = match text.strip_suffix('\n') {
+                Some(b) => (b, true),
+                None => (text.as_str(), false),
+            };
+            let dated = type_date_field(body, s);
+            let how = match dated {
+                Some(r) => r?,
+                None if *replace && uia::set_value_focused(body).is_ok() => {
+                    readback(body, true)?;
+                    "typed via UIA SetValue (replaced)".to_string()
                 }
-                input::press_keys("ctrl+a")?;
+                None => {
+                    if *replace {
+                        input::press_keys("ctrl+a")?;
+                    }
+                    input::type_text(body, s.type_delay_ms)?;
+                    readback(body, *replace)?;
+                    "ok".to_string()
+                }
+            };
+            if enter {
+                input::press_keys("enter")?;
+                return Ok(format!("{how}; pressed Enter"));
             }
-            input::type_text(text, s.type_delay_ms)?;
-            readback(text, *replace)?;
+            return Ok(how);
         }
         Action::PressKeys { keys } if safety::hides_windows(keys) => anyhow::bail!("not pressed: {keys} would minimise or hide the user's windows, which Brian never does; use focus_window or the window's own controls instead"),
         Action::PressKeys { keys } => input::press_keys(keys)?,
@@ -2606,12 +2620,15 @@ fn press_chosen_tile(elems: &[uia::Elem], chosen: &str) -> Option<String> {
     }
 }
 
+/// Time the element scan gets; what it has found by then is used.
+const ELEMENT_BUDGET: Duration = Duration::from_millis(350);
+
 fn gather_elems(s: &Settings, em: &Emitter, frame: &screen::Frame) -> (Vec<uia::Elem>, u128, String) {
     if !s.element_list {
         return (Vec::new(), 0, String::new());
     }
     let t = Instant::now();
-    let collect = || uia::collect((frame.screen_x, frame.screen_y, frame.screen_w, frame.screen_h), 60, Duration::from_millis(150));
+    let collect = || uia::collect((frame.screen_x, frame.screen_y, frame.screen_w, frame.screen_h), 60, ELEMENT_BUDGET);
     let mut elems = match collect() {
         Ok(v) => v,
         Err(e) => {
@@ -2641,11 +2658,22 @@ fn gather_elems(s: &Settings, em: &Emitter, frame: &screen::Frame) -> (Vec<uia::
     let ms = t.elapsed().as_millis();
     let win = apps::foreground_info().0;
     let names: Vec<String> = elems.iter().map(|e| e.name.clone()).collect();
+    let playing = {
+        let exe = apps::exe_of(apps::effective_fg()).to_lowercase();
+        let stem = exe.trim_end_matches(".exe").to_string();
+        if winlist::is_browser_exe(&exe) {
+            let offered: Vec<(&str, &str)> = elems.iter().map(|e| (e.ctype, e.name.as_str())).collect();
+            crate::playing::video_note(&offered, crate::playing::playing_apps().contains(&stem))
+        } else {
+            None
+        }
+    };
     let now = Instant::now();
     if elems.is_empty() {
         // the window gave nothing this time: the last known list of the same window (at most 10 minutes old) is a hint only
         let hint = UI_CACHE.lock().unwrap().last_for(&win, now);
-        return (elems, ms, hint.map(|h| format!("\nLast known elements of this window, possibly out of date, not clickable by id: {}", h.join(", "))).unwrap_or_default());
+        let hint = hint.map(|h| format!("\nLast known elements of this window, possibly out of date, not clickable by id: {}", h.join(", "))).unwrap_or_default();
+        return (elems, ms, hint + playing.as_deref().unwrap_or(""));
     }
     UI_CACHE.lock().unwrap().put(&win, crate::uicache::signature(&win, &names), names.into_iter().take(60).collect(), now);
     let mut txt = String::from("\nElements (use click_element(id); ids valid this step only):");
@@ -2656,6 +2684,7 @@ fn gather_elems(s: &Settings, em: &Emitter, frame: &screen::Frame) -> (Vec<uia::
         let (nx, ny) = norm_xy(frame, e.cx, e.cy);
         txt.push_str(&format!("\n[{}] {}{} \"{}\" @{},{}", e.id, if e.dialog { "[dialog] " } else { "" }, e.ctype, e.name, nx, ny));
     }
+    txt.push_str(playing.as_deref().unwrap_or(""));
     (elems, ms, txt)
 }
 
@@ -3720,7 +3749,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                             em.send(AgentEvent::Action { step, desc: format!("{}{line}", plain::PLAIN_MARK), ok: true, ms: 0 });
                             em.log(line);
                         }
-                        responses.push(fr(name, "ok", None));
+                        responses.push(fr(name, "ok (a plan call alone costs a whole round: always send it in the same reply as the next action)", None));
                         continue;
                     }
                     Action::Done { .. } if matches!(done_verdict, Some(brain::DoneVerdict::Unpressed(_))) => {
@@ -4554,7 +4583,8 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                 } else if let Some(k) = key {
                     hist.push(k);
                 }
-                if ok && changed {
+                // a page or app that was just opened may show later, or on a screen the picture does not cover
+                if ok && (changed || matches!(action, Action::OpenUrl { .. } | Action::LaunchApp { .. })) {
                     step_changed = true;
                 }
                 // UIA reported the control's new state (toggle, selection): that is an effect, whatever the picture shows
@@ -5566,5 +5596,33 @@ mod keep_focus_tests {
         assert!(!ok("Message Sam", "chrome.exe", "", "hello\n", false));
         assert!(!ok("Search", "notepad.exe", "", "x", false));
         assert!(!ok("Search", "chrome.exe", "", "a\nb\n", false) && !ok("Search", "chrome.exe", "", "\n", false));
+    }
+}
+
+#[cfg(test)]
+mod fewer_steps_tests {
+    use super::*;
+
+    #[test]
+    fn a_loading_title_is_not_a_loaded_page() {
+        for t in ["", "New Tab - Google Chrome", "about:blank", "Untitled - Google Chrome", "www.youtube.com - Google Chrome", "Google Chrome"] {
+            assert!(!page_title_ready(t), "{t}");
+        }
+        assert!(page_title_ready("lofi - YouTube - Google Chrome"));
+    }
+
+    #[test]
+    fn the_prompt_asks_for_one_step_searches() {
+        assert!(SYSTEM.contains("submit=true") && SYSTEM.contains("do not open its home page first"));
+    }
+
+    #[test]
+    fn submit_is_enter_in_the_same_step_and_still_checked_as_enter() {
+        let a = tools::parse_call("type_text", &json!({"text": "lofi", "submit": true})).unwrap();
+        assert!(matches!(&a, Action::TypeText { text, .. } if text == "lofi\n"));
+        assert!(keyflow::is_enter_like(&a));
+        assert_eq!(a.describe(), "type \"lofi\" and press Enter");
+        let b = tools::parse_call("type_text", &json!({"text": "lofi"})).unwrap();
+        assert!(!keyflow::is_enter_like(&b));
     }
 }
