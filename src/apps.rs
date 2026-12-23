@@ -192,6 +192,12 @@ pub fn shell_open(target: &str) -> Result<()> {
     Ok(())
 }
 
+/// Set while a job that works apart from the user launches something: the new window is never pulled to the front.
+static KEEP_FOCUS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn set_keep_focus(on: bool) {
+    KEEP_FOCUS.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Launch then make sure the new/changed window is in front. Returns final foreground description.
 fn open_and_wait(target: &str, hint: &str) -> Result<String> {
     let before: HashMap<isize, String> = windows_list().into_iter().map(|(h, t)| (h.0 as isize, t)).collect();
@@ -228,7 +234,8 @@ fn open_and_wait(target: &str, hint: &str) -> Result<String> {
         }
     }
     if let Some(h) = candidate {
-        if fg() != h {
+        let new = !before.contains_key(&(h.0 as isize));
+        if fg() != h && !(new && KEEP_FOCUS.load(std::sync::atomic::Ordering::SeqCst)) {
             force_foreground(h);
         }
     }

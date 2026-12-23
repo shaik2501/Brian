@@ -141,6 +141,22 @@ pub fn set_value_focused(text: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether this element takes a value through UI Automation.
+pub fn value_writable(el: &IUIAutomationElement) -> Option<bool> {
+    unsafe {
+        let p = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).ok()?;
+        p.CurrentIsReadOnly().ok().map(|b| !b.as_bool())
+    }
+}
+
+/// Set this element's value, without giving it (or its window) the focus. False when it cannot be done.
+pub fn set_value(el: &IUIAutomationElement, text: &str) -> bool {
+    if value_writable(el) != Some(true) {
+        return false;
+    }
+    unsafe { el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).is_ok_and(|p| p.SetValue(&BSTR::from(text)).is_ok()) }
+}
+
 /// Center of the focused element's bounding rect (physical virtual-desktop px).
 pub fn focused_center() -> Option<(i32, i32)> {
     let a = auto().ok()?;

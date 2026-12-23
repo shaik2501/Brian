@@ -288,7 +288,7 @@ fn name_suggests_message(name: &str) -> bool {
 }
 
 /// A search or address field: judged by whole words. "Search messages" is a search; "Message Findlay" is not.
-fn name_is_search(name: &str) -> bool {
+pub(crate) fn name_is_search(name: &str) -> bool {
     let w = words_of(name);
     let has = |k: &str| w.iter().any(|x| x == k);
     ["search", "find", "filter", "address", "url", "omnibox"].iter().any(|k| has(k))

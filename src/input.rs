@@ -234,6 +234,22 @@ pub fn press_keys(spec: &str) -> Result<()> {
     Ok(())
 }
 
+/// Enter for one window, as messages in its queue: the keyboard focus stays where it is.
+pub fn post_enter(hwnd: isize) {
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CHAR, WM_KEYDOWN, WM_KEYUP};
+    if !crate::screenlock::allows_window(hwnd) || crate::screenlock::dry_run() {
+        return;
+    }
+    let h = Some(HWND(hwnd as *mut _));
+    let (down, up) = (LPARAM(0x001C_0001), LPARAM(0xC01C_0001u32 as isize));
+    unsafe {
+        let _ = PostMessageW(h, WM_KEYDOWN, WPARAM(0x0D), down);
+        let _ = PostMessageW(h, WM_CHAR, WPARAM(0x0D), down);
+        let _ = PostMessageW(h, WM_KEYUP, WPARAM(0x0D), up);
+    }
+}
+
 /// Absolute move over the whole virtual desktop (works with negative coordinates).
 fn move_virtual(x: i32, y: i32) -> Result<()> {
     use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN};

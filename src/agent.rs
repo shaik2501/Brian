@@ -1018,12 +1018,13 @@ fn open_url_apart(url: &str) -> anyhow::Result<String> {
         anyhow::bail!("open_url only accepts http/https URLs without spaces");
     }
     let browser = winlist::scene().wins.iter().find(|w| !w.brian && winlist::is_browser_exe(w.exe.rsplit(['\\', '/']).next().unwrap_or(""))).map(|w| w.id);
+    let before = browser_windows();
     match browser {
         Some(b) if winlist::browser_new_window(b, url.trim()) => {}
         Some(_) => anyhow::bail!("could not open a separate browser window"),
         None => apps::shell_open(url.trim())?,
     }
-    Ok("opened in a new browser window. The page may still be loading.".into())
+    Ok(wait_new_browser_window(&before))
 }
 
 fn execute(a: &Action, f: &screen::Frame, s: &Settings, direct: Option<&uia::Elem>) -> anyhow::Result<String> {
@@ -1220,6 +1221,7 @@ fn bring_working_forward(em: &Emitter, hwnd: isize) -> bool {
     if !winlist::exists(hwnd) {
         return false;
     }
+    GUARD_GEN.fetch_add(1, Ordering::SeqCst);
     if apps::activate_quiet(windows::Win32::Foundation::HWND(hwnd as *mut _)) {
         return true;
     }
@@ -1287,6 +1289,105 @@ impl Drop for ActingGuard {
 }
 fn acting() -> bool {
     ACTING.load(Ordering::SeqCst) > 0
+}
+
+/// What the focus guard watches for while an action runs.
+enum Taken {
+    /// the working window coming to the front
+    Working(isize),
+    /// a window that was not there before (a launch or a new browser window)
+    NewWindow(Vec<isize>),
+}
+
+/// Raised whenever Brian itself is about to bring a window forward: running guards stop, so they never fight it.
+static GUARD_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Does the window now in front count as having taken the focus from the user?
+fn took_focus(what: &Taken, home: isize, fg: isize, claimed: bool) -> bool {
+    if home == 0 || fg == 0 || fg == home || claimed {
+        return false;
+    }
+    match what {
+        Taken::Working(w) => fg == *w,
+        Taken::NewWindow(before) => !before.contains(&fg),
+    }
+}
+
+/// Watches every 10 ms while an action runs (and shortly after) and gives the focus back at once, so the user's
+/// window is away for a few tens of milliseconds instead of the whole action. It never touches the user's input.
+struct FocusGuard(Arc<AtomicBool>);
+
+impl FocusGuard {
+    /// `tail`: how long it keeps watching after the action returned (an app may activate itself late).
+    fn start(what: Taken, tail: Duration) -> Option<Self> {
+        let home = FOCUS.lock().unwrap_or_else(|e| e.into_inner()).home;
+        if home == 0 || matches!(what, Taken::Working(w) if w == home || w == 0) || crate::screenlock::dry_run() {
+            return None;
+        }
+        let done = Arc::new(AtomicBool::new(false));
+        let flag = done.clone();
+        let generation = GUARD_GEN.load(Ordering::SeqCst);
+        std::thread::spawn(move || {
+            let began = Instant::now();
+            let mut ended: Option<Instant> = None;
+            while GUARD_GEN.load(Ordering::SeqCst) == generation && began.elapsed() < Duration::from_secs(20) {
+                if flag.load(Ordering::SeqCst) && ended.get_or_insert_with(Instant::now).elapsed() >= tail {
+                    break;
+                }
+                let fg = winlist::root(apps::fg().0 as isize);
+                let claimed = userinput::last_claim().is_some_and(|t| t >= began);
+                if took_focus(&what, home, fg, claimed) && !apps::exe_of(apps::fg()).eq_ignore_ascii_case("brian.exe") {
+                    let seen = Instant::now();
+                    if winlist::restore_focus(home) {
+                        // (up to one 10 ms poll before it was seen)
+                        crate::runlog::line(&format!("focus away {} ms (the window took it; given back)", seen.elapsed().as_millis() + 10));
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        Some(FocusGuard(done))
+    }
+}
+impl Drop for FocusGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+fn browser_windows() -> Vec<isize> {
+    winlist::scene().wins.iter().filter(|w| !w.brian && winlist::is_browser_exe(w.exe.rsplit(['\\', '/']).next().unwrap_or(""))).map(|w| w.id).collect()
+}
+
+/// After asking for a new browser window: wait until it is there and its page has a title that stays (8 s at most).
+/// It does not look at the foreground, so the focus can go back to the user at once.
+fn wait_new_browser_window(before: &[isize]) -> String {
+    let t0 = Instant::now();
+    let title = |id: isize| apps::title_of(windows::Win32::Foundation::HWND(id as *mut _));
+    let mut seen: Option<(isize, String, Instant)> = None;
+    while t0.elapsed() < Duration::from_secs(8) {
+        std::thread::sleep(Duration::from_millis(100));
+        let Some(id) = seen.as_ref().map(|s| s.0).or_else(|| browser_windows().into_iter().find(|w| !before.contains(w))) else { continue };
+        let t = title(id);
+        match &seen {
+            Some((_, old, since)) if *old == t => {
+                if page_title_ready(&t) && since.elapsed() >= Duration::from_millis(600) {
+                    return format!("opened in a new browser window; the page '{}' is loaded", brain::clean(&t, 80));
+                }
+            }
+            _ => seen = Some((id, t, Instant::now())),
+        }
+    }
+    match seen {
+        Some(_) => "opened in a new browser window; the page is still loading, so wait once before acting on it".into(),
+        None => "asked the browser for a new window, but none has appeared yet".into(),
+    }
+}
+
+/// A browser title that belongs to a loaded page (not the blank or "loading" placeholder).
+fn page_title_ready(t: &str) -> bool {
+    let l = t.trim().to_lowercase();
+    !(l.is_empty() || l.starts_with("new tab") || l.starts_with("about:blank") || l.starts_with("untitled") || l.starts_with("http") || l.starts_with("www.") || l == "google chrome" || l == "microsoft edge")
 }
 
 fn focus_begin(home: isize) {
@@ -1797,18 +1898,11 @@ fn guarded_inner(sh: &Shared, em: &Emitter, action: &Action, frame: &screen::Fra
     };
     if let (Action::OpenUrl { url, .. }, true, Some(u)) = (action, tgt.new_window, tgt.user_win) {
         wait_for_gap(sh, em);
+        let before = browser_windows();
         if !winlist::browser_new_window(u, url) {
             anyhow::bail!("could not open a separate browser window; nothing was changed in your window");
         }
-        let t0 = Instant::now();
-        while t0.elapsed() < Duration::from_secs(8) {
-            std::thread::sleep(Duration::from_millis(150));
-            let f = winlist::root(apps::fg().0 as isize);
-            if f != 0 && f != u && !apps::exe_of(apps::fg()).eq_ignore_ascii_case("brian.exe") {
-                return Ok("opened in a separate browser window".into());
-            }
-        }
-        return Ok("opened in a separate browser window (it may still be loading)".into());
+        return Ok(wait_new_browser_window(&before));
     }
     if let Action::WaitReply { max_secs } = action {
         return wait_reply(sh, tgt, *max_secs);
@@ -1864,6 +1958,63 @@ fn subject_of(hwnd: isize) -> crate::rules::Subject {
 /// The window an action lands in: the working window, else the one that has the focus.
 fn landing_hwnd(tgt: &TargetCtx) -> isize {
     if tgt.hwnd != 0 { tgt.hwnd } else { perms::landing(None).map(|l| l.hwnd).unwrap_or(0) }
+}
+
+/// Set by a click that selected a text field; any other screen action clears it.
+static FIELD_FRESH: AtomicBool = AtomicBool::new(false);
+
+/// May this text go into the field without bringing the browser forward? Only a search field that the last action
+/// selected, only when nothing typed there would be lost, and only when Enter there carries no risk.
+fn quiet_typing_allowed(field: &str, app: &str, current: &str, text: &str, replace: bool) -> bool {
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    let ctx = safety::FieldCtx { app: app.to_string(), field_name: field.to_string(), field_kind: "Edit".into(), readable: true, ..Default::default() };
+    winlist::is_browser_exe(app)
+        && safety::name_is_search(field)
+        && !body.is_empty()
+        && !body.contains(['\n', '\t'])
+        && (replace || current.trim().is_empty())
+        && safety::enter_risk(&ctx).is_none()
+}
+
+/// Put text into a search field through UI Automation and send Enter to the window itself, so the user keeps the
+/// keyboard. None: this way does not apply (or did not work); the normal typing path follows.
+fn quiet_type(sh: &Shared, action: &mut Action, tgt: &TargetCtx) -> Option<String> {
+    let Action::TypeText { text, replace } = action else { return None };
+    if tgt.hwnd == 0 || !FIELD_FRESH.load(Ordering::SeqCst) || winlist::root(apps::fg().0 as isize) == tgt.hwnd || safety::risky_for(&Action::TypeText { text: text.clone(), replace: *replace }, None).is_some() {
+        return None;
+    }
+    let (name, el) = LAST_EDIT.lock().unwrap().as_ref().map(|s| (s.0.clone(), s.1.clone()))?;
+    let hw = windows::Win32::Foundation::HWND(tgt.hwnd as *mut _);
+    let current = uia::value_of(&el).unwrap_or_default();
+    if !quiet_typing_allowed(&name, &apps::exe_of(hw), &current, text, *replace) {
+        return None;
+    }
+    let body = text.strip_suffix('\n').unwrap_or(text).to_string();
+    let _guard = FocusGuard::start(Taken::Working(tgt.hwnd), Duration::from_millis(300));
+    if !uia::set_value(&el, &body) {
+        return None;
+    }
+    std::thread::sleep(Duration::from_millis(80));
+    if uia::value_of(&el).as_deref() != Some(body.as_str()) {
+        return None;
+    }
+    if !text.ends_with('\n') {
+        return Some("typed into the search field without taking the focus".into());
+    }
+    let state = || (apps::title_of(hw), uia::browser_url(hw));
+    let before = state();
+    input::post_enter(tgt.hwnd);
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_millis(1500) && !stopped(sh) {
+        std::thread::sleep(Duration::from_millis(100));
+        if state() != before {
+            return Some("typed into the search field and pressed Enter, without taking the focus".into());
+        }
+    }
+    // the window ignored the posted key: the normal path replaces the text and presses Enter itself
+    crate::runlog::line("Enter sent to the window did nothing; typing the normal way");
+    *replace = true;
+    None
 }
 
 /// The user's rules, as acts to check, for one proposed action.
@@ -2014,7 +2165,18 @@ fn guarded_execute(sh: &Shared, em: &Emitter, action: &Action, frame: &screen::F
         Some((a, e)) => (a, Some(e)),
         None => (action, elem),
     };
+    // while it runs, give the focus back the moment the working or a new window takes it
+    let separate = tgt.sep_mon.is_some() || tgt.new_window || crate::screenlock::get().is_some();
+    let guard = match action {
+        // a real dropdown closes when its window loses the focus: its options are read first (below)
+        Action::Click { .. } if !elem.is_some_and(|e| e.ctype == "ComboBox" && uia::value_writable(&e.el) != Some(true)) => FocusGuard::start(Taken::Working(tgt.hwnd), Duration::from_millis(400)),
+        Action::OpenUrl { .. } | Action::LaunchApp { .. } if separate => FocusGuard::start(Taken::NewWindow(winlist::scene().wins.iter().map(|w| w.id).collect()), Duration::from_millis(1500)),
+        _ => None,
+    };
+    apps::set_keep_focus(guard.is_some() && matches!(action, Action::OpenUrl { .. } | Action::LaunchApp { .. }));
     let r = guarded_inner(sh, em, action, frame, s, elem, tgt);
+    apps::set_keep_focus(false);
+    drop(guard);
     drop(act);
     let mut field: Option<String> = None;
     let mut options_note = String::new();
@@ -2215,6 +2377,7 @@ struct RealDesk<'a> {
     tgt: &'a TargetCtx,
     extras: keyflow::Extras,
     field_keys: bool,
+    away: Option<Instant>,
 }
 
 impl keyflow::Desktop for RealDesk<'_> {
@@ -2223,8 +2386,15 @@ impl keyflow::Desktop for RealDesk<'_> {
     }
     fn focus(&mut self, id: isize) -> bool {
         // no synthetic key ever goes to the window that has the focus now
+        let was = winlist::root(apps::fg().0 as isize);
+        if id == self.tgt.hwnd && was != id {
+            self.away = Some(Instant::now());
+        }
         if !bring_working_forward(self.em, id) {
             return false;
+        }
+        if let (true, Some(t)) = (id != self.tgt.hwnd, self.away.take()) {
+            self.em.log(format!("focus away {} ms (typing in the working window)", t.elapsed().as_millis()));
         }
         // keys that belong to a text field: the field gets the focus back and it is checked before anything is sent
         !(id == self.tgt.hwnd && self.field_keys && !refocus_edit())
@@ -4155,13 +4325,19 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                 }
                 let pre_toggle = direct.and_then(|i| uia::toggle_of(&elems[i]));
                 let ta = Instant::now();
-                let mut r = if key_flow {
+                let quiet = if key_flow { quiet_type(sh, &mut action, &tgt) } else { None };
+                if matches!(action, Action::Drag { .. } | Action::PressKeys { .. } | Action::Scroll { .. } | Action::OpenUrl { .. } | Action::LaunchApp { .. } | Action::Click { .. }) {
+                    FIELD_FRESH.store(false, Ordering::SeqCst);
+                }
+                let mut r = if let Some(done) = quiet {
+                    Ok(done)
+                } else if key_flow {
                     let cur = sh.live.read().unwrap().clone();
                     let extras = keyflow::Extras {
                         send_button: elems.iter().any(|e| e.ctype == "Button" && e.name.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w, "send" | "post" | "reply" | "comment"))),
                         risky_default: elems.iter().filter(|e| e.ctype == "Button").find_map(|e| safety::risky_text(&e.name).filter(|r| matches!(r.category, "pay" | "delete" | "send")).map(|r| safety::Risk { reason: e.name.clone(), ..r })),
                     };
-                    let mut desk = RealDesk { sh, em, frame: &frame, s, elem: direct.map(|i| &elems[i]), tgt: &tgt, extras, field_keys: match &action { Action::TypeText { .. } => true, Action::PressKeys { keys } => crate::clickguard::field_key(keys), _ => false } };
+                    let mut desk = RealDesk { sh, em, frame: &frame, s, elem: direct.map(|i| &elems[i]), tgt: &tgt, extras, away: None, field_keys: match &action { Action::TypeText { .. } => true, Action::PressKeys { keys } => crate::clickguard::field_key(keys), _ => false } };
                     let mut rule = |risk: &safety::Risk, place: Option<&str>| perms::decide(cur.mode(), &cur.allowed, risk, place);
                     // the focus watcher stays out of the way while the working window is in front for typing
                     let kf = {
@@ -4237,6 +4413,9 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                 if ok {
                     let tab = matches!(&action, Action::PressKeys { keys } if keys.trim().eq_ignore_ascii_case("tab"));
                     let field_click = matches!((&action, direct), (Action::Click { .. }, Some(i)) if matches!(elems[i].ctype, "Edit" | "ComboBox"));
+                    if field_click {
+                        FIELD_FRESH.store(true, Ordering::SeqCst);
+                    }
                     if tab || field_click {
                         with_field_guard(|g| g.clear());
                     }
@@ -5359,5 +5538,33 @@ mod pending_tests {
         for x in ["play a song", "Which profile?", "Opened Chrome", "the gray one", "new, unrelated command"] {
             assert!(c.contains(x), "{x}");
         }
+    }
+}
+
+#[cfg(test)]
+mod keep_focus_tests {
+    use super::*;
+
+    #[test]
+    fn only_an_uninvited_window_counts_as_taking_the_focus() {
+        let w = Taken::Working(7);
+        assert!(took_focus(&w, 1, 7, false));
+        assert!(!took_focus(&w, 1, 7, true), "the user clicked into it");
+        assert!(!took_focus(&w, 1, 9, false), "the user went to a third window");
+        assert!(!took_focus(&w, 0, 7, false) && !took_focus(&w, 1, 1, false) && !took_focus(&w, 1, 0, false));
+        let n = Taken::NewWindow(vec![1, 2, 3]);
+        assert!(took_focus(&n, 1, 9, false));
+        assert!(!took_focus(&n, 1, 2, false), "a window that was already there is left alone");
+    }
+
+    #[test]
+    fn only_a_search_field_of_a_browser_is_typed_into_quietly() {
+        let ok = |f: &str, app: &str, cur: &str, t: &str, r: bool| quiet_typing_allowed(f, app, cur, t, r);
+        assert!(ok("Search", "chrome.exe", "", "lofi beats\n", false));
+        assert!(ok("Search", "msedge.exe", "old words", "new words", true));
+        assert!(!ok("Search", "chrome.exe", "old words", "more", false), "appending keeps the normal path");
+        assert!(!ok("Message Sam", "chrome.exe", "", "hello\n", false));
+        assert!(!ok("Search", "notepad.exe", "", "x", false));
+        assert!(!ok("Search", "chrome.exe", "", "a\nb\n", false) && !ok("Search", "chrome.exe", "", "\n", false));
     }
 }
