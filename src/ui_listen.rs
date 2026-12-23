@@ -145,13 +145,18 @@ impl BrianApp {
     /// One transcribed utterance. Nothing of it is kept unless it was for Brian.
     fn heard(&mut self, text: String, started: Instant, playing: bool) {
         let busy = self.agent.is_busy();
-        let question = if self.confirm.is_none() { self.agent.open_question() } else { None };
+        // a question a running job waits on, or the one the last job ended with
+        let question = match (self.confirm.is_some(), busy) {
+            (true, _) => None,
+            (false, true) => self.agent.open_question().map(|q| q.1),
+            (false, false) => self.agent.ended_question(),
+        };
         let Some(l) = self.listening.as_ref() else { return };
         let act = listen::gate(
             &text,
             &Situation {
                 card: self.confirm.as_ref().map(|c| (c.1.as_str(), self.card_since.is_some_and(|(id, at)| id == c.0 && started >= at))),
-                question: question.as_ref().map(|q| q.1.as_slice()),
+                question: question.as_deref(),
                 busy,
                 after_yes: l.session.after_yes(started),
                 playing,
@@ -188,7 +193,12 @@ impl BrianApp {
             }
             Act::Answer(t) => {
                 self.show_text(BoxKind::Heard, &t);
-                self.agent.control(Control::Answer(t));
+                if busy {
+                    self.agent.control(Control::Answer(t));
+                } else {
+                    self.new_task();
+                    self.agent.run(Command::Text(t));
+                }
             }
             Act::Allow | Act::Deny => {
                 let Some(c) = card else { return };

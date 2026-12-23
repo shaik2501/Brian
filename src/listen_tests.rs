@@ -100,6 +100,15 @@ fn a_question_with_choices_takes_only_a_choice() {
 }
 
 #[test]
+fn a_question_the_job_ended_on_is_answered_without_the_name() {
+    let ch = vec!["Gray".to_string(), "Blue".to_string()];
+    let q = Situation { question: Some(&ch), ..idle() };
+    assert_eq!(gate("blue", &q), Act::Answer("Blue".into()));
+    assert_eq!(gate("the sky was nice", &q), Act::Drop);
+    assert_eq!(gate("Brian, open notepad", &q), Act::Command("open notepad".into()));
+}
+
+#[test]
 fn an_open_question_needs_the_name_only_while_something_plays() {
     let none: Vec<String> = Vec::new();
     let q = Situation { question: Some(&none), busy: true, ..idle() };

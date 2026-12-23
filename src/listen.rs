@@ -169,7 +169,11 @@ pub fn gate(text: &str, s: &Situation) -> Act {
         } else if named || !s.playing {
             return Act::Answer(rest);
         }
-        return if named { Act::Correct(rest) } else { Act::Drop };
+        return match (named, s.busy) {
+            (true, true) => Act::Correct(rest),
+            (true, false) => Act::Command(rest),
+            _ => Act::Drop,
+        };
     }
     if !named && !s.after_yes {
         return Act::Drop;
@@ -425,7 +429,7 @@ pub fn start(s: Settings, source: Source, muted: Arc<AtomicBool>, wake: Box<dyn 
         .spawn(move || {
             let mut seg = Segmenter::new(s.vad_end_ms);
             let mut pending: Vec<f32> = Vec::new();
-            let (mut failures, mut quiet_stream) = (0u32, Instant::now());
+            let (mut failures, mut failed_at, mut quiet_stream) = (0u32, Instant::now(), Instant::now());
             let (mut started, mut playing) = (Instant::now(), false);
             while !stop3.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(30));
@@ -440,6 +444,7 @@ pub fn start(s: Settings, source: Source, muted: Arc<AtomicBool>, wake: Box<dyn 
                 };
                 if dead {
                     failures += 1;
+                    failed_at = Instant::now();
                     let reopened = match (&source, failures <= 3) {
                         (Source::Mic(d), true) => {
                             std::thread::sleep(Duration::from_millis(500));
@@ -458,7 +463,7 @@ pub fn start(s: Settings, source: Source, muted: Arc<AtomicBool>, wake: Box<dyn 
                     continue;
                 }
                 let new = new.unwrap_or_default();
-                if !new.is_empty() && quiet_stream.elapsed() < Duration::from_millis(100) && seg.in_speech() {
+                if failures > 0 && failed_at.elapsed() > Duration::from_secs(30) {
                     failures = 0;
                 }
                 if muted.load(Ordering::SeqCst) {

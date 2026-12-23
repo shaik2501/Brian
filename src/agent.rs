@@ -71,6 +71,8 @@ struct Late {
 
 const QUESTION_WAIT: Duration = Duration::from_secs(300);
 const LATE_WINDOW: Duration = Duration::from_secs(1800);
+/// While listening, how long a question the job ended on takes a spoken answer without the name.
+const SPOKEN_ANSWER_WINDOW: Duration = Duration::from_secs(120);
 
 /// Answers given ahead of time with `--answer` (test option), used in order, one per question.
 static SCRIPTED: Mutex<std::collections::VecDeque<String>> = Mutex::new(std::collections::VecDeque::new());
@@ -543,6 +545,11 @@ impl AgentHandle {
         if let Some(h) = self.rt.lock().unwrap().as_ref() {
             h.spawn(gemini::warm_up());
         }
+    }
+
+    /// The choices of the question the last job ended on, while its answer would still carry that job on.
+    pub fn ended_question(&self) -> Option<Vec<String>> {
+        self.shared.pending.lock().unwrap().as_ref().filter(|p| p.at.elapsed() <= SPOKEN_ANSWER_WINDOW).map(|p| p.choices.clone())
     }
 
     pub fn is_busy(&self) -> bool {
