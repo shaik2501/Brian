@@ -1096,6 +1096,8 @@ fn note_field_click(action: &Action, direct: Option<usize>, elems: &[uia::Elem])
 }
 /// Windows scene from before a launch, open or focus action
 static PRE_SCENE: Mutex<Option<crate::target::Scene>> = Mutex::new(None);
+/// The job's last action on the screen: the windows before it, the working window then, and whether it was a press.
+static LAST_ACT: Mutex<Option<(crate::target::Scene, isize, bool)>> = Mutex::new(None);
 
 fn remember_edit() -> Option<String> {
     let cur = uia::focused_edit().map(|(n, e)| SendEl(n, e));
@@ -1548,7 +1550,7 @@ fn adopt_new_window(tgt: &mut TargetCtx, sh: &Shared, em: &Emitter, hint: &str) 
     let pre = PRE_SCENE.lock().unwrap().take().unwrap_or_default();
     // the window may appear late, and a Store app's top-level window is hosted by another exe: poll for it
     let t0 = Instant::now();
-    let (nf, mut scene) = loop {
+    let (nf, scene) = loop {
         let fg = winlist::root(apps::fg().0 as isize);
         let sc = winlist::scene();
         if let Some(id) = target::find_launched(&pre, &sc, tgt.user_win, fg, hint) {
@@ -1559,6 +1561,12 @@ fn adopt_new_window(tgt: &mut TargetCtx, sh: &Shared, em: &Emitter, hint: &str) 
         }
         std::thread::sleep(Duration::from_millis(150));
     };
+    take_window(tgt, sh, em, nf, scene)
+}
+
+/// Make `nf` the working window, with the placement, focus and cover rules.
+fn take_window(tgt: &mut TargetCtx, sh: &Shared, em: &Emitter, nf: isize, mut scene: crate::target::Scene) -> Option<String> {
+    use crate::target;
     let w = scene.find(nf).cloned()?;
     if let Some(m) = tgt.sep_mon {
         // planned before the task: move it there now
@@ -1835,6 +1843,10 @@ fn guarded_execute(sh: &Shared, em: &Emitter, action: &Action, frame: &screen::F
     let act = ActingGuard::new();
     if matches!(action, Action::OpenUrl { .. } | Action::LaunchApp { .. } | Action::FocusWindow { .. }) {
         *PRE_SCENE.lock().unwrap() = Some(winlist::scene());
+    }
+    if matches!(action, Action::Click { .. } | Action::Drag { .. } | Action::PressKeys { .. } | Action::TypeText { .. } | Action::Scroll { .. } | Action::OpenUrl { .. } | Action::LaunchApp { .. } | Action::FocusWindow { .. }) {
+        let press = matches!(action, Action::Click { .. } | Action::Drag { .. } | Action::PressKeys { .. });
+        *LAST_ACT.lock().unwrap() = Some((winlist::scene(), tgt.hwnd, press));
     }
     // a control below (or above) what the window shows is scrolled to before it is pressed
     let mut moved: Option<(Action, uia::Elem)> = None;
@@ -2709,6 +2721,10 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
     let mut last_launch_step = 0u32;
     let mut last_openurl_step = 0u32;
     apps::reset_tab_tracking();
+    *LAST_ACT.lock().unwrap() = None;
+    // the working window's app and the windows of the last round, for when that window closes
+    let mut work_app = String::new();
+    let mut seen_sc = crate::target::Scene::default();
     let mut last_pt: Option<(i32, i32)> = None;
     let mut last_target = String::new();
     let mut summaries: Vec<String> = Vec::new();
@@ -2769,6 +2785,9 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                     }
                 }
             }
+            if let Some(w) = sc.find(tgt.hwnd) {
+                work_app = w.app();
+            }
             match crate::target::target_state(&sc, tgt.hwnd, tgt.rect) {
                 crate::target::TargetState::Fine => {}
                 crate::target::TargetState::Changed => {
@@ -2783,10 +2802,73 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                     }
                 }
                 crate::target::TargetState::Gone => {
-                    em.send(AgentEvent::Done { summary: "Question: The window I was working in was closed. Which window should I use now?".into(), steps, total_ms: t0.elapsed().as_millis() });
-                    return Ok(());
+                    let (before, pressed) = match LAST_ACT.lock().unwrap().clone() {
+                        Some((b, h, press)) => (b, press && h == tgt.hwnd),
+                        None => (seen_sc.clone(), false),
+                    };
+                    let user_closed = !pressed && userinput::last_any_input().map_or(false, |t| t.elapsed() < Duration::from_secs(3));
+                    let mut next = None;
+                    if !user_closed {
+                        let since = Instant::now();
+                        while !stopped(sh) {
+                            let now = winlist::scene();
+                            let fg = winlist::root(apps::fg().0 as isize);
+                            if let Some(id) = crate::target::successor(&before, &now, &work_app, tgt.user_win, fg) {
+                                next = Some((id, now));
+                                break;
+                            }
+                            if since.elapsed() >= Duration::from_secs(5) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(150));
+                        }
+                    }
+                    if stopped(sh) {
+                        stopped_done(em, steps, t0);
+                        return Ok(());
+                    }
+                    tgt.hwnd = 0;
+                    tgt.rect = (0, 0, 0, 0);
+                    sh.last_target.store(0, Ordering::SeqCst);
+                    sh.fixed_mon.store(false, Ordering::SeqCst);
+                    apps::set_work_window(0);
+                    userinput::set_target(0);
+                    let note = if let Some((id, now)) = next {
+                        em.log("The working window closed; going on in the window that replaced it");
+                        if let Some(msg) = take_window(&mut tgt, sh, em, id, now) {
+                            let summary = msg.strip_prefix(NO_ANSWER).unwrap_or(&msg).to_string();
+                            em.send(AgentEvent::Done { summary, steps, total_ms: t0.elapsed().as_millis() });
+                            return Ok(());
+                        }
+                        "The window closed and another window of the same app took its place. Look at the screen again and carry on with the remaining steps.".to_string()
+                    } else if user_closed {
+                        em.log("The user closed the working window; asking");
+                        let q = "The window I was working in was closed. Which window should I use now?".to_string();
+                        let choices = vec!["Carry on".to_string()];
+                        match wait_for_reply(sh, em, &q, &choices, QUESTION_WAIT, Duration::from_millis(50)) {
+                            Asked::Chosen(_) => "The user closed the window and said to carry on with the remaining steps, opening what you need.".to_string(),
+                            Asked::Text(t) => format!("The user closed the window. Asked which window to use, they answered: {t}. Carry on with the remaining steps."),
+                            other => {
+                                finish_unanswered(&other, sh, em, steps, t0, &user_text, &q, &choices, 0, false);
+                                return Ok(());
+                            }
+                        }
+                    } else {
+                        em.log("The working window closed and nothing replaced it; going on without a window");
+                        "The window closed. Carry on with the remaining steps, opening what you need.".to_string()
+                    };
+                    *LAST_ACT.lock().unwrap() = None;
+                    sel = pick_sel(orig_s, sh);
+                    if let Ok((nf, _)) = screen::capture(sel, orig_s.screenshot_max_width, orig_s.jpeg_quality) {
+                        frame = nf;
+                    }
+                    let (ne, _, etext) = gather_elems(orig_s, em, &frame);
+                    elems = ne;
+                    sess.advise(note);
+                    refresh_last_user(&mut contents, &frame, &format!("{}{etext}", sess.round_text()));
                 }
             }
+            seen_sc = sc;
         }
         sess.set_visible(visible_addresses(&elems));
         {

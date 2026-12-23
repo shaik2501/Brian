@@ -1622,6 +1622,51 @@ pub fn find_launched(before: &Scene, after: &Scene, user: Option<isize>, fg_now:
     None
 }
 
+/// The working window closed by itself (a profile picker, a splash screen): the window of the same app that took
+/// its place. It must be new since `before`, or have come to the front after it; the one in front wins.
+pub fn successor(before: &Scene, after: &Scene, app: &str, user: Option<isize>, fg_now: isize) -> Option<isize> {
+    after
+        .wins
+        .iter()
+        .filter(|w| w.real() && Some(w.id) != user && w.app() == app)
+        .filter(|w| before.find(w.id).is_none() || (w.id == fg_now && before.focus != Some(w.id)))
+        .min_by_key(|w| (w.id != fg_now, w.z))
+        .map(|w| w.id)
+}
+
+#[cfg(test)]
+mod successor_tests {
+    use super::*;
+    fn w(id: isize, exe: &str, z: usize) -> Win {
+        Win { id, title: exe.into(), exe: format!("C:\\{exe}.exe"), rect: (0, 0, 800, 600), brian: false, overlay: false, shell: false, minimized: false, maximized: false, z, last_used: 100 - z as u64 }
+    }
+    fn s(focus: isize, wins: Vec<Win>) -> Scene {
+        Scene { mons: vec![(0, 0, 1920, 1080)], cursor: (0, 0), focus: Some(focus), work: vec![], scales: vec![], installed: vec![], playing: vec![], hosted: vec![], wins }
+    }
+    #[test]
+    fn a_picker_is_replaced_by_a_new_window_of_the_same_app() {
+        let app = w(2, "chrome", 0).app();
+        let before = s(2, vec![w(2, "chrome", 0), w(9, "notepad", 1)]);
+        let after = s(3, vec![w(3, "chrome", 0), w(9, "notepad", 1)]);
+        assert_eq!(successor(&before, &after, &app, Some(9), 3), Some(3));
+    }
+    #[test]
+    fn an_open_window_of_the_same_app_that_comes_to_the_front() {
+        let app = w(2, "chrome", 0).app();
+        let before = s(9, vec![w(9, "notepad", 0), w(2, "chrome", 1), w(4, "chrome", 2)]);
+        let after = s(4, vec![w(4, "chrome", 0), w(9, "notepad", 1)]);
+        assert_eq!(successor(&before, &after, &app, Some(9), 4), Some(4));
+    }
+    #[test]
+    fn other_apps_and_the_users_window_are_not_taken_and_nothing_means_no_window() {
+        let app = w(2, "chrome", 0).app();
+        let before = s(2, vec![w(2, "chrome", 0), w(9, "chrome", 1), w(8, "chrome", 2)]);
+        // a new window of another app, the user's own window in front, an old window that did not come forward
+        let after = s(9, vec![w(9, "chrome", 0), w(5, "notepad", 1), w(8, "chrome", 2)]);
+        assert_eq!(successor(&before, &after, &app, Some(9), 9), None);
+    }
+}
+
 /// A screen the command names, as a monitor index.
 pub fn named_screen_index(cmd: &str, scene: &Scene) -> Option<usize> {
     named_monitor(cmd, scene, scene.monitor_at(scene.cursor))
