@@ -12,6 +12,9 @@ pub fn to_px(x: i64, y: i64, sx: i32, sy: i32, sw: u32, sh: u32) -> (i32, i32) {
     (px, py)
 }
 
+/// Carried by every key and mouse event Brian sends, so that a watcher can tell them from any other software's.
+pub const OWN_MARK: usize = 0x4252_4E31;
+
 fn send(inputs: &[INPUT]) -> Result<()> {
     let n = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
     if n as usize != inputs.len() {
@@ -24,7 +27,7 @@ fn mouse_input(flags: MOUSE_EVENT_FLAGS, data: i32) -> INPUT {
     INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
-            mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: data as u32, dwFlags: flags, time: 0, dwExtraInfo: 0 },
+            mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: data as u32, dwFlags: flags, time: 0, dwExtraInfo: OWN_MARK },
         },
     }
 }
@@ -33,7 +36,7 @@ fn key_input(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
-            ki: KEYBDINPUT { wVk: VIRTUAL_KEY(vk), wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: 0 },
+            ki: KEYBDINPUT { wVk: VIRTUAL_KEY(vk), wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: OWN_MARK },
         },
     }
 }
@@ -261,7 +264,7 @@ fn move_virtual(x: i32, y: i32) -> Result<()> {
     let inp = INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
-            mi: MOUSEINPUT { dx: ax, dy: ay, mouseData: 0, dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, time: 0, dwExtraInfo: 0 },
+            mi: MOUSEINPUT { dx: ax, dy: ay, mouseData: 0, dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, time: 0, dwExtraInfo: OWN_MARK },
         },
     };
     send(&[inp])

@@ -320,15 +320,25 @@ pub fn browser_new_window(browser_window: isize, url: &str) -> bool {
 /// A new window was asked for: only a window that was not there before will do.
 pub static NEW_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// A blank Chrome window of one profile (Chrome running or not; no picker).
-pub fn open_profile_window(dir: &str) -> bool {
+/// A Chrome window of one profile at `url` (blank without one) (Chrome running or not; no picker).
+pub fn open_profile_window(dir: &str, url: Option<&str>) -> bool {
+    let url = url.unwrap_or("about:blank");
+    if url != "about:blank" && !crate::webjob::web_url(url) {
+        return false;
+    }
     let Some(path) = crate::apps::program_path("chrome") else { return false };
     NEW_ASKED.store(true, std::sync::atomic::Ordering::SeqCst);
-    std::process::Command::new(path.trim_matches('"')).arg(format!("--profile-directory={dir}")).arg("--new-window").arg("about:blank").spawn().is_ok()
+    std::process::Command::new(path.trim_matches('"')).arg(format!("--profile-directory={dir}")).arg("--new-window").arg(url).spawn().is_ok()
 }
 
 pub fn is_browser_exe(exe: &str) -> bool {
     ["chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe"].iter().any(|b| exe.eq_ignore_ascii_case(b))
+}
+
+/// A pop-up that belongs to another window (a browser's bubble or preview), not a window of its own.
+pub fn is_owned(id: isize) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindow, GW_OWNER};
+    unsafe { GetWindow(hw(id), GW_OWNER) }.is_ok_and(|o| !o.is_invalid())
 }
 
 /// A window's rectangle: left, top, right, bottom (zeros if it is gone).

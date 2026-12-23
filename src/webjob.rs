@@ -12,6 +12,34 @@ pub fn nav_in_place(profile_job: bool, own: isize, working: isize, title: &str) 
     profile_job && own != 0 && own == working && blank_title(title)
 }
 
+/// An http or https address that can be handed to a program as one argument.
+pub fn web_url(u: &str) -> bool {
+    let l = u.to_ascii_lowercase();
+    (l.starts_with("http://") || l.starts_with("https://")) && !u.contains(|c: char| c.is_whitespace() || c.is_control() || c == '"')
+}
+
+/// The one address written out in full in the command, if there is one.
+pub fn url_in(command: &str) -> Option<String> {
+    let mut it = command.split_whitespace().map(|w| w.trim_end_matches(['.', ',', ';', ':', '!', '?', ')'])).filter(|w| web_url(w) && w.split_once("//").is_some_and(|(_, r)| r.contains('.')));
+    let first = it.next()?;
+    it.next().is_none().then(|| first.to_string())
+}
+
+/// Text typed and entered that is nothing but a web address ("youtube.com\n"): the address to open.
+pub fn typed_address(text: &str) -> Option<String> {
+    let t = text.strip_suffix('\n')?.trim();
+    if web_url(t) {
+        return Some(t.to_string());
+    }
+    let host = t.split(['/', '?', '#']).next().unwrap_or("");
+    let mut labels = host.split('.').rev();
+    let top = labels.next().unwrap_or("");
+    let rest: Vec<&str> = labels.collect();
+    let ok = top.len() >= 2 && top.chars().all(|c| c.is_ascii_alphabetic()) && !rest.is_empty() && rest.iter().all(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
+    let full = format!("https://{t}");
+    (ok && web_url(&full)).then_some(full)
+}
+
 /// A window Brian opened that the job left behind, still blank: it may be closed. Never one the job ended in.
 pub fn leftover_blank(own: isize, ended_in: isize, title: &str) -> bool {
     own != 0 && own != ended_in && title.trim().to_lowercase().starts_with("about:blank")
@@ -89,7 +117,7 @@ pub fn ad_showing(items: &[Shown]) -> bool {
         let n = i.name.trim().to_lowercase();
         let numbered = n.strip_prefix("ad ").and_then(|r| r.split_once(" of ")).is_some_and(|(a, _)| a.parse::<u32>().is_ok());
         let in_player = i.x < 68 && (20..90).contains(&i.y);
-        n.starts_with("skip ad") || numbered || (playing && in_player && (n.starts_with("sponsored") || n == "my ad center" || n.starts_with("visit advertiser")))
+        n.starts_with("skip ad") || numbered || (playing && in_player && (n.starts_with("sponsored") || n == "my ad center" || n == "my ad centre" || n.starts_with("visit advertiser")))
     })
 }
 
@@ -148,6 +176,31 @@ mod tests {
 
     fn s<'a>(kind: &'a str, name: &'a str, x: i32, y: i32) -> Shown<'a> {
         Shown { kind, name, x, y }
+    }
+
+    #[test]
+    fn the_names_of_a_recorded_ad_are_matched() {
+        // kind, name and place as read from a real ad in the player, with the sponsored card beside the video
+        let card = [s("Group", "Sponsored \u{2013} $300 in Free Credit cloud.google.com", 81, 33), s("Text", "Sponsored", 77, 34), s("Button", "My Ad Centre", 92, 33)];
+        let ad = |name| [s("Button", "Pause (k)", 3, 85), s("Button", name, 7, 78)];
+        assert!(ad_showing(&ad("My Ad Centre")) && ad_showing(&ad("MY AD CENTRE")) && ad_showing(&ad("Sponsored")));
+        assert!(!ad_showing(&card));
+        let mut during = vec![s("Button", "Pause (k)", 3, 85), s("Group", "Sponsored", 5, 78), s("Text", "Sponsored", 5, 78)];
+        during.extend(card);
+        assert!(ad_showing(&during));
+    }
+
+    #[test]
+    fn only_a_whole_web_address_is_opened_instead_of_typed() {
+        assert_eq!(typed_address("youtube.com\n").as_deref(), Some("https://youtube.com"));
+        assert_eq!(typed_address("https://www.youtube.com/results?search_query=a\n").as_deref(), Some("https://www.youtube.com/results?search_query=a"));
+        for t in ["youtube.com", "lofi hip hop\n", "someone@example.com\n", "3.14\n", "hello.\n", "file:///c:/x\n", "javascript:alert(1)\n"] {
+            assert_eq!(typed_address(t), None, "{t}");
+        }
+        assert_eq!(url_in("open https://example.com/a, then read it").as_deref(), Some("https://example.com/a"));
+        assert_eq!(url_in("go to YouTube and play a song"), None);
+        assert_eq!(url_in("compare https://a.example and https://b.example"), None);
+        assert!(!web_url("https://a.example/\" --x"));
     }
 
     #[test]

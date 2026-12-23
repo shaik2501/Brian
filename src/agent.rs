@@ -331,6 +331,7 @@ impl AgentHandle {
                     uia::forget_dropdown();
                     focus_begin(if home_is_brian { 0 } else { home });
                     OWN_WINDOW.store(0, Ordering::SeqCst);
+                    REPLACED.store(0, Ordering::SeqCst);
                     NAV_IN_PLACE.store(false, Ordering::SeqCst);
                     PAGE_OPENED.store(false, Ordering::SeqCst);
                     *PLACE_NEW.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -1333,6 +1334,8 @@ fn note_field_click(action: &Action, direct: Option<usize>, elems: &[uia::Elem])
 static OWN_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 /// open_url used the working window's own tab: there is no new window to adopt.
 static NAV_IN_PLACE: AtomicBool = AtomicBool::new(false);
+/// Brian's own window that a launch with the address is about to replace.
+static REPLACED: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 /// An address or a browser was opened in this step: the page has to draw before it is looked at.
 static PAGE_OPENED: AtomicBool = AtomicBool::new(false);
 /// The job's screen (and half of it), so a new browser window is moved the moment it exists.
@@ -1503,7 +1506,7 @@ impl Drop for FocusGuard {
 }
 
 fn browser_windows() -> Vec<isize> {
-    winlist::scene().wins.iter().filter(|w| !w.brian && winlist::is_browser_exe(w.exe.rsplit(['\\', '/']).next().unwrap_or(""))).map(|w| w.id).collect()
+    winlist::scene().wins.iter().filter(|w| !w.brian && !w.overlay && !winlist::is_owned(w.id) && winlist::is_browser_exe(w.exe.rsplit(['\\', '/']).next().unwrap_or(""))).map(|w| w.id).collect()
 }
 
 /// After asking for a new browser window: wait until it is there and its page has a title that stays (8 s at most).
@@ -1661,12 +1664,12 @@ fn named_profile(sh: &Shared, em: &Emitter, cmd: &str) -> Result<Option<String>,
 }
 
 /// Open the named profile's window and make it the working window. False: it did not appear.
-fn open_profile(tgt: &mut TargetCtx, sh: &Shared, em: &Emitter, dir: &str) -> Option<String> {
+fn open_profile(tgt: &mut TargetCtx, sh: &Shared, em: &Emitter, dir: &str, url: Option<&str>) -> Option<String> {
     let pre = winlist::scene();
     let before: Vec<isize> = pre.wins.iter().map(|w| w.id).collect();
     *PRE_SCENE.lock().unwrap() = Some(pre);
     let _guard = FocusGuard::start(Taken::NewWindow(before.into_iter().collect()), Duration::from_millis(1500));
-    if !winlist::open_profile_window(dir) {
+    if !winlist::open_profile_window(dir, url) {
         return Some("I couldn't start Chrome for that profile.".into());
     }
     if let Some(msg) = adopt_new_window(tgt, sh, em, "chrome") {
@@ -1676,23 +1679,40 @@ fn open_profile(tgt: &mut TargetCtx, sh: &Shared, em: &Emitter, dir: &str) -> Op
     (tgt.hwnd == 0).then(|| "I couldn't open a Chrome window for that profile.".into())
 }
 
+fn close_window(id: isize) {
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+    unsafe {
+        let _ = PostMessageW(Some(windows::Win32::Foundation::HWND(id as *mut _)), WM_CLOSE, Default::default(), Default::default());
+    }
+}
+
 /// Close the blank window Brian opened and then did not use.
 fn close_leftover(ended_in: isize) {
-    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
     let own = OWN_WINDOW.swap(0, Ordering::SeqCst);
     if own == 0 || !winlist::exists(own) {
         return;
     }
     let h = windows::Win32::Foundation::HWND(own as *mut _);
     if crate::webjob::leftover_blank(own, ended_in, &apps::title_of(h)) {
-        unsafe {
-            let _ = PostMessageW(Some(h), WM_CLOSE, Default::default(), Default::default());
-        }
+        close_window(own);
         crate::runlog::line("closed the blank window Brian had opened and not used");
     }
 }
 
-/// Type the address into the working window's blank tab; the focus is held only for the keys.
+/// The window Brian opened is replaced by one opened straight at the address: no key is sent. None: Chrome
+/// could not be started.
+fn launch_at(url: &str, old: isize) -> Option<String> {
+    let dir = crate::profiles::job()?;
+    let before: Vec<isize> = winlist::scene().wins.iter().map(|w| w.id).collect();
+    let _guard = FocusGuard::start(Taken::NewWindow(before.into_iter().collect()), Duration::from_millis(1500));
+    if !winlist::open_profile_window(&dir, Some(url)) {
+        return None;
+    }
+    REPLACED.store(old, Ordering::SeqCst);
+    Some("opened the address in a new window of the same profile, which is now the working window. The page may still be loading; Brian waits for it, so do not call wait.".into())
+}
+
+/// Last resort: put the address into the blank tab's address bar; the focus is held only for that.
 fn navigate_in_place(sh: &Shared, em: &Emitter, url: &str, s: &Settings, tgt: &TargetCtx) -> anyhow::Result<String> {
     let u = url.trim();
     let low = u.to_lowercase();
@@ -1709,7 +1729,10 @@ fn navigate_in_place(sh: &Shared, em: &Emitter, url: &str, s: &Settings, tgt: &T
         input::press_keys("ctrl+l")?;
         std::thread::sleep(Duration::from_millis(80));
         anyhow::ensure!(front(), "the active window changed; the address was not typed");
-        input::type_text(u, s.type_delay_ms)?;
+        // in one go where the address bar allows it
+        if uia::set_value_focused(u).is_err() {
+            input::type_text(u, s.type_delay_ms)?;
+        }
         anyhow::ensure!(front(), "the active window changed; Enter was not pressed");
         input::press_keys("enter")
     })();
@@ -2114,7 +2137,15 @@ fn adopt_after(action: &Action, tgt: &mut TargetCtx, sh: &Shared, em: &Emitter) 
         Action::FocusWindow { title } => title.clone(),
         _ => String::new(),
     };
-    adopt_new_window(tgt, sh, em, &hint)
+    let asked = adopt_new_window(tgt, sh, em, &hint);
+    let blank = REPLACED.swap(0, Ordering::SeqCst);
+    if blank != 0 && tgt.hwnd != 0 && tgt.hwnd != blank {
+        // the replaced window is Brian's own
+        close_window(blank);
+        crate::runlog::line("closed Brian's own window, replaced by the one at the address");
+        OWN_WINDOW.store(tgt.hwnd, Ordering::SeqCst);
+    }
+    asked
 }
 
 fn adopt_new_window(tgt: &mut TargetCtx, sh: &Shared, em: &Emitter, hint: &str) -> Option<String> {
@@ -2245,10 +2276,20 @@ fn guarded_inner(sh: &Shared, em: &Emitter, action: &Action, frame: &screen::Fra
         Action::Click { .. } => s.cursor_mode == "real",
         _ => false,
     };
-    if let Action::OpenUrl { url, .. } = action {
-        let title = apps::title_of(windows::Win32::Foundation::HWND(tgt.hwnd as *mut _));
-        if crate::webjob::nav_in_place(crate::profiles::job().is_some(), OWN_WINDOW.load(Ordering::SeqCst), tgt.hwnd, &title) {
-            return navigate_in_place(sh, em, url, s, tgt);
+    // Brian's own window goes to another address without a key: a launch at the address replaces it (a second
+    // window beside it would be left behind)
+    if let Action::OpenUrl { url, new_tab } = action {
+        let own = crate::profiles::job().is_some() && tgt.hwnd != 0 && OWN_WINDOW.load(Ordering::SeqCst) == tgt.hwnd;
+        if own && *new_tab != Some(true) && existing_open(url).is_none() {
+            let url = url.trim();
+            anyhow::ensure!(crate::webjob::web_url(url), "open_url only accepts http/https URLs without spaces");
+            if let Some(done) = launch_at(url, tgt.hwnd) {
+                return Ok(done);
+            }
+            let title = apps::title_of(windows::Win32::Foundation::HWND(tgt.hwnd as *mut _));
+            if crate::webjob::nav_in_place(true, tgt.hwnd, tgt.hwnd, &title) {
+                return navigate_in_place(sh, em, url, s, tgt);
+            }
         }
     }
     if let (Action::OpenUrl { url, .. }, true, Some(u)) = (action, tgt.new_window, tgt.user_win) {
@@ -3553,7 +3594,12 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
     if let Some(dir) = crate::profiles::job() {
         // no window is planned for it yet
         tgt.hwnd = 0;
-        if let Some(summary) = open_profile(&mut tgt, sh, em, &dir) {
+        // an address written in the command goes along with the launch
+        let address = match &cmd {
+            Command::Text(t) => crate::webjob::url_in(t),
+            _ => None,
+        };
+        if let Some(summary) = open_profile(&mut tgt, sh, em, &dir, address.as_deref()) {
             em.send(AgentEvent::Done { summary, steps: 0, total_ms: t0.elapsed().as_millis() });
             return Ok(());
         }
@@ -3996,6 +4042,16 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                         step_problem = true;
                         continue;
                     }
+                };
+                // "youtube.com" and Enter for the blank window Brian opened: that address is to be opened, and nothing typed
+                let action = match &action {
+                    Action::TypeText { text, .. } if crate::webjob::nav_in_place(crate::profiles::job().is_some(), OWN_WINDOW.load(Ordering::SeqCst), tgt.hwnd, &apps::title_of(windows::Win32::Foundation::HWND(tgt.hwnd as *mut _))) => {
+                        match crate::webjob::typed_address(text) {
+                            Some(url) => Action::OpenUrl { url, new_tab: Some(false) },
+                            None => action,
+                        }
+                    }
+                    _ => action,
                 };
                 let mut direct: Option<usize> = None;
                 if let Action::TypeText { text, .. } = &action {
@@ -4494,13 +4550,16 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                         if crate::webjob::play_command(&sess.user_text) {
                             let found = shown_controls(tgt.hwnd, &frame);
                             let shown: Vec<crate::webjob::Shown> = found.iter().map(|c| crate::webjob::Shown { kind: c.0, name: &c.1, x: c.2, y: c.3 }).collect();
-                            if crate::webjob::ad_showing(&shown) {
+                            let ad = crate::webjob::ad_showing(&shown);
+                            let paused = crate::webjob::video_paused(&shown);
+                            crate::runlog::line(&format!("video check at done: {} controls read, {}", shown.len(), if ad { "an ad is playing" } else if paused { "paused" } else { "no ad seen" }));
+                            if ad {
                                 // the task is done: the video follows the ad by itself
                                 finished = Some(crate::webjob::AD_FIRST.to_string());
                                 responses.push(fr(name, "ok", None));
                                 continue;
                             }
-                            if crate::webjob::video_paused(&shown) && !play_rejected {
+                            if paused && !play_rejected {
                                 play_rejected = true;
                                 step_problem = true;
                                 em.log("Rejected done: the video is not playing");
