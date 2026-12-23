@@ -223,6 +223,15 @@ impl Default for Look {
     }
 }
 
+/// Everything the idle picture and its place depend on, in steps too small to see: equal keys, nothing to redraw.
+fn frame_key(l: &Look, pos: (i32, i32), alpha: f32) -> [i32; 17] {
+    let q = |v: f32, steps: f32| (v * steps).round() as i32;
+    [
+        q(l.t, 1000.0), q(l.rot, 10.0), q(l.orb, 500.0), q(l.eye_h, 500.0), q(l.blink, 100.0), l.happy as i32, q(l.look.0, 10.0), q(l.look.1, 10.0),
+        q(l.off.0, 10.0), q(l.off.1, 10.0), q(l.sq.0, 500.0), q(l.sq.1, 500.0), q(l.scale, 1000.0), q(l.mic, 64.0), q(alpha, 255.0), pos.0, pos.1,
+    ]
+}
+
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
@@ -671,6 +680,7 @@ fn run(sh: Arc<Shared>) -> anyhow::Result<()> {
         let mut prev_want = false;
         let mut tl = Timeline::new();
         let mut shown = false;
+        let mut drawn: Option<[i32; 17]> = None;
         let mut spin = 0.0f32;
         let mut spin_v = 0.0f32;
         let mut next_blink = 2.0 + rng.next() * 3.0;
@@ -822,6 +832,14 @@ fn run(sh: Arc<Shared>) -> anyhow::Result<()> {
                 lk.off.0 += 6.0 * (ep * std::f32::consts::TAU * 3.0).sin() * (1.0 - ep);
             }
 
+
+            // standing still: no new picture (the liquid always moves)
+            let key = frame_key(&lk, *sh.pos.lock().unwrap(), alpha);
+            if shown && shape.is_none() && drawn == Some(key) {
+                std::thread::sleep(Duration::from_millis(14));
+                continue;
+            }
+            drawn = shape.is_none().then_some(key);
 
             render_with(&mut pm, &lk, u, shape.as_ref());
             let dst = std::slice::from_raw_parts_mut(bits as *mut u8, (size * size * 4) as usize);
@@ -1063,4 +1081,33 @@ pub fn geometry() -> Option<(i32, i32, i32)> {
         return None;
     }
     Some((sh.cx.load(Ordering::Relaxed), sh.cy.load(Ordering::Relaxed), sh.half.load(Ordering::Relaxed)))
+}
+
+#[cfg(test)]
+mod idle_tests {
+    use super::*;
+    #[test]
+    fn a_still_bubble_is_not_redrawn_and_a_change_is() {
+        let still = Look::default();
+        let key = frame_key(&still, (10, 10), 1.0);
+        // what is left of an easing toward rest is not a change
+        assert_eq!(key, frame_key(&Look { look: (1e-6, -1e-6), rot: 0.001, ..Default::default() }, (10, 10), 1.0));
+        for moved in [Look { blink: 0.5, ..Default::default() }, Look { mic: 0.7, ..Default::default() }, Look { rot: 2.0, ..Default::default() }, Look { happy: true, ..Default::default() }] {
+            assert_ne!(key, frame_key(&moved, (10, 10), 1.0));
+        }
+        assert_ne!(key, frame_key(&still, (11, 10), 1.0));
+        assert_ne!(key, frame_key(&still, (10, 10), 0.5));
+    }
+
+    #[test]
+    #[ignore]
+    fn time_one_bubble_frame() {
+        let size = WIN.ceil() as u32;
+        let mut pm = Pixmap::new(size, size).unwrap();
+        let t = std::time::Instant::now();
+        for _ in 0..2000 {
+            render_with(&mut pm, &Look::default(), 1.0, None);
+        }
+        println!("one frame at 100%: {:.3} ms ({size} px)", t.elapsed().as_secs_f64() / 2.0);
+    }
 }
