@@ -69,6 +69,7 @@ fn the_name_alone_takes_the_next_speech_for_8_seconds() {
 fn while_a_job_runs_only_the_name_gets_through() {
     let busy = Situation { busy: true, ..idle() };
     assert_eq!(gate("Brian, stop.", &busy), Act::Stop);
+    assert_eq!(gate("Brian, stop.", &idle()), Act::Stop, "never a command for the model");
     assert_eq!(gate("Hey Brian, cancel", &busy), Act::Stop);
     assert_eq!(gate("Brian, use the other tab", &busy), Act::Correct("use the other tab".into()));
     for t in ["stop", "use the other tab", "no"] {

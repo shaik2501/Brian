@@ -578,6 +578,10 @@ impl BrianApp {
             self.input = t.trim_start_matches('\u{feff}').trim().to_string();
             self.submit_text();
         }
+        // `listen.txt` presses "Start listening" / "End listening" without touching the window
+        if std::env::current_exe().ok().and_then(|p| Some(p.parent()?.join("listen.txt"))).is_some_and(|p| std::fs::remove_file(p).is_ok()) {
+            self.toggle_listening();
+        }
         let Some(path) = std::env::current_exe().ok().and_then(|p| Some(p.parent()?.join("say.wav"))) else { return };
         if self.recorder.is_some() || !path.is_file() {
             return;

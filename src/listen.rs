@@ -144,7 +144,7 @@ pub fn gate(text: &str, s: &Situation) -> Act {
     if named && ends_listening(&rest) {
         return Act::End;
     }
-    if named && matches!(crate::brain::classify_correction(&rest), Some(crate::brain::Correction::Stop)) && (s.busy || s.card.is_some()) {
+    if named && matches!(crate::brain::classify_correction(&rest), Some(crate::brain::Correction::Stop)) {
         return Act::Stop;
     }
     if let Some((desc, saw)) = s.card {
@@ -396,13 +396,14 @@ pub fn start(s: Settings, source: Source, muted: Arc<AtomicBool>, wake: Box<dyn 
     std::thread::Builder::new()
         .name("brian-listen-stt".into())
         .spawn(move || {
-            let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
             let mut failures = 0;
             for u in urx {
                 if stop2.load(Ordering::SeqCst) {
                     break;
                 }
-                match rt.block_on(crate::stt::transcribe(&u.wav, &s2)) {
+                // a runtime for each utterance, as the talk key does: a kept connection goes stale in a pause
+                let heard = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(anyhow::Error::from).and_then(|rt| rt.block_on(crate::stt::transcribe(&u.wav, &s2)));
+                match heard {
                     Ok(text) => {
                         failures = 0;
                         if !text.is_empty() {
@@ -410,9 +411,10 @@ pub fn start(s: Settings, source: Source, muted: Arc<AtomicBool>, wake: Box<dyn 
                             wake();
                         }
                     }
-                    Err(_) => {
+                    Err(e) => {
                         failures += 1;
-                        crate::runlog::line("listening: a transcription failed");
+                        // a failed request holds no words: the reason is safe to log
+                        crate::runlog::line(&format!("listening: a transcription failed: {}", crate::runlog::sanitize(&e.to_string())));
                         if failures >= 3 {
                             let _ = tx2.send(Msg::Failed(STT_FAILED));
                             wake();
