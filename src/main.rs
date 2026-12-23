@@ -1,5 +1,6 @@
 ﻿#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod agent;
+mod screenlock;
 mod blocking;
 mod files;
 mod routines;

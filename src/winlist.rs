@@ -288,7 +288,7 @@ pub fn move_to_rect(id: isize, left: i32, right: i32, mon: (i32, i32, i32, i32))
 
 /// Give the keyboard focus back to the user's window.
 pub fn restore_focus(id: isize) -> bool {
-    exists(id) && apps::force_foreground(hw(id))
+    exists(id) && apps::activate_unchecked(hw(id))
 }
 
 fn exe_path(id: isize) -> Option<String> {

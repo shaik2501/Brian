@@ -67,6 +67,8 @@ fn acceptable(el: &IUIAutomationElement, x: i32, y: i32, mon_area: f64, in_doc: 
 
 /// Invoke/Select/Toggle/Expand the element at the point (or one of its first 3 ancestors).
 pub fn click_at(x: i32, y: i32) -> Result<String> {
+    crate::screenlock::check_point(x, y)?;
+    crate::input::log_click(x, y);
     let a = auto()?;
     unsafe {
         let mut el = a.ElementFromPoint(POINT { x, y }).map_err(|e| anyhow!("ElementFromPoint: {e}"))?;
@@ -262,6 +264,9 @@ fn select_impl(title_contains: &str, dry: bool, names_only: bool) -> Result<Stri
                 if dry {
                     let r = unsafe { t.CurrentBoundingRectangle() }.map_err(|e| anyhow!("rect: {e}"))?;
                     return Ok(format!("@{},{}", (r.left + r.right) / 2, (r.top + r.bottom) / 2));
+                }
+                if !crate::screenlock::allows_window(h.0 as isize) {
+                    return Err(crate::screenlock::refusal("tab not selected"));
                 }
                 unsafe {
                     let sel = t
@@ -585,6 +590,9 @@ fn dropdown_options(combo: &IUIAutomationElement, hwnd: HWND) -> Vec<String> {
 /// Choose an option of a dropdown in one action: open it, select the option by name, check the dropdown's new value.
 /// The working window has to be in front already.
 pub fn choose_option(combo: &IUIAutomationElement, hwnd: HWND, option: &str) -> Result<String> {
+    if !crate::screenlock::allows_window(hwnd.0 as isize) {
+        return Err(crate::screenlock::refusal("not chosen"));
+    }
     let a = auto()?;
     unsafe {
         let cname = name_of(combo);
@@ -672,6 +680,9 @@ fn state_suffix(el: &IUIAutomationElement) -> String {
 }
 
 pub fn click_element(e: &Elem) -> Result<String> {
+    let (x, y) = element_center(&e.el).unwrap_or((e.cx, e.cy));
+    crate::screenlock::check_point(x, y)?;
+    crate::input::log_click(x, y);
     unsafe {
         let el = &e.el;
         if let Some(r) = select_item(el, e.ctype, &e.name) {

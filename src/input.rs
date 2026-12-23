@@ -60,6 +60,8 @@ fn button_flags(button: &str) -> (MOUSE_EVENT_FLAGS, MOUSE_EVENT_FLAGS) {
 }
 
 pub fn click(x: i32, y: i32, button: &str, count: u32) -> Result<()> {
+    crate::screenlock::check_point(x, y)?;
+    log_click(x, y);
     let _bg = crate::bubble::hide_if_over(x, y);
     let _bx = crate::speech::hide_if_over(x, y);
     move_to(x, y)?;
@@ -73,6 +75,9 @@ pub fn click(x: i32, y: i32, button: &str, count: u32) -> Result<()> {
 }
 
 pub fn drag(x1: i32, y1: i32, x2: i32, y2: i32) -> Result<()> {
+    crate::screenlock::check_point(x1, y1)?;
+    crate::screenlock::check_point(x2, y2)?;
+    log_click(x1, y1);
     let _bg = crate::bubble::hide_if_over(x1, y1);
     let _bg2 = crate::bubble::hide_if_over(x2, y2);
     let _bx1 = crate::speech::hide_if_over(x1, y1);
@@ -92,13 +97,21 @@ pub fn drag(x1: i32, y1: i32, x2: i32, y2: i32) -> Result<()> {
 }
 
 pub fn scroll(x: i32, y: i32, notches: i32) -> Result<()> {
+    crate::screenlock::check_point(x, y)?;
     move_to(x, y)?;
     sleep(Duration::from_millis(15));
     // positive notches = down => negative wheel delta
     send(&[mouse_input(MOUSEEVENTF_WHEEL, -notches * 120)])
 }
 
+/// Which process and screen a click lands on, so an incident can be explained later. Never a title.
+pub fn log_click(x: i32, y: i32) {
+    crate::runlog::line(&format!("click -> {}", crate::screenlock::describe_window(crate::apps::root_at_point(x, y))));
+}
+
 pub fn type_text(text: &str, delay_ms: u64) -> Result<()> {
+    crate::screenlock::check_front()?;
+    crate::runlog::line(&format!("type_text -> {}", crate::screenlock::describe_window(crate::apps::fg().0 as isize)));
     for ch in text.chars() {
         let mut buf = [0u16; 2];
         if ch == '\n' {
@@ -202,6 +215,8 @@ fn vk_for(name: &str) -> Result<u16> {
 }
 
 pub fn press_keys(spec: &str) -> Result<()> {
+    crate::screenlock::check_front()?;
+    crate::runlog::line(&format!("press_keys: {} -> {}", crate::screenlock::key_label(spec), crate::screenlock::describe_window(crate::apps::fg().0 as isize)));
     let parts: Vec<&str> = if spec.trim() == "+" { vec!["+"] } else { spec.split('+').filter(|s| !s.trim().is_empty()).collect() };
     if parts.is_empty() {
         return Err(anyhow!("empty key spec"));
@@ -252,6 +267,8 @@ pub fn with_restore<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
 
 /// Fast click for the borrow-and-restore path.
 pub fn click_fast(x: i32, y: i32, button: &str, count: u32) -> Result<()> {
+    crate::screenlock::check_point(x, y)?;
+    log_click(x, y);
     crate::userinput::own_input_for(400);
     let _bg = crate::bubble::hide_if_over(x, y);
     let _bx = crate::speech::hide_if_over(x, y);

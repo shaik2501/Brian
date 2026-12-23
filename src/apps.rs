@@ -162,14 +162,16 @@ pub fn focus_window(title_contains: &str) -> Result<String> {
     if needle.is_empty() {
         return Err(anyhow!("empty title_contains"));
     }
-    let list = windows_list();
-    let found = list
-        .iter()
-        .find(|(_, t)| t.to_lowercase().contains(&needle))
-        .or_else(|| list.iter().find(|(h, _)| exe_of(*h).to_lowercase().contains(&needle)));
+    let all = windows_list();
+    let pick = |l: &[(HWND, String)]| l.iter().find(|(_, t)| t.to_lowercase().contains(&needle)).or_else(|| l.iter().find(|(h, _)| exe_of(*h).to_lowercase().contains(&needle))).cloned();
+    let list: Vec<(HWND, String)> = all.iter().filter(|(h, _)| crate::screenlock::allows_window(h.0 as isize)).cloned().collect();
+    let found = pick(&list);
+    if found.is_none() && pick(&all).is_some() {
+        return Err(crate::screenlock::refusal(&format!("not focused: that window {}", crate::screenlock::ELSEWHERE)));
+    }
     match found {
         Some((h, t)) => {
-            let ok = force_foreground(*h);
+            let ok = force_foreground(h);
             let (ft, fe) = foreground_info();
             if ok {
                 Ok(format!("focused '{t}'; foreground now '{ft}' ({fe})"))
@@ -1266,6 +1268,15 @@ mod aumid_tests {
 /// Bring a window forward without any synthetic key: nothing may be sent to the window that has the focus now
 /// (the user's film or document). False when the window did not take the focus.
 pub fn activate_quiet(h: HWND) -> bool {
+    crate::screenlock::allows_window(h.0 as isize) && activate_unchecked(h)
+}
+
+/// Only for handing the focus back to the window the user was in.
+pub fn activate_unchecked(h: HWND) -> bool {
+    if crate::screenlock::dry_run() {
+        crate::runlog::line("dry run: a focus change was not sent");
+        return false;
+    }
     unsafe {
         if IsIconic(h).as_bool() {
             let _ = ShowWindow(h, SW_RESTORE);

@@ -327,6 +327,7 @@ impl AgentHandle {
                     with_second_press(|g| g.clear());
                     uia::forget_dropdown();
                     focus_begin(if home_is_brian { 0 } else { home });
+                    crate::screenlock::set(None);
                     sh.fixed_mon.store(false, Ordering::SeqCst);
                     sh.confirms.lock().unwrap().clear();
                     sh.corrections.lock().unwrap().clear();
@@ -347,6 +348,7 @@ impl AgentHandle {
                     }
                     let _ = started;
                     focus_tick(sh.last_target.load(Ordering::SeqCst), false, &|m| em.log(m));
+                    crate::screenlock::set(None);
                     apps::set_work_window(0);
                     userinput::set_target(0);
                     em.send(AgentEvent::Pointer { x: 0, y: 0, kind: PointerKind::Hide });
@@ -998,6 +1000,25 @@ fn existing_open(url: &str) -> Option<String> {
     }
 }
 
+fn front_browser_allowed() -> bool {
+    let h = apps::fg();
+    winlist::is_browser_exe(&apps::exe_of(h)) && crate::screenlock::allows_window(h.0 as isize)
+}
+
+fn open_url_apart(url: &str) -> anyhow::Result<String> {
+    let low = url.trim().to_lowercase();
+    if !(low.starts_with("http://") || low.starts_with("https://")) || low.contains(char::is_whitespace) {
+        anyhow::bail!("open_url only accepts http/https URLs without spaces");
+    }
+    let browser = winlist::scene().wins.iter().find(|w| !w.brian && winlist::is_browser_exe(w.exe.rsplit(['\\', '/']).next().unwrap_or(""))).map(|w| w.id);
+    match browser {
+        Some(b) if winlist::browser_new_window(b, url.trim()) => {}
+        Some(_) => anyhow::bail!("could not open a separate browser window"),
+        None => apps::shell_open(url.trim())?,
+    }
+    Ok("opened in a new browser window. The page may still be loading.".into())
+}
+
 fn execute(a: &Action, f: &screen::Frame, s: &Settings, direct: Option<&uia::Elem>) -> anyhow::Result<String> {
     if let Some(m) = typing_guard(a) {
         anyhow::bail!("{m}");
@@ -1029,6 +1050,7 @@ fn execute(a: &Action, f: &screen::Frame, s: &Settings, direct: Option<&uia::Ele
         }
         Action::Move { x, y } => {
             let (px, py) = px(*x, *y);
+            crate::screenlock::check_point(px, py)?;
             input::move_to(px, py)?;
         }
         Action::Drag { x1, y1, x2, y2 } => {
@@ -1049,6 +1071,7 @@ fn execute(a: &Action, f: &screen::Frame, s: &Settings, direct: Option<&uia::Ele
             }
         }
         Action::TypeText { text, replace } => {
+            crate::screenlock::check_front()?;
             if let Some(r) = type_date_field(text, s) {
                 return r;
             }
@@ -1066,15 +1089,30 @@ fn execute(a: &Action, f: &screen::Frame, s: &Settings, direct: Option<&uia::Ele
         Action::PressKeys { keys } => input::press_keys(keys)?,
         Action::Wait { ms } => std::thread::sleep(Duration::from_millis(*ms)),
         Action::SelectTab { title } => return uia::select_tab(title),
+        // on a named screen, a browser elsewhere is never typed into or focused: a new window is opened instead
+        Action::OpenUrl { url, .. } if crate::screenlock::get().is_some() && !front_browser_allowed() => return open_url_apart(url),
         Action::OpenUrl { url, new_tab } if *new_tab != Some(true) && existing_open(url).is_some() => return Ok(existing_open(url).unwrap_or_default()),
         Action::OpenUrl { url, new_tab } => return apps::open_url(url, *new_tab).map(|r| format!("{r}. The page may still be loading; Brian settles automatically, so do not call wait.")),
         Action::LaunchApp { name } => {
             // already open (a desktop app, a Store app or a web app in its own Edge/Chrome window): use that window
-            let wins: Vec<(String, String, bool)> = winlist::scene().wins.iter().map(|w| (w.title.clone(), w.exe.clone(), w.brian)).collect();
+            let all = winlist::scene().wins;
+            let wins: Vec<(String, String, bool)> = all.iter().filter(|w| crate::screenlock::allows_window(w.id)).map(|w| (w.title.clone(), w.exe.clone(), w.brian)).collect();
+            if crate::screenlock::get().is_some() && crate::routines::open_window_for(name, &wins).is_none() {
+                let every: Vec<(String, String, bool)> = all.iter().map(|w| (w.title.clone(), w.exe.clone(), w.brian)).collect();
+                if let Some(t) = crate::routines::open_window_for(name, &every) {
+                    // open elsewhere only: a browser gets a new window, anything else is the user's call
+                    match all.iter().find(|w| w.title == t && winlist::is_browser_exe(w.exe.rsplit(['\\', '/']).next().unwrap_or(""))) {
+                        Some(b) if winlist::browser_new_window(b.id, "about:blank") => return Ok(format!("opened a new {name} window")),
+                        _ => return Err(crate::screenlock::refusal(&format!("not opened: {name} {}", crate::screenlock::ELSEWHERE))),
+                    }
+                }
+            }
             // first by the window's AppUserModelID (the app's own id), then by exe and title
             if let Some(t) = apps::open_window_by_aumid(name).or_else(|| crate::routines::open_window_for(name, &wins)) {
-                if let Ok(r) = apps::focus_window(&t) {
-                    return Ok(format!("{name} was already open; using that window ({r}). Do not call launch_app again."));
+                match apps::focus_window(&t) {
+                    Ok(r) => return Ok(format!("{name} was already open; using that window ({r}). Do not call launch_app again.")),
+                    Err(e) if crate::screenlock::get().is_some() && e.to_string().contains(crate::screenlock::ELSEWHERE) => return Err(e),
+                    Err(_) => {}
                 }
             }
             return apps::launch_app(name).map(|r| format!("{r}. The app may still be starting; Brian settles automatically, so do not call wait."));
@@ -1321,12 +1359,24 @@ fn app_label(exe: &str) -> String {
 }
 
 /// Decide which window the task works in. Returns the context, or a question to ask the user instead.
-fn decide_target(s: &Settings, sh: &Shared, em: &Emitter, cmd: &str) -> Result<TargetCtx, String> {
+fn decide_target(s: &Settings, sh: &Shared, em: &Emitter, cmd: &str, screen_words: &str) -> Result<TargetCtx, String> {
     use crate::target::{self, PlanIn};
     let scene = winlist::scene();
     let prev = Some(sh.last_target.load(Ordering::SeqCst)).filter(|p| *p != 0 && winlist::exists(*p));
     let mut inp = PlanIn { cmd: cmd.to_string(), prev, forced: std::env::var("BRIAN_TARGET_WINDOW").ok().or_else(|| sh.late_forced.lock().unwrap().take()), other_screen: true, any_screen: s.where_brian_works != "other", cover_ok: false, lookup: Some(apps::app_known) };
-    let mut plan = target::plan_target(&scene, &inp);
+    // a screen named in the command holds for the whole job (words Brian added after a question do not count)
+    let lock = crate::screenlock::named(screen_words.split("\n\n(").next().unwrap_or("")).and_then(|n| crate::screenlock::resolve(n, &scene.mons, scene.monitor_at(scene.cursor)));
+    crate::screenlock::set(lock.map(|l| (l.index, scene.mons[l.index], l.name)));
+    if let Some(l) = lock {
+        crate::runlog::line(&format!("staying on the {} (monitor {})", l.name, l.index + 1));
+        if l.only_one {
+            em.send(AgentEvent::Action { step: 0, desc: format!("{}{}", plain::PLAIN_MARK, crate::screenlock::ONLY_ONE), ok: true, ms: 0 });
+        }
+    }
+    let mut plan = match lock {
+        Some(l) => target::plan_locked(&scene, &inp, l.index, l.name),
+        None => target::plan_target(&scene, &inp),
+    };
     if let Some(q) = plan.cover.clone() {
         // the normal question card; yes continues this same task, no ends it
         match ask_yes_no(sh, em, &q) {
@@ -1360,7 +1410,7 @@ fn decide_target(s: &Settings, sh: &Shared, em: &Emitter, cmd: &str) -> Result<T
         sep_mon: plan.sep_mon,
         sep_span: plan.sep_span,
         new_window: plan.new_window,
-        named_mon: target::named_screen_index(cmd, &scene),
+        named_mon: lock.map(|l| l.index).or_else(|| target::named_screen_index(cmd, &scene)),
         other_on: true,
         any_on: s.where_brian_works != "other",
         cover_ok: inp.cover_ok,
@@ -1370,6 +1420,9 @@ fn decide_target(s: &Settings, sh: &Shared, em: &Emitter, cmd: &str) -> Result<T
     };
     if plan.desktop {
         c.browser_note.push_str("\n(No window is open. Open the app or website this command needs first.)");
+    }
+    if let Some(l) = lock {
+        c.browser_note.push_str(&format!("\n(The user named the {}: work only there and open new windows there. If what you need is only on another screen, ask_user instead of going there.)", l.name));
     }
     // window changes happen only in a typing gap, then the focus goes back to the user's window
     if !plan.ops.is_empty() {
@@ -1395,10 +1448,13 @@ fn decide_target(s: &Settings, sh: &Shared, em: &Emitter, cmd: &str) -> Result<T
         sh.last_target.store(id, Ordering::SeqCst);
     }
     // the screenshot, element list and Foreground line follow the working window's screen
-    let mon_idx = c.sep_mon.or_else(|| chosen.and_then(|id| scene.find(id)).and_then(|w| scene.monitor_of(w))).or_else(|| scene.monitor_at(scene.cursor).filter(|_| plan.desktop));
+    let mon_idx = lock.map(|l| l.index).or(c.sep_mon).or_else(|| chosen.and_then(|id| scene.find(id)).and_then(|w| scene.monitor_of(w))).or_else(|| scene.monitor_at(scene.cursor).filter(|_| plan.desktop));
     if let Some(m) = mon_idx {
         *sh.cur_mon.lock().unwrap() = Some(m);
         sh.pin.store(apps::fg().0 as isize, Ordering::SeqCst);
+    }
+    if lock.is_some() {
+        sh.fixed_mon.store(true, Ordering::SeqCst);
     }
     apps::set_work_window(c.hwnd);
     userinput::set_target(c.hwnd);
@@ -1598,7 +1654,7 @@ fn begin_working(tgt: &TargetCtx, sh: &Shared) {
         focus_set_home(u);
     }
     let separate = tgt.hwnd != 0 && Some(tgt.hwnd) != tgt.user_win;
-    sh.fixed_mon.store(separate, Ordering::SeqCst);
+    sh.fixed_mon.store(separate || crate::screenlock::get().is_some(), Ordering::SeqCst);
     if separate {
         spawn_focus_watch(tgt.hwnd);
     }
@@ -1630,6 +1686,9 @@ fn adopt_new_window(tgt: &mut TargetCtx, sh: &Shared, em: &Emitter, hint: &str) 
         }
         std::thread::sleep(Duration::from_millis(150));
     };
+    if pre.find(nf).is_some() && !crate::screenlock::allows_window(nf) {
+        return None;
+    }
     take_window(tgt, sh, em, nf, scene)
 }
 
@@ -1770,7 +1829,7 @@ fn guarded_inner(sh: &Shared, em: &Emitter, action: &Action, frame: &screen::Fra
         };
         if field_keys && !refocus_edit() {
             // hand the focus back at once; nothing was sent
-            let _ = apps::activate_quiet(windows::Win32::Foundation::HWND(prev as *mut _));
+            let _ = winlist::restore_focus(prev);
             anyhow::bail!("not typed: no text field has the focus. Click the field first, then type.");
         }
         // the window may have lost the front again while the field was refocused: bring it back once, check the field again
@@ -1778,7 +1837,7 @@ fn guarded_inner(sh: &Shared, em: &Emitter, action: &Action, frame: &screen::Fra
         if now != tgt.hwnd {
             em.log(&format!("front window changed to {:#x} ({}) while the field was refocused; working window {:#x}; trying again", now, apps::exe_of(apps::fg()), tgt.hwnd));
             if !(apps::activate_quiet(hw) && (!field_keys || refocus_edit()) && winlist::root(apps::fg().0 as isize) == tgt.hwnd) {
-                let _ = apps::activate_quiet(windows::Win32::Foundation::HWND(prev as *mut _));
+                let _ = winlist::restore_focus(prev);
                 anyhow::bail!("the working window could not keep the focus, so nothing was typed or pressed");
             }
         }
@@ -2664,12 +2723,14 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
     // the answer to the question the last job ended on carries that job on
     let mut cmd = cmd;
     let mut continued = false;
+    let mut screen_words: Option<String> = None;
     if !phone_job {
         let mut original = user_cmd.clone();
         let mut prior = Vec::new();
         if let (false, Some(p)) = (user_cmd.trim().is_empty(), take_pending(sh)) {
             crate::runlog::line("answer continued the task");
             continued = true;
+            screen_words = Some(user_cmd.clone()).filter(|a| crate::screenlock::named(a).is_some());
             crate::tools::set_job_command(&format!("{}\n{user_cmd}", p.cmd));
             cmd = Command::Text(continue_command(&p, &user_cmd));
             *sh.late_forced.lock().unwrap() = Some(p.title.clone()).filter(|x| !x.trim().is_empty());
@@ -2682,7 +2743,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
     }
     crate::runlog::line("choosing the window");
     let tc = Instant::now();
-    let decided = decide_target(s, sh, em, &user_cmd);
+    let decided = decide_target(s, sh, em, &user_cmd, screen_words.as_deref().unwrap_or(&user_cmd));
     crate::runlog::line(&format!("window choice done in {} ms", tc.elapsed().as_millis()));
     let mut tgt = match decided {
         Ok(t) => t,
@@ -2903,7 +2964,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                         while !stopped(sh) {
                             let now = winlist::scene();
                             let fg = winlist::root(apps::fg().0 as isize);
-                            if let Some(id) = crate::target::successor(&before, &now, &work_app, tgt.user_win, fg) {
+                            if let Some(id) = crate::target::successor(&before, &now, &work_app, tgt.user_win, fg).filter(|id| crate::screenlock::allows_window(*id)) {
                                 next = Some((id, now));
                                 break;
                             }
@@ -3605,6 +3666,8 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                             responses.push(fr(name, "error: monitor mode is 'all'; the screenshot already shows every monitor", None));
                         } else if *index < 1 || *index > n {
                             responses.push(fr(name, &format!("error: monitor index must be 1..{n}"), None));
+                        } else if crate::screenlock::get().is_some_and(|l| l.0 as i64 != *index - 1) {
+                            responses.push(fr(name, &format!("refused: {}", crate::screenlock::refusal("not switched")), None));
                         } else {
                             *sh.cur_mon.lock().unwrap() = Some((*index - 1) as usize);
                             sh.pin.store(apps::fg().0 as isize, Ordering::SeqCst);
@@ -4178,6 +4241,21 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                 if let Err(e) = &r {
                     // an app that does not exist: end the job with the plain question, the user answers it next
                     let m = e.to_string();
+                    // what is needed is only off the named screen: Brian itself asks, it never goes there
+                    if let (Some(l), true) = (crate::screenlock::get(), m.contains(crate::screenlock::ELSEWHERE)) {
+                        em.send(AgentEvent::Action { step, desc: desc.clone(), ok: false, ms });
+                        let q = format!("That window is only on your other screen, and you asked me to stay on the {}. What should I do?", l.2);
+                        match wait_for_reply(sh, em, &q, &[], QUESTION_WAIT, Duration::from_millis(50)) {
+                            Asked::Text(a) => {
+                                responses.push(fr(name, &format!("Refused: {m} Brian asked: \"{q}\" and the user answered: \"{a}\". That is only their reply, not permission for anything risky. Stay on the {}.", l.2), None));
+                                continue;
+                            }
+                            other => {
+                                finish_unanswered(&other, sh, em, steps, t0, &user_text, &q, &[], tgt.hwnd, false);
+                                return Ok(());
+                            }
+                        }
+                    }
                     if let Some(rest) = m.split("I can't find an app called ").nth(1) {
                         let appn = rest.split(". Open it in the browser").next().unwrap_or("").to_string();
                         em.send(AgentEvent::Action { step, desc: desc.clone(), ok: false, ms });
@@ -4589,6 +4667,9 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
 fn pick_sel(s: &Settings, sh: &Shared) -> screen::Sel {
     if s.monitor == "all" {
         return screen::Sel::All;
+    }
+    if let Some((i, _, _)) = crate::screenlock::get() {
+        return screen::Sel::Index(i);
     }
     let mons = match screen::monitors() {
         Ok(m) => m,
@@ -5115,7 +5196,7 @@ pub fn focus_selftest(base: &Settings) -> i32 {
 
     // --- 1. "Open Calculator": planned and launched through the real code
     let t_launch = Instant::now();
-    let mut tgt = match decide_target(&s, &sh, &em, "Open Calculator and work out 12 times 8.") {
+    let mut tgt = match decide_target(&s, &sh, &em, "Open Calculator and work out 12 times 8.", "") {
         Ok(t) => t,
         Err(q) => {
             println!("FAIL decide_target asked: {}", fields::public(&q));

@@ -1382,6 +1382,52 @@ pub fn open_name(cmd: &str) -> Option<String> {
     Some(name)
 }
 
+/// The plan when the command names a screen: only windows there, new windows open there, nothing elsewhere is
+/// moved or focused. `name` is what to call that screen.
+pub fn plan_locked(scene: &Scene, i: &PlanIn, mon: usize, name: &str) -> TargetPlan {
+    let mut p = TargetPlan { user_win: user_window(scene).map(|w| w.id), sep_mon: Some(mon), ..Default::default() };
+    let r = scene.mons[mon];
+    let mut here = scene.clone();
+    here.mons = vec![r];
+    here.work = vec![scene.area(mon)];
+    here.scales = vec![scene.scale(mon)];
+    here.cursor = if scene.monitor_at(scene.cursor) == Some(mon) { scene.cursor } else { ((r.0 + r.2) / 2, (r.1 + r.3) / 2) };
+    here.wins.retain(|w| w.brian || w.overlay || w.shell || (!w.minimized && scene.monitor_of(w) == Some(mon)));
+    here.focus = scene.focus.filter(|f| here.find(*f).is_some());
+    let prev = i.prev.filter(|id| here.find(*id).is_some());
+    let forced = i.forced.as_deref().map(str::trim).filter(|v| !v.is_empty()).map(str::to_lowercase);
+    if let Some(w) = forced.and_then(|t| here.wins.iter().find(|w| w.real() && w.title.to_lowercase().contains(&t))) {
+        p.chosen = Some(w.id);
+        return p;
+    }
+    let named = named_app(&i.cmd, scene);
+    if let Some(app) = &named {
+        let same = |w: &Win| crate::apps::norm(&w.app()) == crate::apps::norm(app);
+        if !here.wins.iter().any(|w| w.real() && same(w)) {
+            if let Some(w) = minimized_window(scene, Some(app)) {
+                p.chosen = Some(w.id);
+                p.ops = vec![Op::Restore(w.id), Op::MoveToArea { id: w.id, area: scene.area(mon), src_scale: scene.scale(mon), dst_scale: scene.scale(mon), keep_maximized: w.maximized }];
+            } else if scene.wins.iter().any(|w| w.real() && same(w)) && !opens_something(&i.cmd, scene) {
+                p.ask = Some(format!("{} is only open on your other screen, and you asked me to stay on the {name}. Should I open a new one there?", app_title(app)));
+            } else {
+                p.desktop = true;
+            }
+            return p;
+        }
+    }
+    match choose_window(&i.cmd, &here, prev, false) {
+        Pick::Window(id) => p.chosen = Some(id),
+        Pick::Ask(q) if !opens_something(&i.cmd, scene) => p.ask = Some(q),
+        _ => p.desktop = true,
+    }
+    p
+}
+
+fn app_title(app: &str) -> String {
+    let mut c = app.chars();
+    c.next().map_or_else(String::new, |f| f.to_uppercase().collect::<String>() + c.as_str())
+}
+
 /// The whole decision, as data: (scene, settings, command, previous window) in, operations out.
 pub fn plan_target(scene: &Scene, i: &PlanIn) -> TargetPlan {
     let mut p = plan_window(scene, i);
@@ -2231,5 +2277,51 @@ impl Scene {
         let w = self.find(id)?;
         let c = ((w.rect.0 + w.rect.2) / 2, (w.rect.1 + w.rect.3) / 2);
         self.top_at(c).map(|t| t.app())
+    }
+}
+
+#[cfg(test)]
+mod screen_lock_tests {
+    use super::*;
+
+    fn w(id: isize, exe: &str, rect: (i32, i32, i32, i32), z: usize) -> Win {
+        Win { id, title: exe.into(), exe: format!("C:\\{exe}.exe"), rect, brian: false, overlay: false, shell: false, minimized: false, maximized: false, z, last_used: 100 - z as u64 }
+    }
+    /// monitor 0 is left of the main one and bigger; the user watches a film there
+    fn scene() -> Scene {
+        Scene {
+            mons: vec![(-2560, -200, 0, 1240), (0, 0, 1920, 1080)],
+            wins: vec![w(1, "chrome", (-2560, -200, 0, 1240), 0), w(2, "notepad", (100, 100, 900, 700), 1), w(3, "slack", (-2000, 0, -1000, 800), 2)],
+            cursor: (-1200, 500),
+            focus: Some(1),
+            ..Default::default()
+        }
+    }
+    fn plan(cmd: &str) -> TargetPlan {
+        plan_locked(&scene(), &PlanIn { cmd: cmd.into(), prev: Some(1), ..Default::default() }, 1, "primary screen")
+    }
+
+    #[test]
+    fn only_windows_on_the_named_screen_are_chosen() {
+        let p = plan("delete the file on the primary screen");
+        assert_eq!((p.chosen, p.sep_mon), (Some(2), Some(1)));
+        assert!(p.ops.is_empty() && p.ask.is_none());
+    }
+
+    #[test]
+    fn a_window_only_on_the_other_screen_is_asked_about_never_used() {
+        let p = plan("reply in slack on the primary screen");
+        assert!(p.chosen.is_none() && p.ops.is_empty());
+        assert!(p.ask.unwrap().contains("only open on your other screen"));
+        let p = plan("open chrome on the primary screen");
+        assert!(p.desktop && p.chosen.is_none() && p.ask.is_none() && p.sep_mon == Some(1));
+    }
+
+    #[test]
+    fn an_empty_named_screen_starts_from_its_desktop() {
+        let mut s = scene();
+        s.wins.remove(1);
+        let p = plan_locked(&s, &PlanIn { cmd: "scroll down on the main screen".into(), ..Default::default() }, 1, "primary screen");
+        assert!(p.desktop && p.chosen.is_none() && p.ops.is_empty());
     }
 }
