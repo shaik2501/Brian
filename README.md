@@ -11,6 +11,23 @@ Examples:
 
 Brian can make mistakes. Watch it while it works.
 
+## Download and install
+
+1. Open https://github.com/shaik2501/Brian/releases and download `Brian-<version>-windows-x64.zip`. While the project is private you must be signed in to an account that was invited.
+2. Unzip it to a normal folder, such as Documents. Not Program Files.
+3. Open `Brian\brian.exe`. Windows may warn you because the app is not signed. If you trust where you got it, choose "More info", then "Run anyway".
+4. Follow the steps on screen. Brian takes no commands until you have finished them.
+
+The steps are:
+
+1. **Gemini key** (required). Get a free key at https://aistudio.google.com/apikey, paste it and press "Check key". You must be 18 or older.
+2. **Speech.** Brian shows what it will download, from where, how big and into which folder. Nothing starts until you press "Install". Then it checks that speech recognition really answers.
+3. **Microphone.** Say a few words and see what Brian heard.
+4. **Hands-free.** A small voice detector, installed and checked the same way.
+5. **Extras** (optional). Everything for faster file search and Ollama for better memory. Brian links to them and checks them. It does not install them.
+
+Speech, microphone and hands-free have a "Do this later" button. To come back, open Settings, Advanced, "Show the welcome setup again".
+
 ## What you need
 
 - A Windows PC, 64-bit. Brian is built and tested on Windows 11. Windows 10 has not been tried.
@@ -18,113 +35,21 @@ Brian can make mistakes. Watch it while it works.
 - An internet connection.
 - Your own free Google Gemini API key.
 - Google Chrome or Microsoft Edge, for web tasks.
-- A D: drive, for hands-free listening (see "Downloads").
-- An NVIDIA graphics card is optional. It makes local speech recognition much faster. Without one, that part runs on the processor and is slower.
+- An NVIDIA graphics card is optional. It makes local speech recognition much faster.
 
-## Downloads
+## What gets downloaded
 
-Sizes are approximate. Newer versions may differ.
+The setup downloads these when you press "Install". Sizes are approximate.
 
-### Step 1: the smallest working setup
+| What | Size | From |
+|---|---|---|
+| Whisper for NVIDIA cards, with the large turbo model | 1.3 GB | github.com (ggml-org), huggingface.co |
+| Without an NVIDIA card: Whisper for the processor, with the small English model | 500 MB | the same |
+| Silero voice detector and ONNX Runtime | 100 MB | github.com (snakers4, microsoft) |
 
-With these you can type commands, and hold F9 to talk. Without the Whisper tools below, your voice is sent to Gemini to be turned into text.
+They go into a `tools` folder next to `brian.exe`. If that folder cannot be written to, into `%LOCALAPPDATA%\Brian\tools`. You can change the folder on the speech step.
 
-| Name | Needed? | What it is for | Size | Link | Where it goes |
-|---|---|---|---|---|---|
-| Git for Windows | Needed | Downloads Brian's code | 75 MB | https://git-scm.com/downloads/win | Default location |
-| Visual Studio Build Tools | Needed | C++ compiler and Windows SDK | Several GB | https://visualstudio.microsoft.com/visual-cpp-build-tools/ | Default location |
-| Rust (rustup) | Needed | Builds Brian | 13 MB installer, more after | https://rustup.rs | Default location |
-| Gemini API key | Needed | Lets Brian "see" and decide | Nothing to download | https://aistudio.google.com/apikey | Paste into Brian |
-
-### Step 2: recommended (speech on your own PC)
-
-You need both. They are also required for hands-free listening.
-
-| Name | What it is for | Size | Link | Where it goes |
-|---|---|---|---|---|
-| Whisper, NVIDIA version: `whisper-bin-win-cuda-12.4.0-x64.zip` | Speech to text with an NVIDIA card | 736 MB zip | https://github.com/ggml-org/whisper.cpp/releases/tag/b5907 | Unzip into the Whisper folder |
-| Whisper, processor version: `whisper-bin-x64.zip` | Use instead if you have no NVIDIA card | 9 MB zip | Same page | Unzip into the Whisper folder |
-| Model: `ggml-large-v3-turbo-q5_0.bin` | The speech model | 574 MB | https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin | Directly in the Whisper folder |
-
-The Whisper folder is `D:\SetUp-files\Whisper` by default. You can use another folder. In Brian, open Settings, then Advanced, and change "Whisper folder". Then restart Brian.
-
-- The model file goes directly in that folder.
-- `whisper-server.exe` can be in that folder or in a subfolder, such as `bin\Release`. Keep the other files from the zip next to it.
-- Unzip only one of the two versions.
-- A large model can be slow on a processor.
-
-### Step 3: optional extras
-
-| Name | What it is for | Size | Link | Where it goes |
-|---|---|---|---|---|
-| Silero VAD: `silero_vad.onnx` | Needed for hands-free listening | 2 MB | https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx | `D:\Brian\tools\silero-vad\` (fixed) |
-| ONNX Runtime: `onnxruntime-win-x64-1.32.0.zip` | Needed to run Silero VAD | 97 MB zip | https://github.com/microsoft/onnxruntime/releases | Copy `onnxruntime.dll` next to `brian.exe`, or to `D:\Brian\tools\onnxruntime\` |
-| Ollama | Runs the memory model below | 2.1 GB installer | https://ollama.com/download/windows | Default location |
-| embeddinggemma | Better memory search (without it, Brian matches by words) | 622 MB | https://ollama.com/library/embeddinggemma | Run `ollama pull embeddinggemma` |
-| Everything (portable zip) | Faster file search | 2 MB | https://www.voidtools.com/downloads/ | `everything.exe` in `D:\Brian\tools\everything\` (fixed) |
-| ES command line | Needed with Everything | under 1 MB | Same page | `es.exe` in the same folder |
-
-There is also an optional local AI model (`holo3.1-4b`) that looks at the screen on your own PC. It is off by default, needs several GB and a strong graphics card, and is not covered here.
-
-### If your PC has no D: drive
-
-- Typing commands and holding F9 work.
-- Whisper works if you put it elsewhere and change "Whisper folder".
-- **Hands-free listening will not work.** The Silero model path is fixed to D: and cannot be changed.
-- Everything file search is not used. Brian searches folders the slower way.
-- Brian's own web browser profile is also fixed to D:, so that browser may fail to start.
-
-## Set up
-
-1. Ask the owner to invite your GitHub account. Accept the invite (email, or https://github.com/shaik2501/Brian/invitations).
-
-2. Install Git, then Visual Studio Build Tools. In the Build Tools installer, tick **Desktop development with C++**. Keep the Windows SDK ticked.
-
-3. Install Rust from https://rustup.rs. Accept the defaults.
-
-4. Close PowerShell and open it again. Check that Rust works. Brian needs Rust 1.95 or newer.
-
-```powershell
-rustc --version
-```
-
-5. Go to the folder where you want Brian.
-
-```powershell
-cd $HOME
-```
-
-6. Download the code. GitHub may ask you to sign in.
-
-```powershell
-git clone https://github.com/shaik2501/Brian.git
-```
-
-7. Open the new folder.
-
-```powershell
-cd Brian
-```
-
-8. Build Brian. The first build takes a while. There is no ready-made program in the download.
-
-```powershell
-cargo build --release
-```
-
-9. Run Brian.
-
-```powershell
-.\target\release\brian.exe
-```
-
-10. Get your own free key. Open https://aistudio.google.com/apikey, sign in, and create an API key. You must be 18 or older.
-
-11. In Brian, open **Settings**, then **General**. Paste the key into "Gemini API key". Click **Test key**.
-
-12. Choose your **Microphone** on the same page.
-
-13. Click **Save**.
+If a speech program says Windows is missing a runtime, the setup offers Microsoft's installer (https://aka.ms/vs/17/release/vc_redist.x64.exe).
 
 ## How to use Brian
 
@@ -167,9 +92,11 @@ cargo build --release
 - The free Gemini tier has limits. Google applies them per project, not per key. See your real limits in Google AI Studio.
 - Hybrid mode is new and off by default.
 - Pause/play and screenshots of playing video have had little testing.
-- Some folders are fixed to D: (see above).
+- The app is not signed, so Windows may warn about it.
 
 ## Common problems
+
+**"Finish the setup first".** Complete the steps on the Home page.
 
 **"No Gemini API key".** Paste your key in Settings, General, and click Save.
 
@@ -177,13 +104,28 @@ cargo build --release
 
 **Speech is slow.** You may be running Whisper on the processor. Plug in your laptop and check your graphics card is on.
 
-**"I can't listen".** Read the rest of the message. Check the Whisper folder and model file, the Silero VAD file and ONNX Runtime.
+**"I can't listen".** Read the rest of the message. Open Settings, Advanced, "Show the welcome setup again" and check the Speech and Hands-free steps.
 
 **"Waiting for free-tier quota" or "quota exhausted".** You hit the free limit. Wait and try again later.
 
 **The build fails with a linker error.** Install Build Tools with "Desktop development with C++", then open a new PowerShell.
 
 ## For developers
+
+To build from source you need Git, Visual Studio Build Tools (with "Desktop development with C++" and the Windows SDK) and Rust 1.95 or newer from https://rustup.rs.
+
+```powershell
+git clone https://github.com/shaik2501/Brian.git
+cd Brian
+cargo build --release
+.\target\release\brian.exe
+```
+
+To make the release zip:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\package.ps1
+```
 
 Run the tests:
 
