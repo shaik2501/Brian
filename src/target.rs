@@ -82,7 +82,7 @@ impl Scene {
     pub fn monitor_of(&self, w: &Win) -> Option<usize> {
         self.monitor_at(((w.rect.0 + w.rect.2) / 2, (w.rect.1 + w.rect.3) / 2))
     }
-    fn top_at(&self, p: (i32, i32)) -> Option<&Win> {
+    pub fn top_at(&self, p: (i32, i32)) -> Option<&Win> {
         self.wins.iter().filter(|w| !w.minimized && inside(w.rect, p)).min_by_key(|w| w.z)
     }
     fn recent_real<'a>(&'a self, mon: Option<usize>) -> Option<&'a Win> {
@@ -1245,6 +1245,19 @@ pub fn hidden_behind_protected(scene: &Scene, id: isize) -> bool {
     protected(scene).iter().filter_map(|p| scene.find(*p)).any(|p| p.id != id && p.id == top.id && overlaps(p.rect, w.rect))
 }
 
+/// The user agreed to have `covered` covered: would giving `home` the focus back now put it on top of the working
+/// window? Only for that window, and only when it lies over the middle of the working one (another screen: never).
+pub fn holds_back(covered: isize, home: isize, home_rect: Rect, work_rect: Rect) -> bool {
+    let c = ((work_rect.0 + work_rect.2) / 2, (work_rect.1 + work_rect.3) / 2);
+    home != 0 && covered == home && c.0 >= home_rect.0 && c.0 < home_rect.2 && c.1 >= home_rect.1 && c.1 < home_rect.3
+}
+
+/// The working window is hidden behind `top`: does that need a (new) question? Not for a window the user's yes
+/// already included, unless it is playing sound (a film or music must be asked about).
+pub fn cover_needs_question(scene: &Scene, top: isize, agreed: &[isize]) -> bool {
+    !agreed.contains(&top) || scene.find(top).is_some_and(|w| is_playing(scene, w))
+}
+
 /// A window's size after moving between monitors of different scale, kept inside the work area.
 fn overlap_area(a: Rect, b: Rect) -> i64 {
     let w = (a.2.min(b.2) - a.0.max(b.0)).max(0) as i64;
@@ -2323,5 +2336,49 @@ mod screen_lock_tests {
         s.wins.remove(1);
         let p = plan_locked(&s, &PlanIn { cmd: "scroll down on the main screen".into(), ..Default::default() }, 1, "primary screen");
         assert!(p.desktop && p.chosen.is_none() && p.ops.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod agreed_cover_tests {
+    use super::*;
+
+    fn win(id: isize, exe: &str, rect: Rect) -> Win {
+        Win { id, title: exe.into(), exe: format!("C:\\Apps\\{exe}.exe"), rect, brian: false, overlay: false, shell: false, minimized: false, maximized: false, z: id as usize, last_used: 0 }
+    }
+    fn scene(mons: Vec<Rect>, wins: Vec<Win>, playing: &[&str]) -> Scene {
+        Scene { work: mons.clone(), scales: vec![100; mons.len()], mons, cursor: (900, 500), focus: Some(1), installed: vec![], playing: playing.iter().map(|s| s.to_string()).collect(), hosted: vec![], wins }
+    }
+
+    #[test]
+    fn one_screen_a_maximised_user_window_is_not_brought_back_over_the_work() {
+        let (user, work) = ((-8, -8, 1928, 1088), (100, 100, 1500, 900));
+        assert!(holds_back(1, 1, user, work), "agreed: it stays behind until the job ends");
+        assert!(!holds_back(0, 1, user, work), "no yes: the focus goes back as before");
+        assert!(!holds_back(1, 3, user, work), "the user moved to another window themself");
+        // a small user window beside the work covers nothing: it gets the focus back
+        assert!(!holds_back(1, 1, (1500, 0, 1920, 400), work));
+    }
+
+    #[test]
+    fn two_screens_the_focus_still_goes_back_when_the_work_is_on_the_other_one() {
+        let user = (-8, -8, 1928, 1088);
+        assert!(!holds_back(1, 1, user, (-2500, 100, -900, 900)));
+        assert!(holds_back(1, 1, user, (200, 100, 1600, 900)));
+    }
+
+    #[test]
+    fn the_yes_is_not_asked_for_twice_but_a_different_or_playing_window_is() {
+        let one = vec![(0, 0, 1920, 1080)];
+        let two = vec![(0, 0, 1920, 1080), (-2560, 0, 0, 1440)];
+        for mons in [one, two] {
+            let wins = || vec![win(1, "claude", (-8, -8, 1928, 1088)), win(2, "vlc", (0, 0, 1920, 1080))];
+            let quiet = scene(mons.clone(), wins(), &[]);
+            assert!(!cover_needs_question(&quiet, 1, &[1]));
+            assert!(cover_needs_question(&quiet, 2, &[1]), "a different window");
+            assert!(cover_needs_question(&quiet, 1, &[]));
+            let film = scene(mons, wins(), &["claude"]);
+            assert!(cover_needs_question(&film, 1, &[1]), "it started playing sound");
+        }
     }
 }

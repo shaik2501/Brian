@@ -327,6 +327,8 @@ struct BrianApp {
     confirm: Option<(u64, String, Option<String>)>,
     bypass_confirm: bool,
     busy: bool,
+    /// the "graphics card is off" line has been shown since Brian started
+    slow_said: bool,
     details: bool,
     // voice
     acked: bool,
@@ -489,6 +491,7 @@ impl BrianApp {
             quitting: false,
             restore: None,
             mic_open: recording,
+            slow_said: false,
             listening: None,
             listen_muted: Default::default(),
             tap: Default::default(),
@@ -1784,7 +1787,9 @@ impl BrianApp {
                 _ => None,
             }
         };
+        let slow_note = crate::stt::slow_note(&self.settings.read().unwrap());
         let mut v = MainView {
+            slow_note,
             face: Some(&tex),
             state: face,
             status: &status,
@@ -2236,6 +2241,13 @@ impl eframe::App for BrianApp {
 
         self.drain_events(now);
         let busy = self.agent.is_busy();
+        crate::stt::set_job(busy);
+        let slow = crate::stt::slow_note(&self.settings.read().unwrap());
+        if let Some(note) = slow.filter(|_| !self.slow_said && !busy && self.recorder.is_none() && self.confirm.is_none()) {
+            self.slow_said = true;
+            self.log_now(Kind::Info, note.to_string());
+            self.show_text(BoxKind::Say, note);
+        }
         if busy != self.busy {
             self.busy = busy;
             if let Some(h) = self.hotkeys.as_mut() {
@@ -2416,7 +2428,7 @@ pub fn ui_preview(dir: &str) -> anyhow::Result<()> {
             let img = r.render(w, h, ppp, |ui| {
                 egui::CentralPanel::default().frame(egui::Frame::new().fill(BG()).inner_margin(egui::Margin::same(MARGIN as i8))).show(ui, |ui| {
                     let confirm = if conf { Some(ConfirmInfo { id: 1, desc: perm_desc, remember: Some("send in Gmail"), hint: &hint }) } else { None };
-                    let mut v = MainView { face: Some(&tex), state: face, status, ptt: "F9", recording: rec, busy, bypass: false, hotkey_err: None, waiting_answer: conf, level: if rec { 0.22 } else { 0.0 }, say, confirm, rows: &rows, details: &mut details, input: &mut input, gear_rect: &mut gear, reduce_motion: false, saved: None, standby: false };
+                    let mut v = MainView { face: Some(&tex), state: face, status, ptt: "F9", slow_note: None, recording: rec, busy, bypass: false, hotkey_err: None, waiting_answer: conf, level: if rec { 0.22 } else { 0.0 }, say, confirm, rows: &rows, details: &mut details, input: &mut input, gear_rect: &mut gear, reduce_motion: false, saved: None, standby: false };
                     view::main_screen(ui, &mut v);
                 });
             });
@@ -2824,7 +2836,7 @@ fn preview_pages(dir: &str, outputs: &mut Vec<String>) -> anyhow::Result<()> {
                         let confirm = if mode == "perm" { Some(ConfirmInfo { id: 1, desc: perm_desc, remember: Some("send in Gmail"), hint: &hint }) } else { None };
                         let saved = if mode == "saved" { Some((1u64, "Moved 3 files to Documents")) } else { None };
                         let face = if busy { Face::Working } else { Face::Idle };
-                        let mut v = MainView { face: Some(&tex), state: face, status: if busy { "Looking at the screen" } else { "Idle" }, ptt: "F9", recording: false, busy, bypass: false, hotkey_err: None, waiting_answer: mode == "perm", level: 0.0, say: None, confirm, rows: &rows, details: &mut details, input: &mut input, gear_rect: &mut gear, reduce_motion: false, saved, standby: false };
+                        let mut v = MainView { face: Some(&tex), state: face, status: if busy { "Looking at the screen" } else { "Idle" }, ptt: "F9", slow_note: None, recording: false, busy, bypass: false, hotkey_err: None, waiting_answer: mode == "perm", level: 0.0, say: None, confirm, rows: &rows, details: &mut details, input: &mut input, gear_rect: &mut gear, reduce_motion: false, saved, standby: false };
                         view::main_screen(ui, &mut v);
                     }
                     Page::Activity => {

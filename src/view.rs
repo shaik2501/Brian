@@ -400,6 +400,8 @@ pub struct MainView<'a> {
     pub face: Option<&'a egui::TextureHandle>,
     pub state: Face,
     pub status: &'a str,
+    /// speech is slow right now (graphics card off), in one plain line
+    pub slow_note: Option<&'a str>,
     pub ptt: &'a str,
     pub recording: bool,
     pub busy: bool,
@@ -480,6 +482,13 @@ pub fn main_screen(ui: &mut Ui, v: &mut MainView) -> Vec<UiAct> {
     }
     if let Some(e) = v.hotkey_err {
         ui.label(RichText::new(e).color(WARNING()));
+    }
+    if let Some(note) = v.slow_note {
+        ui.horizontal_top(|ui| {
+            let (r, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+            icon(ui.painter(), Icon::Warn, r.center(), 8.0, WARNING());
+            ui.add(egui::Label::new(RichText::new(note).color(WARNING()).size(13.0)).wrap());
+        });
     }
     ui.add_space(S1);
 
