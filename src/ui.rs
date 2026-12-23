@@ -2379,6 +2379,8 @@ pub fn ui_preview(dir: &str) -> anyhow::Result<()> {
         }
         if st == "done" {
             v.push((RowKind::Done, "I opened Gmail and the latest email is from Sam about Friday's plan.\n4 steps in 6.2 s".to_string(), String::new()));
+            v.push((RowKind::Done, "Stopped by user.\n2 steps in 3.0 s".to_string(), String::new()));
+            v.push((RowKind::Error, "I could not reach Gemini.".to_string(), String::new()));
         }
         v
     };

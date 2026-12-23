@@ -67,6 +67,9 @@ pub mod pal {
     pub fn WARNING() -> Color32 { pick(c(0x94, 0x59, 0x0B), super::dark::WARNING) }
     pub fn ERROR() -> Color32 { pick(c(0xB3, 0x41, 0x2F), super::dark::ERROR) }
     pub fn SHADOW() -> Color32 { pick(Color32::from_rgba_premultiplied(0, 0, 0, 0x16), super::dark::SHADOW) }
+    /// the finished-task card: a pale green surface (dark green in the dark theme)
+    pub fn DONE_BG() -> Color32 { pick(c(0xEE, 0xF6, 0xF0), c(0x1F, 0x2E, 0x27)) }
+    pub fn DONE_BORDER() -> Color32 { pick(c(0xC9, 0xE0, 0xD1), c(0x2F, 0x4A, 0x3C)) }
     /// A quiet tint for the current sidebar item and hover rows.
     pub fn TINT() -> Color32 { pick(c(0xE3, 0xEA, 0xF4), c(0x24, 0x2E, 0x42)) }
     /// A deeper panel for hover on the sidebar.
@@ -618,7 +621,7 @@ fn row(ui: &mut Ui, r: &ViewRow, details: bool) {
     };
     let _ = label;
     if r.kind == RowKind::Done {
-        card(Color32::from_rgb(0x1F, 0x2E, 0x27), Stroke::new(1.0, Color32::from_rgb(0x2F, 0x4A, 0x3C))).show(ui, |ui| {
+        card(DONE_BG(), Stroke::new(1.0, DONE_BORDER())).show(ui, |ui| {
             ui.set_width(ui.available_width());
             let mut lines = r.text.lines();
             ui.horizontal_top(|ui| {
@@ -1542,6 +1545,19 @@ mod tests {
     fn ratio(a: Color32, b: Color32) -> f32 {
         let (x, y) = (lum(a), lum(b));
         (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+
+    #[test]
+    fn the_finished_card_is_readable_in_both_themes() {
+        for light in [true, false] {
+            pal::set_light(light);
+            // what is written on it: the summary, the details under it, the tick
+            for (fg, least) in [(TEXT(), 7.0), (MUTED(), 4.5), (SUCCESS(), 4.5)] {
+                assert!(ratio(fg, DONE_BG()) >= least, "light={light} {fg:?} = {}", ratio(fg, DONE_BG()));
+            }
+            assert_eq!(lum(DONE_BG()) > 0.5, light, "a light surface in the light theme");
+        }
+        pal::set_light(true);
     }
 
     #[test]
