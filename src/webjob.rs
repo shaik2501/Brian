@@ -40,11 +40,6 @@ pub fn typed_address(text: &str) -> Option<String> {
     (ok && web_url(&full)).then_some(full)
 }
 
-/// A window Brian opened that the job left behind, still blank: it may be closed. Never one the job ended in.
-pub fn leftover_blank(own: isize, ended_in: isize, title: &str) -> bool {
-    own != 0 && own != ended_in && title.trim().to_lowercase().starts_with("about:blank")
-}
-
 /// The page area of a browser window: without the tab strip, the address bar and the site's own top bar.
 pub fn content_region(r: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
     let (w, h) = (r.2 - r.0, r.3 - r.1);
@@ -141,10 +136,6 @@ mod tests {
         assert!(!nav_in_place(true, 7, 7, "YouTube - Google Chrome"), "a page is kept");
         assert!(!nav_in_place(true, 7, 9, "about:blank - Google Chrome"), "not a window that was there before");
         assert!(!nav_in_place(false, 7, 7, "about:blank - Google Chrome"));
-        assert!(leftover_blank(7, 9, "about:blank - Google Chrome"));
-        assert!(!leftover_blank(7, 7, "about:blank - Google Chrome"), "the job ended in it");
-        assert!(!leftover_blank(7, 9, "YouTube - Google Chrome"));
-        assert!(!leftover_blank(0, 9, "about:blank - Google Chrome"));
     }
 
     /// A dark page: background, then blocks of one shade over part of it.

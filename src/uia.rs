@@ -203,6 +203,24 @@ fn inside_document(a: &IUIAutomation, el: &IUIAutomationElement) -> bool {
     }
 }
 
+/// Tabs in a browser window's tab strip. None: the strip cannot be read.
+pub fn tab_count(hwnd: HWND) -> Option<usize> {
+    let a = auto().ok()?;
+    let n = tabs_in(&a, hwnd).ok()?.iter().filter(|t| !inside_document(&a, t)).count();
+    (n > 0).then_some(n)
+}
+
+/// What a browser window's address bar holds, where it can be read.
+pub fn address_of(hwnd: HWND) -> Option<String> {
+    let a = auto().ok()?;
+    unsafe {
+        let root = a.ElementFromHandle(hwnd).ok()?;
+        let cond = a.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_EditControlTypeId.0)).ok()?;
+        let arr = root.FindAll(TreeScope_Descendants, &cond).ok()?;
+        (0..arr.Length().ok()?).filter_map(|i| arr.GetElement(i).ok()).find(|e| name_of(e).to_lowercase().contains("address") && !inside_document(&a, e)).and_then(|e| value_of(&e))
+    }
+}
+
 /// Centre of the tab select_tab would choose (screen px), without selecting it.
 pub fn tab_center(title_contains: &str) -> Option<(i32, i32)> {
     let s = select_impl(title_contains, true, false).ok()?;
