@@ -1,6 +1,7 @@
 //! A whole form from one reply (hybrid only): the model names the fields and texts at once; Brian clicks and types
 //! them one after another through the usual checks, and stops at the first thing that is not as expected.
 //! Enter, Send and every other pressing is never part of it.
+use crate::screen::{fine_changed, Fine};
 use serde_json::{json, Value};
 
 #[derive(Debug, PartialEq)]
@@ -20,7 +21,7 @@ pub fn declaration() -> Value {
             "replace": {"type": "BOOLEAN", "description": "true: replace what the field holds"}}}}}}})
 }
 
-pub const PROMPT: &str = "\nFORMS: to fill two or more fields that are in the Elements list, call fill_form once with all of them instead of one click and one type per reply. Do not spend a reply only on a plan or on looking: act in it.";
+pub const PROMPT: &str = "\nFORMS: to fill two or more fields that are in the Elements list, call fill_form once with all of them instead of one click and one type per reply. Do not spend a reply only on a plan or on looking: act in it. Do not call wait: Brian already waits until the screen is still.";
 
 pub fn parse(args: &Value) -> Result<Vec<Field>, String> {
     let list = args["fields"].as_array().filter(|l| !l.is_empty() && l.len() <= 12).ok_or("fill_form needs 1 to 12 fields")?;
@@ -51,6 +52,120 @@ pub fn surprise(before: &[Seen], now: &[Seen]) -> Option<String> {
 pub fn took(value: Option<&str>, text: &str) -> bool {
     let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
     value.is_some_and(|v| norm(v).contains(&norm(text)))
+}
+
+/// What the bundle needs to see of the desktop. Clicks and typing are not here: they are handed back as calls, so
+/// that they go through the job loop's checks like any call of the model.
+pub trait Desk {
+    /// the listed elements now; None when they cannot be read
+    fn look(&mut self) -> Option<Vec<Seen>>;
+    /// The field as it is now: still a text field, enabled, not a password, nothing on top. Ok: its name.
+    fn ready(&mut self, id: i64) -> Result<String, String>;
+    fn settle(&mut self);
+    fn value(&mut self, id: i64) -> Option<String>;
+    /// the pixels inside the field
+    fn picture(&mut self, id: i64) -> Option<Fine>;
+    /// the keyboard focus is in this field
+    fn focused(&mut self, id: i64) -> bool;
+}
+
+#[derive(Debug)]
+pub enum Do {
+    Call(&'static str, Value),
+    Finished { filled: usize, stop: Option<String> },
+}
+
+#[derive(Clone, Copy)]
+enum Phase {
+    Start,
+    Click,
+    Type,
+    Check,
+}
+
+/// The form being filled. Each field is clicked once and typed once; nothing is ever typed a second time.
+pub struct Bundle {
+    fields: Vec<Field>,
+    k: usize,
+    phase: Phase,
+    name: String,
+    before: Vec<Seen>,
+    pre: Option<Fine>,
+}
+
+impl Bundle {
+    pub fn new(fields: Vec<Field>) -> Bundle {
+        Bundle { fields, k: 0, phase: Phase::Start, name: String::new(), before: Vec::new(), pre: None }
+    }
+
+    fn stop(&self, why: String) -> Do {
+        Do::Finished { filled: self.k, stop: Some(why) }
+    }
+
+    /// The next call, or the end. `failed`: why the call just made did not go through.
+    pub fn next(&mut self, d: &mut dyn Desk, failed: Option<String>) -> Do {
+        if let Some(why) = failed {
+            return self.stop(format!("the field '{}' could not be filled: {why}", self.name));
+        }
+        loop {
+            match self.phase {
+                Phase::Start => {
+                    let Some(b) = d.look() else { return self.stop("the screen could not be checked".into()) };
+                    self.before = b;
+                    self.phase = Phase::Click;
+                }
+                Phase::Click => {
+                    let Some(id) = self.fields.get(self.k).map(|f| f.id) else { return Do::Finished { filled: self.k, stop: None } };
+                    match d.ready(id) {
+                        Ok(n) => self.name = n,
+                        Err(why) => return self.stop(why),
+                    }
+                    self.phase = Phase::Type;
+                    return Do::Call("click_element", json!({"id": id}));
+                }
+                Phase::Type => {
+                    let (id, text, replace) = (self.fields[self.k].id, self.fields[self.k].text.clone(), self.fields[self.k].replace);
+                    d.settle();
+                    // a pop-up that came up, or a field that moved, since the click
+                    match d.look() {
+                        Some(now) => {
+                            if let Some(why) = surprise(&self.before, &now).filter(|w| w.contains("dialog")) {
+                                return self.stop(why);
+                            }
+                        }
+                        None => return self.stop("the screen could not be checked".into()),
+                    }
+                    if let Err(why) = d.ready(id) {
+                        return self.stop(why);
+                    }
+                    self.pre = d.picture(id);
+                    self.phase = Phase::Check;
+                    return Do::Call("type_text", json!({"text": text, "replace": replace}));
+                }
+                Phase::Check => {
+                    d.settle();
+                    let (id, text) = (self.fields[self.k].id, self.fields[self.k].text.clone());
+                    match d.value(id).filter(|v| !v.trim().is_empty()) {
+                        Some(v) if took(Some(&v), &text) => {}
+                        Some(_) => return self.stop(format!("the field '{}' holds something else than what was typed; look at it", self.name)),
+                        // a field that does not say what it holds: its picture changed and it has the keyboard
+                        None => {
+                            let changed = matches!((&self.pre, &d.picture(id)), (Some(a), Some(b)) if fine_changed(a, b));
+                            if !(changed && d.focused(id)) {
+                                return self.stop(format!("it cannot be confirmed that '{}' took the text. It was typed once: do not type it again without looking", self.name));
+                            }
+                        }
+                    }
+                    self.k += 1;
+                    let Some(now) = d.look() else { return self.stop("the screen could not be checked".into()) };
+                    if let Some(why) = surprise(&self.before, &now) {
+                        return self.stop(why);
+                    }
+                    self.phase = Phase::Click;
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -5,6 +5,8 @@ mod watch;
 mod screenmap;
 mod mapcmd;
 mod formfill;
+#[cfg(test)]
+mod simdesk;
 mod blocking;
 mod files;
 mod routines;

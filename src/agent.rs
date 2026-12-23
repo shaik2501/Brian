@@ -695,6 +695,17 @@ fn foreground() -> isize {
 /// How long only video and spinners may move before the page counts as usable.
 const WATCH_QUIET: Duration = Duration::from_millis(200);
 
+/// How long an emptied page must stay as it is before it counts as the page.
+const BLANK_QUIET: Duration = Duration::from_millis(900);
+
+/// Nine tenths of the screen's thumbnail are one shade.
+fn nearly_blank(thumb: &[u8]) -> bool {
+    let mut v = thumb.to_vec();
+    v.sort_unstable();
+    let Some(mid) = v.get(v.len() / 2).copied() else { return false };
+    thumb.iter().filter(|p| p.abs_diff(mid) <= 6).count() * 10 >= thumb.len() * 9
+}
+
 /// What the watcher's figures say. Some(true): go on. Some(false): it saw nothing, decide as without it.
 fn settled(changed_share: f32, still: bool, window_changed: bool, waited_ms: u64, quiet_ms: u64, cap_ms: u64) -> Option<bool> {
     let changed = changed_share > 0.005 || window_changed;
@@ -716,8 +727,10 @@ fn settle(sh: &Shared, sel: screen::Sel, base: Option<Vec<u8>>, fg0: isize, quie
         let area = (mon.2 - mon.0).max(0) as u64 * (mon.3 - mon.1).max(0) as u64;
         while !stopped(sh) {
             std::thread::sleep(Duration::from_millis(20));
-            let Some((share, still)) = crate::watch::with_log(|l| (l.changed_share(mark, area), l.still(Instant::now(), WATCH_QUIET))) else { break };
-            match settled(share, still, foreground() != fg0, t0.elapsed().as_millis() as u64, quiet_ms, cap_ms) {
+            let Some((share, still, long_still)) = crate::watch::with_log(|l| (l.changed_share(mark, area), l.still(Instant::now(), WATCH_QUIET), l.still(Instant::now(), BLANK_QUIET))) else { break };
+            // most of the screen changed and is now nearly one colour: the old page is gone, the new one not drawn
+            let blank = still && !long_still && share > 0.25 && screen::thumb(sel).is_ok_and(|t| nearly_blank(&t));
+            match settled(share, still && !blank, foreground() != fg0, t0.elapsed().as_millis() as u64, quiet_ms, cap_ms) {
                 Some(true) => return (t0.elapsed().as_millis(), screen::thumb(sel).ok()),
                 Some(false) => break,
                 None => {}
@@ -797,6 +810,14 @@ pub fn system_text() -> String {
         s.push_str(crate::formfill::PROMPT);
     }
     s
+}
+
+const IDLE_NOTE: &str = "Your last reply did nothing on screen. This reply must act; send any plan, progress or note together with the action. Brian already waits until the screen is still.";
+
+/// A reply of only a plan, a note or a wait.
+fn idle_reply(parts: &[Value]) -> bool {
+    let names: Vec<&str> = parts.iter().filter_map(|p| p["functionCall"]["name"].as_str()).collect();
+    !names.is_empty() && names.iter().all(|n| matches!(*n, "plan" | "remember" | "wait"))
 }
 
 /// With "Watch the screen" on, the backup model is asked sooner, while it has requests to spare.
@@ -3084,6 +3105,46 @@ mod hybrid_tests {
     }
 
     #[test]
+    fn a_reply_of_only_a_plan_or_a_wait_is_told_to_act() {
+        let call = |n: &str| json!({"functionCall": {"name": n, "args": {}}});
+        assert!(idle_reply(&[call("plan")]) && idle_reply(&[call("wait")]) && idle_reply(&[call("plan"), call("remember")]));
+        assert!(!idle_reply(&[call("plan"), call("click_element")]) && !idle_reply(&[call("done")]) && !idle_reply(&[]) && !idle_reply(&[json!({"text": "hm"})]));
+    }
+
+    /// A slow page: the old one is wiped to a plain colour, stays still for half a second, then draws.
+    #[test]
+    fn an_emptied_page_that_is_still_for_a_moment_is_not_acted_on() {
+        let empty: Vec<u8> = (0..2304).map(|i| if i < 128 { (i % 200) as u8 } else { 255 }).collect();
+        let drawn: Vec<u8> = (0..2304).map(|i| if i % 3 == 0 { 40 } else { 255 }).collect();
+        assert!(nearly_blank(&empty) && !nearly_blank(&drawn));
+        let mut log = crate::watch::Log::default();
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        log.push((0, 0, 1920, 1080), t);
+        let decide = |log: &crate::watch::Log, at: u64, thumb: &[u8]| {
+            let now = t + ms(at);
+            let (share, still) = (log.changed_share(0, 1920 * 1080), log.still(now, WATCH_QUIET));
+            let blank = still && !log.still(now, BLANK_QUIET) && share > 0.25 && nearly_blank(thumb);
+            settled(share, still && !blank, false, at, 250, 2500)
+        };
+        assert_eq!(decide(&log, 300, &empty), None, "still, but empty");
+        assert_eq!(decide(&log, 700, &empty), None);
+        log.push((0, 100, 1920, 1080), t + ms(750));
+        assert_eq!(decide(&log, 800, &drawn), None, "drawing");
+        assert_eq!(decide(&log, 1000, &drawn), Some(true));
+        // a page that really is empty is not waited on for ever
+        assert_eq!(decide(&log, 1700, &empty), Some(true));
+    }
+
+    #[test]
+    fn with_the_setting_off_nothing_is_added_to_the_request() {
+        crate::watch::set_enabled(false);
+        assert!(!system_text().contains(crate::formfill::PROMPT));
+        let body = serde_json::to_string(&build_body(&Settings::default(), &[], false, "low")).unwrap();
+        assert!(!body.contains(crate::formfill::TOOL));
+    }
+
+    #[test]
     fn the_watcher_ends_the_wait_only_on_a_change_that_settled() {
         assert_eq!(settled(0.3, true, false, 220, 250, 2500), Some(true));
         assert_eq!(settled(0.3, false, false, 900, 250, 2500), None, "still drawing");
@@ -4981,59 +5042,26 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                     match crate::formfill::parse(args) {
                         Err(e) => stop = Some(e),
                         Ok(fields) => {
-                            let hw = windows::Win32::Foundation::HWND(tgt.hwnd as *mut _);
-                            let area = (frame.screen_x, frame.screen_y, frame.screen_w, frame.screen_h);
-                            let look = || -> Option<Vec<crate::formfill::Seen>> {
-                                let v = uia::collect_in(hw, area, crate::screenmap::FULL, ELEMENT_BUDGET).ok()?;
-                                Some(v.iter().map(|e| (e.ctype.to_string(), e.name.clone(), e.dialog)).collect())
-                            };
-                            let before = look();
-                            for f in &fields {
-                                let Some(i) = elems.iter().position(|e| e.id as i64 == f.id && matches!(e.ctype, "Edit" | "ComboBox") && !e.synthetic) else {
-                                    stop = Some(format!("element {} is not a text field in the list", f.id));
-                                    break;
-                                };
-                                // the field as it is now: earlier typing may have moved it
-                                let el = elems[i].el.clone();
-                                let secret = unsafe { el.CurrentIsPassword() }.map_or(true, |b| b.as_bool());
-                                let enabled = unsafe { el.CurrentIsEnabled() }.is_ok_and(|b| b.as_bool());
-                                let (Some((x, y)), Some(r), false, true) = (uia::element_center(&el), uia::element_rect(&el), secret, enabled) else {
-                                    stop = Some(format!("the field '{}' is gone, disabled or a password field", elems[i].name));
-                                    break;
-                                };
-                                elems[i].cx = x;
-                                elems[i].cy = y;
-                                elems[i].rect = r;
-                                if tgt.hwnd == 0 || apps::root_at_point(x, y) != tgt.hwnd {
-                                    stop = Some(format!("something is on top of the field '{}'", elems[i].name));
-                                    break;
-                                }
-                                let field_name = elems[i].name.clone();
-                                for (sub, a) in [("click_element", json!({"id": f.id})), ("type_text", json!({"text": f.text, "replace": f.replace}))] {
-                                    for _ in 0..1 {
-                                        handle_call!(sub, &a);
-                                    }
-                                    if step_problem || abort_rest {
+                            let mut bundle = crate::formfill::Bundle::new(fields);
+                            let mut failed: Option<String> = None;
+                            loop {
+                                let mut desk = RealForm { sh, elems: &mut elems, hwnd: tgt.hwnd, area: (frame.screen_x, frame.screen_y, frame.screen_w, frame.screen_h), sel, thumb: prev_thumb.clone(), fg0, quiet_ms: s.settle_ms, cap_ms: s.max_settle_ms.max(s.settle_ms), waited: 0 };
+                                let next = bundle.next(&mut desk, failed.take());
+                                settle_total += desk.waited;
+                                match next {
+                                    crate::formfill::Do::Finished { filled: n, stop: why } => {
+                                        filled = n;
+                                        stop = why;
                                         break;
                                     }
-                                }
-                                if step_problem || abort_rest {
-                                    stop = Some(format!("the field '{field_name}' could not be filled: {}", responses.last().map_or(String::new(), |r| r.to_string().chars().take(300).collect())));
-                                    break;
-                                }
-                                filled += 1;
-                                let (sm, _) = settle(sh, sel, prev_thumb.clone(), fg0, s.settle_ms, s.max_settle_ms.max(s.settle_ms));
-                                settle_total += sm;
-                                if !crate::formfill::took(uia::value_of(&el).as_deref(), &f.text) {
-                                    stop = Some(format!("the field '{field_name}' does not read back as typed; check it"));
-                                    break;
-                                }
-                                match (&before, look()) {
-                                    (Some(b), Some(now)) => stop = crate::formfill::surprise(b, &now),
-                                    _ => stop = Some("the screen could not be checked".to_string()),
-                                }
-                                if stop.is_some() {
-                                    break;
+                                    crate::formfill::Do::Call(sub, a) => {
+                                        for _ in 0..1 {
+                                            handle_call!(sub, &a);
+                                        }
+                                        if step_problem || abort_rest {
+                                            failed = Some(responses.last().map_or(String::new(), |r| r.to_string().chars().take(300).collect()));
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -5265,6 +5293,9 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
             }
         }
 
+        if s.hybrid && idle_reply(&all_parts) {
+            sess.advise(IDLE_NOTE.to_string());
+        }
         if let Some(summary) = finished {
             em.send(AgentEvent::Done { summary, steps, total_ms: t0.elapsed().as_millis() });
             return Ok(());
@@ -5352,6 +5383,87 @@ fn ready_picture(s: &Settings, sel: screen::Sel, tgt: &TargetCtx) -> Option<scre
     crate::screenmap::picture(hwnd, mon, s.screenshot_max_width, s.jpeg_quality)
 }
 
+struct RealSpot<'a> {
+    full: &'a [uia::Elem],
+    hwnd: isize,
+}
+
+impl crate::mapcmd::Spot for RealSpot<'_> {
+    fn point(&mut self, i: usize) -> Option<(i32, i32, bool)> {
+        let e = self.full.get(i).filter(|e| !e.synthetic)?;
+        let (x, y) = uia::element_center(&e.el)?;
+        Some((x, y, unsafe { e.el.CurrentIsEnabled() }.is_ok_and(|b| b.as_bool())))
+    }
+    fn under(&mut self, x: i32, y: i32) -> Option<String> {
+        uia::probe_clickable(x, y).map(|p| p.1)
+    }
+    fn allowed(&mut self, x: i32, y: i32) -> bool {
+        crate::screenlock::allows_point(x, y) && apps::root_at_point(x, y) == self.hwnd
+    }
+}
+
+/// What the form bundle sees, on the real desktop.
+struct RealForm<'a> {
+    sh: &'a Shared,
+    elems: &'a mut Vec<uia::Elem>,
+    hwnd: isize,
+    area: (i32, i32, u32, u32),
+    sel: screen::Sel,
+    thumb: Option<Vec<u8>>,
+    fg0: isize,
+    quiet_ms: u64,
+    cap_ms: u64,
+    waited: u128,
+}
+
+impl RealForm<'_> {
+    fn elem(&self, id: i64) -> Option<usize> {
+        self.elems.iter().position(|e| e.id as i64 == id && matches!(e.ctype, "Edit" | "ComboBox") && !e.synthetic)
+    }
+}
+
+impl crate::formfill::Desk for RealForm<'_> {
+    fn look(&mut self) -> Option<Vec<crate::formfill::Seen>> {
+        let hw = windows::Win32::Foundation::HWND(self.hwnd as *mut _);
+        let v = uia::collect_in(hw, self.area, crate::screenmap::FULL, ELEMENT_BUDGET).ok()?;
+        Some(v.iter().map(|e| (e.ctype.to_string(), e.name.clone(), e.dialog)).collect())
+    }
+    fn ready(&mut self, id: i64) -> Result<String, String> {
+        let i = self.elem(id).ok_or_else(|| format!("element {id} is not a text field in the list"))?;
+        // the field as it is now: earlier typing may have moved it
+        let el = self.elems[i].el.clone();
+        let secret = unsafe { el.CurrentIsPassword() }.map_or(true, |b| b.as_bool());
+        let enabled = unsafe { el.CurrentIsEnabled() }.is_ok_and(|b| b.as_bool());
+        let name = self.elems[i].name.clone();
+        let (Some((x, y)), Some(r), false, true) = (uia::element_center(&el), uia::element_rect(&el), secret, enabled) else {
+            return Err(format!("the field '{name}' is gone, disabled or a password field"));
+        };
+        (self.elems[i].cx, self.elems[i].cy, self.elems[i].rect) = (x, y, r);
+        if self.hwnd == 0 || apps::root_at_point(x, y) != self.hwnd {
+            return Err(format!("something is on top of the field '{name}'"));
+        }
+        Ok(name)
+    }
+    fn settle(&mut self) {
+        let (ms, _) = settle(self.sh, self.sel, self.thumb.clone(), self.fg0, self.quiet_ms, self.cap_ms);
+        self.waited += ms;
+    }
+    fn value(&mut self, id: i64) -> Option<String> {
+        uia::value_of(&self.elems[self.elem(id)?].el)
+    }
+    fn picture(&mut self, id: i64) -> Option<screen::Fine> {
+        screen::fine(self.sel, Some(self.elems[self.elem(id)?].rect)).ok()
+    }
+    fn focused(&mut self, id: i64) -> bool {
+        let Some(i) = self.elem(id) else { return false };
+        if unsafe { self.elems[i].el.CurrentHasKeyboardFocus() }.is_ok_and(|b| b.as_bool()) {
+            return true;
+        }
+        // the focus went back to the user's window after typing: the field Brian remembers having typed into
+        winlist::root(apps::fg().0 as isize) != self.hwnd && LAST_EDIT.lock().unwrap().as_ref().is_some_and(|SendEl(n, _)| *n == self.elems[i].name)
+    }
+}
+
 /// The calls for a command that plainly names one thing in the window, or None (the model decides then).
 fn plan_from_map(s: &Settings, sh: &Shared, em: &Emitter, cmd: &str, frame: &screen::Frame, tgt: &TargetCtx) -> Option<Vec<(String, Value)>> {
     if !s.hybrid || tgt.hwnd == 0 {
@@ -5370,14 +5482,8 @@ fn plan_from_map(s: &Settings, sh: &Shared, em: &Emitter, cmd: &str, frame: &scr
         return None;
     }
     let items: Vec<crate::mapcmd::Item> = full.iter().map(|e| crate::mapcmd::Item { ctype: e.ctype, name: &e.name, dialog: e.dialog }).collect();
-    let e = &full[crate::mapcmd::find(&want, &items)?];
-    // enabled, on the allowed screen, and really the thing under that point in the working window
-    let (x, y) = uia::element_center(&e.el)?;
-    let enabled = unsafe { e.el.CurrentIsEnabled() }.is_ok_and(|b| b.as_bool());
-    let under = uia::probe_clickable(x, y)?;
-    if !enabled || e.synthetic || !crate::screenlock::allows_point(x, y) || apps::root_at_point(x, y) != tgt.hwnd || under.1.trim() != e.name.trim() {
-        return None;
-    }
+    let (i, x, y) = crate::mapcmd::pick(&want, &items, &mut RealSpot { full: &full, hwnd: tgt.hwnd })?;
+    let e = &full[i];
     let (nx, ny) = norm_xy(frame, x, y);
     em.log(format!("From the screen map, no model reply: {} '{}'", e.ctype, e.name));
     Some(map_calls(&want, &e.name, nx, ny))

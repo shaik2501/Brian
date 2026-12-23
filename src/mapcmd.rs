@@ -119,6 +119,24 @@ pub fn find(want: &Want, items: &[Item]) -> Option<usize> {
     }
 }
 
+/// What is known about a chosen control at this moment.
+pub trait Spot {
+    /// its middle now and whether it is enabled; None: it is gone
+    fn point(&mut self, i: usize) -> Option<(i32, i32, bool)>;
+    /// the name of the control really under a point
+    fn under(&mut self, x: i32, y: i32) -> Option<String>;
+    /// the point is in the working window and on an allowed screen
+    fn allowed(&mut self, x: i32, y: i32) -> bool;
+}
+
+/// The control to press and where, only when it is there, enabled and really the thing under that point.
+pub fn pick(want: &Want, items: &[Item], spot: &mut dyn Spot) -> Option<(usize, i32, i32)> {
+    let i = find(want, items)?;
+    let (x, y, enabled) = spot.point(i)?;
+    let under = spot.under(x, y)?;
+    (enabled && spot.allowed(x, y) && under.trim() == items[i].name.trim()).then_some((i, x, y))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
