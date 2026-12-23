@@ -1305,6 +1305,9 @@ fn decide_target(s: &Settings, sh: &Shared, em: &Emitter, cmd: &str) -> Result<T
         no_late: inp.forced.is_some(),
         ..Default::default()
     };
+    if plan.desktop {
+        c.browser_note.push_str("\n(No window is open. Open the app or website this command needs first.)");
+    }
     // window changes happen only in a typing gap, then the focus goes back to the user's window
     if !plan.ops.is_empty() {
         wait_for_gap(sh, em);
@@ -1329,7 +1332,7 @@ fn decide_target(s: &Settings, sh: &Shared, em: &Emitter, cmd: &str) -> Result<T
         sh.last_target.store(id, Ordering::SeqCst);
     }
     // the screenshot, element list and Foreground line follow the working window's screen
-    let mon_idx = c.sep_mon.or_else(|| chosen.and_then(|id| scene.find(id)).and_then(|w| scene.monitor_of(w)));
+    let mon_idx = c.sep_mon.or_else(|| chosen.and_then(|id| scene.find(id)).and_then(|w| scene.monitor_of(w))).or_else(|| scene.monitor_at(scene.cursor).filter(|_| plan.desktop));
     if let Some(m) = mon_idx {
         *sh.cur_mon.lock().unwrap() = Some(m);
         sh.pin.store(apps::fg().0 as isize, Ordering::SeqCst);

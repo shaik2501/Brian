@@ -422,6 +422,137 @@ fn match_app<'a>(want: &str, apps: &'a [(String, String)]) -> Option<(&'a (Strin
     None
 }
 
+// ---- one matcher for a spoken app name: "is it known", "which window is it" and "launch it" ----
+
+/// A spoken or installed name with case, spaces, hyphens and punctuation removed.
+pub fn norm(s: &str) -> String {
+    s.to_lowercase().trim_end_matches(".exe").chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
+/// The app's name without the words said around it.
+pub fn clean_app_name(s: &str) -> String {
+    let mut n = format!(" {} ", s.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" "));
+    for f in ["in my laptop", "on my laptop", "in my computer", "on my computer", "in my pc", "on my pc", "for me", "please"] {
+        n = n.replace(&format!(" {f} "), " ");
+    }
+    let mut w: Vec<&str> = n.split_whitespace().map(|w| w.trim_matches(|c: char| c == ',' || c == '.' || c == '?' || c == '!')).filter(|w| !w.is_empty()).collect();
+    if w.first() == Some(&"the") {
+        w.remove(0);
+    }
+    while w.len() > 1 && matches!(w.last(), Some(&("app" | "application" | "program"))) {
+        w.pop();
+    }
+    w.join(" ")
+}
+
+fn edits(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.chars().enumerate() {
+        let mut diag = row[0];
+        row[0] = i + 1;
+        for (j, y) in b.iter().enumerate() {
+            let next = (diag + usize::from(x != *y)).min(row[j] + 1).min(row[j + 1] + 1);
+            diag = row[j + 1];
+            row[j + 1] = next;
+        }
+    }
+    row[b.len()]
+}
+
+/// The names that fit best: exact, else those starting with the whole spoken name, else the closest spelling
+/// (1 edit for 5 to 8 letters, 2 for longer names). Several different names = the user has to say which.
+pub fn match_names(want: &str, names: &[&str]) -> Vec<usize> {
+    let w = norm(&clean_app_name(want));
+    if w.is_empty() {
+        return Vec::new();
+    }
+    let n: Vec<String> = names.iter().map(|x| norm(x)).collect();
+    let pick = |f: &dyn Fn(&str) -> bool| -> Vec<usize> { (0..n.len()).filter(|i| f(&n[*i])).collect() };
+    let exact = pick(&|x| x == w);
+    if !exact.is_empty() {
+        return exact;
+    }
+    let len = w.chars().count();
+    let start = pick(&|x| len >= 4 && x.starts_with(&w));
+    if !start.is_empty() {
+        return start;
+    }
+    let max = match len {
+        0..=4 => return Vec::new(),
+        5..=8 => 1,
+        _ => 2,
+    };
+    let best = n.iter().map(|x| edits(&w, x)).min().unwrap_or(usize::MAX);
+    if best > max { Vec::new() } else { pick(&|x| edits(&w, x) == best) }
+}
+
+/// The different app names among the matches (copies of one name count once).
+pub fn distinct(names: &[&str], hits: &[usize]) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    for i in hits {
+        if !v.iter().any(|x| norm(x) == norm(names[*i])) {
+            v.push(names[*i].to_string());
+        }
+    }
+    v
+}
+
+/// The installed Start apps that fit, the list read again when nothing does.
+fn installed_matches(want: &str) -> (Vec<(String, String)>, Vec<usize>) {
+    let mut apps = start_apps(false);
+    let find = |a: &[(String, String)]| match_names(want, &a.iter().map(|x| x.0.as_str()).collect::<Vec<_>>());
+    let mut hits = find(&apps);
+    if hits.is_empty() {
+        apps = start_apps(true);
+        hits = find(&apps);
+    }
+    (apps, hits)
+}
+
+/// Of several entries with one name: the one already running, else the program updated or used most recently.
+fn choose_copy(ids: &[&str]) -> usize {
+    use std::os::windows::process::CommandExt;
+    let script = "(New-Object -ComObject Shell.Application).NameSpace('shell:AppsFolder').Items() | ForEach-Object { $_.Path + \"`t\" + $_.ExtendedProperty('System.Link.TargetParsingPath') }";
+    let out = std::process::Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", script]).creation_flags(0x0800_0000).output();
+    let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let targets: Vec<String> = ids.iter().map(|id| text.lines().filter_map(|l| l.split_once('\t')).find(|(i, _)| i.trim() == *id).map(|(_, t)| t.trim().to_lowercase()).unwrap_or_default()).collect();
+    let running: Vec<String> = windows_list().into_iter().map(|(h, _)| exe_of(h).to_lowercase()).collect();
+    if let Some(i) = targets.iter().position(|t| !t.is_empty() && running.contains(t)) {
+        return i;
+    }
+    let time = |t: &String| std::fs::metadata(t).and_then(|m| Ok(m.accessed().ok().max(m.modified().ok()))).ok();
+    (0..ids.len()).max_by_key(|i| (time(&targets[*i]), std::cmp::Reverse(*i))).unwrap_or(0)
+}
+
+/// What a spoken name resolves to on this PC, without opening it (test report).
+#[cfg(test)]
+pub fn resolve_for_report(want: &str) -> Vec<String> {
+    let (apps, hits) = installed_matches(want);
+    let ids: Vec<&str> = hits.iter().map(|i| apps[*i].1.as_str()).collect();
+    let chosen = if ids.len() > 1 { choose_copy(&ids) } else { 0 };
+    hits.get(chosen).map(|i| format!("{} [{}] of {}", apps[*i].0, apps[*i].1, hits.len())).into_iter().collect()
+}
+
+/// Open the installed app the spoken name means; Ok(None) when nothing installed fits.
+fn launch_installed(want: &str) -> Result<Option<String>> {
+    let (apps, hits) = installed_matches(want);
+    let names: Vec<&str> = apps.iter().map(|x| x.0.as_str()).collect();
+    let d = distinct(&names, &hits);
+    if d.len() > 1 {
+        return Err(anyhow!("Several apps fit \"{want}\": {}. Ask the user which one (ask_user).", d.join(", ")));
+    }
+    let Some(&first) = hits.first() else { return Ok(None) };
+    let ids: Vec<&str> = hits.iter().map(|i| apps[*i].1.as_str()).collect();
+    let i = if ids.len() > 1 { hits[choose_copy(&ids)] } else { first };
+    let (name, id) = &apps[i];
+    if ids.len() > 1 {
+        crate::runlog::line(&format!("Two apps are called {name}: opening {id}"));
+    }
+    let r = open_and_wait(&format!(r"shell:AppsFolder\{id}"), &name.to_lowercase())?;
+    Ok(Some(if norm(name) == norm(want) { r } else { format!("Opening {name}; {r}") }))
+}
+
 fn launch_store_app(n: &str) -> Result<Option<String>> {
     let mut apps = start_apps(false);
     let mut m = match_app(n, &apps).map(|(a, f)| (a.clone(), f));
@@ -494,9 +625,13 @@ pub fn launch_app(name: &str) -> Result<String> {
     }
     let l = n.to_lowercase();
     let hint = l.trim_end_matches(".exe").to_string();
-    let target: String = if let Some(p) = find_on_path(&l) {
-        p.to_string_lossy().to_string()
-    } else if let Some(p) = app_paths(&l) {
+    let early = find_on_path(&l).map(|p| p.to_string_lossy().to_string()).or_else(|| app_paths(&l));
+    if early.is_none() && alias(&l).is_none() {
+        if let Some(r) = launch_installed(n)? {
+            return Ok(r);
+        }
+    }
+    let target: String = if let Some(p) = early {
         p
     } else if let Some(p) = start_menu_match(&l) {
         p.to_string_lossy().to_string()
@@ -784,7 +919,8 @@ pub fn effective_fg() -> HWND {
     if !cur.is_invalid() && !exe_of(cur).eq_ignore_ascii_case("brian.exe") {
         return cur;
     }
-    last_external().unwrap_or(cur)
+    // a minimised window is not in front of anything
+    last_external().filter(|h| !unsafe { windows::Win32::UI::WindowsAndMessaging::IsIconic(*h) }.as_bool()).unwrap_or(cur)
 }
 
 #[cfg(test)]
@@ -1033,7 +1169,7 @@ pub fn app_known(name: &str) -> bool {
         return true;
     }
     // the same matching launch_app uses for Store apps: the Start-apps list and the name table ("hotstar" = "Disney+")
-    match_app(name.trim(), &start_apps(false)).is_some()
+    !installed_matches(name).1.is_empty() || match_app(name.trim(), &start_apps(false)).is_some()
 }
 
 /// A well-known Windows place named by the user ("downloads", "my documents folder", "the recycle bin", "this pc").

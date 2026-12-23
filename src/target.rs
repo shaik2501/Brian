@@ -99,9 +99,29 @@ pub enum Pick {
     /// the named app is not open: open it
     OpenApp(String),
     Ask(String),
+    /// no window to work in and nothing to restore: start from the desktop
+    Desktop,
 }
 
-const ALIASES: &[(&str, &str)] = &[("edge", "msedge"), ("chrome", "chrome"), ("firefox", "firefox"), ("code", "code"), ("vs code", "code"), ("word", "winword"), ("excel", "excel"), ("notepad", "notepad"), ("explorer", "explorer"), ("file explorer", "explorer"), ("terminal", "windowsterminal"), ("slack", "slack"), ("outlook", "outlook"), ("antigravity", "antigravity")];
+/// `last_used` from here up marks the minimised window the user was in last (foreground history).
+pub const LAST_USED_MARK: u64 = 2_000_000;
+
+/// The minimised window to bring back: the one used last, else the one lowest in the stack (where minimising puts it).
+fn minimized_window<'a>(scene: &'a Scene, app: Option<&str>) -> Option<&'a Win> {
+    scene
+        .wins
+        .iter()
+        .filter(|w| w.minimized && !w.brian && !w.overlay && !w.shell && app.map_or(true, |a| crate::apps::norm(&w.app()) == crate::apps::norm(a)))
+        .max_by_key(|w| (w.last_used >= LAST_USED_MARK, w.z))
+}
+
+/// Does the command open an app or a website (so no old window needs to come back)?
+fn opens_something(cmd: &str, scene: &Scene) -> bool {
+    let l = format!(" {} ", cmd.to_lowercase());
+    matches!(named_thing(cmd, scene), Some(Named::Site(_))) || [" open ", " launch ", " start ", " visit ", " go to "].iter().any(|v| l.contains(v))
+}
+
+const ALIASES: &[(&str, &str)] = &[("edge", "msedge"), ("chrome", "chrome"), ("firefox", "firefox"), ("code", "code"), ("vs code", "code"), ("word", "winword"), ("excel", "excel"), ("notepad", "notepad"), ("explorer", "explorer"), ("file explorer", "explorer"), ("terminal", "windowsterminal"), ("slack", "slack"), ("outlook", "outlook")];
 
 /// App the command names ("in Chrome"), as an exe stem.
 fn named_app(cmd: &str, scene: &Scene) -> Option<String> {
@@ -109,7 +129,25 @@ fn named_app(cmd: &str, scene: &Scene) -> Option<String> {
     if let Some((_, stem)) = ALIASES.iter().find(|(a, _)| c.contains(&format!(" {a} "))) {
         return Some(stem.to_string());
     }
-    scene.wins.iter().filter(|w| w.real()).map(|w| w.app()).find(|a| a.len() >= 3 && c.contains(&format!(" {a} ")))
+    // open windows, minimised ones too, compared without spaces and hyphens ("anti gravity" = antigravity)
+    let stems: Vec<String> = scene.wins.iter().filter(|w| !w.brian && !w.overlay && !w.shell).map(|w| w.app()).filter(|a| a.len() >= 3).collect();
+    // "open X" with X installed: only that app's window counts, never a similar one
+    if let Some((name, _)) = installed_named(cmd, scene) {
+        return stems.into_iter().find(|a| crate::apps::norm(a) == crate::apps::norm(&name));
+    }
+    let words: Vec<&str> = c.split_whitespace().collect();
+    (1..=3).rev().flat_map(|n| words.windows(n)).map(|w| w.concat()).find_map(|g| stems.iter().find(|a| crate::apps::norm(a) == g).cloned())
+}
+
+/// The installed app an "open X" command means, and the other names that fit just as well.
+fn installed_named(cmd: &str, scene: &Scene) -> Option<(String, Vec<String>)> {
+    let want = open_name(cmd)?;
+    let names: Vec<&str> = scene.installed.iter().map(String::as_str).collect();
+    let mut d = crate::apps::distinct(&names, &crate::apps::match_names(&want, &names));
+    if d.is_empty() {
+        return None;
+    }
+    Some((d.remove(0), d))
 }
 
 /// Monitor the command names ("on the left screen", "on the other monitor", "on the second monitor").
@@ -167,7 +205,7 @@ pub fn choose_window(cmd: &str, scene: &Scene, prev: Option<isize>, follow_up: b
     }
 
     if let Some(app) = named {
-        let mut cands: Vec<&Win> = scene.wins.iter().filter(|w| w.real() && w.app() == app).collect();
+        let mut cands: Vec<&Win> = scene.wins.iter().filter(|w| w.real() && crate::apps::norm(&w.app()) == crate::apps::norm(&app)).collect();
         if let Some(m) = mon_named {
             let on: Vec<&Win> = cands.iter().copied().filter(|w| scene.monitor_of(w) == Some(m)).collect();
             if !on.is_empty() {
@@ -175,6 +213,9 @@ pub fn choose_window(cmd: &str, scene: &Scene, prev: Option<isize>, follow_up: b
             }
         }
         if cands.is_empty() {
+            if let Some(w) = minimized_window(scene, Some(&app)) {
+                return Pick::Window(w.id);
+            }
             return if ALIASES.iter().any(|(_, s)| *s == app) { Pick::OpenApp(app) } else { Pick::Ask(format!("I can't find a window for {app}. Which one should I use?")) };
         }
         // several fit: the one on the screen with the cursor, then the most recently used
@@ -203,7 +244,10 @@ pub fn choose_window(cmd: &str, scene: &Scene, prev: Option<isize>, follow_up: b
     if let Some(w) = scene.recent_real(cursor_mon).or_else(|| scene.recent_real(None)) {
         return Pick::Window(w.id);
     }
-    Pick::Ask("I can't see a window to work in. Open one and ask again.".into())
+    match minimized_window(scene, None) {
+        Some(w) if !opens_something(cmd, scene) => Pick::Window(w.id),
+        _ => Pick::Desktop,
+    }
 }
 
 /// "Open X" opens on the screen with the cursor (None when there is no monitor info: use the default).
@@ -601,6 +645,70 @@ mod free_spot_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn spoken_names_find_the_installed_app() {
+        let names = ["antigravity", "antigravity", "antigravity tools", "word", "wordpad"];
+        let mut none = scene();
+        none.wins.clear();
+        for mut s in [none, scene()] {
+            s.focus = s.wins.first().map(|w| w.id);
+            s.installed = names.iter().map(|n| n.to_string()).collect();
+            for cmd in ["open the anti-gravity app in my laptop", "open anti gravity", "open Antigravity"] {
+                assert_eq!(named_thing(cmd, &s), Some(Named::Installed("antigravity".into())), "{cmd}");
+                let p = plan(cmd, &s);
+                assert_eq!((p.ask, p.not_found), (None, None), "{cmd}");
+            }
+            assert_eq!(named_thing("open Antigravity Tools", &s), Some(Named::Installed("antigravity tools".into())));
+            let i = PlanIn { cmd: "open zorbtastic".into(), other_screen: true, lookup: Some(|_| false), ..Default::default() };
+            assert_eq!(plan_target(&s, &i).not_found.as_deref(), Some("zorbtastic"));
+        }
+        assert_eq!(crate::apps::match_names("word", &names), vec![3], "not WordPad");
+        assert_eq!(crate::apps::match_names("cat", &["chat"]), Vec::<usize>::new(), "short names allow no typo");
+        assert_eq!(crate::apps::match_names("antigravty", &names), vec![0, 1]);
+    }
+
+    fn minimised() -> Scene {
+        let mut s = scene();
+        s.wins.iter_mut().for_each(|w| w.minimized = true);
+        s.wins[0].last_used = LAST_USED_MARK;
+        s
+    }
+    fn plan(cmd: &str, s: &Scene) -> TargetPlan {
+        plan_target(s, &PlanIn { cmd: cmd.to_string(), prev: None, forced: None, other_screen: true, any_screen: true, cover_ok: false, lookup: None })
+    }
+
+    #[test]
+    fn only_minimised_windows_bring_back_the_last_used_one() {
+        let p = plan("scroll down", &minimised());
+        assert_eq!((p.chosen, p.ops, p.ask), (Some(1), vec![Op::Restore(1)], None));
+        let p = plan("scroll down in notepad", &minimised());
+        assert_eq!((p.chosen, p.ops), (Some(3), vec![Op::Restore(3)]), "a named app that is only minimised");
+    }
+
+    #[test]
+    fn opening_something_restores_nothing() {
+        for cmd in ["open calculator", "open youtube.com"] {
+            let p = plan(cmd, &minimised());
+            assert_eq!((p.chosen, p.ops.len(), p.ask), (None, 0, None), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn no_windows_at_all_starts_from_the_desktop() {
+        let mut s = scene();
+        s.wins.clear();
+        let p = plan("scroll down", &s);
+        assert_eq!((p.desktop, p.chosen, p.ask), (true, None, None));
+    }
+
+    #[test]
+    fn an_open_window_wins_over_a_minimised_one() {
+        let mut s = minimised();
+        s.wins[2].minimized = false;
+        let p = plan("scroll down", &s);
+        assert_eq!((p.chosen, p.ops.len()), (Some(3), 0));
+    }
+
     use super::*;
 
     fn w(id: isize, exe: &str, rect: (i32, i32, i32, i32), z: usize, used: u64) -> Win {
@@ -1014,6 +1122,9 @@ pub fn named_thing(cmd: &str, scene: &Scene) -> Option<Named> {
     if let Some(a) = COMMON_APPS.iter().find(|a| c.contains(&format!(" {a} "))) {
         return Some(Named::Installed(a.to_string()));
     }
+    if let Some((n, _)) = installed_named(cmd, scene) {
+        return Some(Named::Installed(n));
+    }
     scene.installed.iter().filter(|n| n.len() >= 4 && c.contains(&format!(" {n} "))).max_by_key(|n| n.len()).map(|n| Named::Installed(n.clone()))
 }
 
@@ -1209,6 +1320,8 @@ pub struct TargetPlan {
     pub new_window: bool,
     /// the named app must be started (closed now)
     pub open_app: Option<String>,
+    /// no window to work in: start from the desktop on the cursor's screen
+    pub desktop: bool,
     pub ops: Vec<Op>,
     /// the task cannot go on: ask this and end
     pub ask: Option<String>,
@@ -1242,10 +1355,17 @@ pub fn open_name(cmd: &str) -> Option<String> {
         return None;
     }
     let rest: Vec<&str> = words[1..].iter().copied().take_while(|x| !matches!(x.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase().as_str(), "and" | "then" | "to" | "in" | "on" | "for" | "with" | "so")).collect();
-    if rest.is_empty() || rest.len() > 3 {
+    let mut said = rest.join(" ");
+    // "the X app", "the X in my laptop": the words around the name are not part of it
+    let low = cmd.to_lowercase();
+    if said.to_lowercase().split_whitespace().any(|w| matches!(w, "app" | "application" | "program")) || ["my laptop", "my pc", "my computer"].iter().any(|p| low.contains(p)) {
+        said = crate::apps::clean_app_name(&said);
+    }
+    let said = said.trim_end_matches(" please");
+    if said.is_empty() || said.split_whitespace().count() > 3 {
         return None;
     }
-    let name = rest.join(" ").trim_matches(|c: char| !c.is_alphanumeric()).to_string();
+    let name = said.trim_matches(|c: char| !c.is_alphanumeric()).to_string();
     let l = name.to_lowercase();
     // known Windows places and Settings pages open straight away; ordinary words (file, page, mail ...) mean the
     // name is not an app's: when in doubt the job goes on as before
@@ -1264,6 +1384,16 @@ pub fn open_name(cmd: &str) -> Option<String> {
 
 /// The whole decision, as data: (scene, settings, command, previous window) in, operations out.
 pub fn plan_target(scene: &Scene, i: &PlanIn) -> TargetPlan {
+    let mut p = plan_window(scene, i);
+    if let Some(id) = p.chosen.filter(|id| p.cover.is_none() && p.ask.is_none() && p.not_found.is_none() && scene.find(*id).map_or(false, |w| w.minimized)) {
+        if !p.ops.contains(&Op::Restore(id)) {
+            p.ops.insert(0, Op::Restore(id));
+        }
+    }
+    p
+}
+
+fn plan_window(scene: &Scene, i: &PlanIn) -> TargetPlan {
     let mut p = TargetPlan { user_win: user_window(scene).map(|w| w.id), ..Default::default() };
     let low = i.cmd.to_lowercase();
     let follow = ["now ", "then ", "also ", "and now ", "next "].iter().any(|x| low.starts_with(x));
@@ -1282,12 +1412,31 @@ pub fn plan_target(scene: &Scene, i: &PlanIn) -> TargetPlan {
     p.chosen = match &pick {
         Pick::Window(id) => Some(*id),
         Pick::OpenApp(_) => None,
-        Pick::Ask(q) if forced.is_some() || p.user_win.is_none() => {
+        Pick::Desktop => None,
+        // a command that opens something never ends with a question about windows
+        Pick::Ask(q) if forced.is_some() || (p.user_win.is_none() && !opens_something(&i.cmd, scene)) => {
             p.ask = Some(q.clone());
             return p;
         }
         Pick::Ask(_) => None,
     };
+    if forced.is_none() {
+        if let Some((first, others)) = installed_named(&i.cmd, scene).filter(|(_, o)| !o.is_empty()) {
+            p.chosen = None;
+            p.ask = Some(format!("Which one do you mean: {first} or {}?", others.join(" or ")));
+            return p;
+        }
+    }
+    p.desktop = p.chosen.is_none() && !scene.wins.iter().any(|w| w.real());
+    // with no window of the user's the app is still looked up, so a missing one is asked about
+    if forced.is_none() && p.user_win.is_none() {
+        if let (Some(look), Some(name)) = (i.lookup, open_name(&i.cmd)) {
+            if named_thing(&i.cmd, scene).is_none() && !scene.installed.iter().any(|n| n.eq_ignore_ascii_case(&name)) && !look(&name) {
+                p.not_found = Some(name);
+                return p;
+            }
+        }
+    }
     if forced.is_some() || !i.other_screen || p.user_win.is_none() || names_screen(&i.cmd, scene) {
         return p;
     }
@@ -1924,6 +2073,14 @@ mod cover_tests {
 #[cfg(test)]
 mod lookup_phrase_tests {
     use super::*;
+    #[test]
+    #[ignore]
+    fn print_what_spoken_names_resolve_to() {
+        for p in ["the anti-gravity app in my laptop", "anti gravity", "Antigravity", "Antigravity Tools", "calculator", "vs code", "whatsapp", "spotify", "chrome"] {
+            println!("RESOLVE {p:?} -> {:?}", crate::apps::resolve_for_report(p));
+        }
+    }
+
     /// Runs the real lookup on this PC (PATH, registry, Start menu, installed list); opens nothing.
     #[test]
     fn everyday_phrases_are_not_called_missing_apps() {

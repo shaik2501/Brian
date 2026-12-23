@@ -73,6 +73,16 @@ pub fn scene() -> Scene {
     unsafe {
         let _ = EnumWindows(Some(cb), LPARAM(&mut wins as *mut Vec<Win> as isize));
     }
+    // tests only: behave as if no window were open
+    if std::env::var("BRIAN_TEST_INSTANCE").ok().and_then(|s| crate::single::test_suffix(&s)).is_some() && std::env::var_os("BRIAN_TEST_NO_WINDOWS").is_some() {
+        wins.clear();
+    }
+    // foreground history: mark the minimised window the user was in last
+    if let Some(last) = apps::last_external().map(|h| root(h.0 as isize)) {
+        if let Some(w) = wins.iter_mut().find(|w| w.id == last && w.minimized) {
+            w.last_used = crate::target::LAST_USED_MARK;
+        }
+    }
     let mons: Vec<(i32, i32, i32, i32)> = screen::monitors().unwrap_or_default().iter().map(|m| (m.x, m.y, m.x + m.w as i32, m.y + m.h as i32)).collect();
     let mut work = Vec::new();
     let mut scales = Vec::new();
