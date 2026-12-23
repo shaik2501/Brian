@@ -240,6 +240,8 @@ pub struct Live {
     pub remote_job: Option<String>,
     /// a command was accepted and the laptop has not started it yet: no second one is taken
     pub reserved: bool,
+    /// the computer's setup is not finished: no command is taken
+    pub setup_needed: bool,
 }
 
 #[derive(Default)]
@@ -385,6 +387,9 @@ fn submit(text: &str, device: &str, now: Instant, heard: Option<String>) -> Resp
         return j(400, json!({"error": m}));
     }
     with(|s| {
+        if s.live.setup_needed {
+            return j(409, json!({"error": crate::setup::FINISH_FIRST}));
+        }
         if s.live.locked {
             return j(409, json!({"error": "Laptop is locked"}));
         }

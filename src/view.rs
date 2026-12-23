@@ -788,6 +788,7 @@ pub enum SAct {
     TalkReset,
     TalkWarnYes,
     TalkWarnNo,
+    ShowSetup,
     ForgetRecent,
     MemEditFact(u64, String),
     MemEditEpisode(u64, String, String),
@@ -888,7 +889,7 @@ fn section_body(ui: &mut Ui, s: Section, c: &mut SettingsCtx, h: f32, acts: &mut
             Section::Rules => rules_section(ui, c),
             Section::Connectors => crate::connpages::connectors_section(ui),
             Section::Skills => crate::connpages::skills_section(ui),
-            Section::Advanced => advanced(ui, c),
+            Section::Advanced => advanced(ui, c, acts),
         }
     });
 }
@@ -1446,7 +1447,7 @@ fn bubble_section(ui: &mut Ui, c: &mut SettingsCtx, acts: &mut Vec<SAct>) {
     });
 }
 
-fn advanced(ui: &mut Ui, c: &mut SettingsCtx) {
+fn advanced(ui: &mut Ui, c: &mut SettingsCtx, acts: &mut Vec<SAct>) {
     let e = &mut *c.edit;
     field(ui, "Thinking");
     egui::ComboBox::from_id_salt("thinking").selected_text(e.thinking.clone()).show_ui(ui, |ui| {
@@ -1479,10 +1480,12 @@ fn advanced(ui: &mut Ui, c: &mut SettingsCtx) {
         }
     });
     ui.add_space(S1);
-    if !e.onboarded {
-        label_muted(ui, "The welcome setup will show on Home after you press Save.");
-    } else if button(ui, "Show the welcome setup again", Btn::Quiet, None, true, None).clicked() {
-        e.onboarded = false;
+    let later = crate::setup::later_names(e);
+    if !later.is_empty() {
+        label_muted(ui, &format!("Not set up: {}", later.join(", ")));
+    }
+    if button(ui, "Show the welcome setup again", Btn::Quiet, None, true, None).clicked() {
+        acts.push(SAct::ShowSetup);
     }
     ui.checkbox(&mut e.routines_on, "Replay saved routines when I repeat a typed command");
     if button(ui, "Forget all routines", Btn::Quiet, None, true, None).clicked() {

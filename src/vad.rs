@@ -10,7 +10,7 @@ const SPEECH_ON: f32 = 0.5;
 const SPEECH_OFF: f32 = 0.35;
 
 pub fn model_path() -> PathBuf {
-    PathBuf::from(r"D:\Brian\tools\silero-vad\silero_vad.onnx")
+    crate::setup::vad_model()
 }
 
 fn dll_candidates() -> Vec<PathBuf> {
@@ -25,24 +25,31 @@ fn dll_candidates() -> Vec<PathBuf> {
     }
     v.push(PathBuf::from(r"D:\Brian\tools\onnxruntime\onnxruntime.dll"));
     v.push(PathBuf::from(r"D:\Brian\tools\ocr\.venv\Lib\site-packages\onnxruntime\capi\onnxruntime.dll"));
+    v.push(crate::setup::tools_dll());
     v
 }
 
+pub fn runtime_present() -> bool {
+    dll_candidates().iter().any(|p| p.is_file())
+}
+
+/// The setup's check: really load the detector and run one chunk.
+pub fn check() -> Result<()> {
+    Vad::load()?.prob(&[0.0; CHUNK]).map(|_| ())
+}
+
 fn init_runtime() -> Result<&'static ort::environment::Environment> {
-    static R: std::sync::OnceLock<std::result::Result<ort::environment::Environment, String>> = std::sync::OnceLock::new();
-    R.get_or_init(|| {
-        for p in dll_candidates() {
-            if p.exists() {
-                return match ort::init_from(&p) {
-                    Ok(b) => b.build().map_err(|e| format!("{e}")),
-                    Err(e) => Err(format!("{e}")),
-                };
-            }
-        }
-        Err("onnxruntime.dll not found".into())
-    })
-    .as_ref()
-    .map_err(|e| anyhow!(e.clone()))
+    // only success is kept: the library may be installed while Brian runs
+    static R: std::sync::OnceLock<ort::environment::Environment> = std::sync::OnceLock::new();
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(env) = R.get() {
+        return Ok(env);
+    }
+    let p = dll_candidates().into_iter().find(|p| p.exists()).ok_or_else(|| anyhow!("onnxruntime.dll not found"))?;
+    let env = ort::init_from(&p).map_err(|e| anyhow!("{e}"))?.build();
+    let env = env.map_err(|e| anyhow!("{e}"))?;
+    Ok(R.get_or_init(|| env))
 }
 
 pub struct Vad {

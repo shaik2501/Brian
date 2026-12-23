@@ -8,7 +8,10 @@ use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
 pub const PORT: u16 = 9333;
-pub const PROFILE: &str = r"D:\Brian\tools\cdp-profile";
+/// Brian's own browser profile.
+pub fn profile() -> String {
+    crate::setup::cdp_profile().to_string_lossy().into_owned()
+}
 
 /// Command line for Brian's own browser: loopback only, own profile.
 pub fn launch_args(port: u16, profile: &str) -> Vec<String> {
@@ -55,8 +58,9 @@ pub fn ensure() -> Result<()> {
         return Ok(());
     }
     let exe = ["chrome.exe", "msedge.exe"].iter().find_map(|n| crate::apps::app_path_of(n)).ok_or_else(|| anyhow!("no Chrome or Edge found"))?;
-    let _ = std::fs::create_dir_all(PROFILE);
-    std::process::Command::new(exe).args(launch_args(PORT, PROFILE)).spawn()?;
+    let profile = profile();
+    let _ = std::fs::create_dir_all(&profile);
+    std::process::Command::new(exe).args(launch_args(PORT, &profile)).spawn()?;
     let t = Instant::now();
     while t.elapsed() < Duration::from_secs(15) {
         if http_json("/json/version").is_ok() {
@@ -243,7 +247,7 @@ mod tests {
 
     #[test]
     fn the_port_is_loopback_and_the_profile_is_ours() {
-        let a = launch_args(PORT, PROFILE).join(" ");
+        let a = launch_args(PORT, r"D:\Brian\tools\cdp-profile").join(" ");
         assert!(a.contains("--remote-debugging-address=127.0.0.1"));
         assert!(a.contains("--user-data-dir=D:\\Brian\\tools\\cdp-profile"));
         assert!(is_loopback_ws("ws://127.0.0.1:9333/devtools/page/X"));

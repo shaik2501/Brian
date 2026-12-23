@@ -35,7 +35,7 @@ impl BrianApp {
     pub(super) fn toggle_listening(&mut self) {
         if self.is_listening() {
             self.end_listening("I stopped listening.");
-        } else {
+        } else if !self.gated() {
             self.start_listening();
         }
     }

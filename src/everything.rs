@@ -1,5 +1,5 @@
 //! Everything (voidtools) for the files tool: a name index that answers in about 100 ms where walking a big folder
-//! takes seconds. Portable copy in D:\Brian\tools\everything, no service, no admin, no tray icon. It indexes only the
+//! takes seconds. Portable copy (see `setup::everything_dir`), no service, no admin, no tray icon. It indexes only the
 //! folders the user allowed for files, and every answer is checked against the same allow/deny lists as a walk.
 //! If it is missing, still indexing or not answering, the files tool walks the folders as before.
 use crate::files::{Entry, Filter, Roots};
@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 pub fn dir() -> PathBuf {
-    PathBuf::from(r"D:\Brian\tools\everything")
+    crate::setup::everything_dir()
 }
 
 pub fn es_exe() -> PathBuf {

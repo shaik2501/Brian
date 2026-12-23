@@ -211,6 +211,12 @@ pub async fn list_models(key: &str) -> Result<Vec<String>> {
     Ok(out)
 }
 
+/// One tiny request for the setup's key check: no retries. Status 0 means no answer arrived.
+pub async fn probe(key: &str, model: &str) -> std::result::Result<(), (u16, String)> {
+    let body = serde_json::json!({"contents": [{"role": "user", "parts": [{"text": "Reply with OK"}]}], "generationConfig": {"maxOutputTokens": 8}});
+    generate_once(key, model, &body, 20).await.map(|_| ()).map_err(|(e, _)| (e.status, e.message))
+}
+
 /// Blocking helper for the GUI (Test key button).
 pub fn list_models_blocking(key: &str) -> Result<Vec<String>> {
     crate::blocking::block_on(list_models(key))

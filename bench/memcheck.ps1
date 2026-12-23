@@ -5,7 +5,7 @@ $w = Join-Path $PSScriptRoot 'work\memtest'
 if (Test-Path $w) { Remove-Item $w -Recurse -Force }
 New-Item -ItemType Directory $w | Out-Null
 Copy-Item $Exe (Join-Path $w 'brian.exe')
-Set-Content (Join-Path $w 'settings.toml') "bubble = false`r`nvoice_on = false`r`npermission_mode = `"ask`"`r`nstt = `"off`"`r`nmemory_on = true`r`n" -Encoding ASCII
+Set-Content (Join-Path $w 'settings.toml') "onboarded = true`r`nbubble = false`r`nvoice_on = false`r`npermission_mode = `"ask`"`r`nstt = `"off`"`r`nmemory_on = true`r`n" -Encoding ASCII
 $o = Join-Path $w 'out1.txt'; $e = Join-Path $w 'err1.txt'
 $p = Start-Process (Join-Path $w 'brian.exe') -ArgumentList '--text "Remember that Tomas Verrin''s favourite city is Lisbon."' -WorkingDirectory $w -WindowStyle Hidden -PassThru -RedirectStandardOutput $o -RedirectStandardError $e
 if (-not $p.WaitForExit(90000)) { Stop-Process -Id $p.Id -Force; 'command 1 timed out' }

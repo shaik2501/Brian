@@ -348,6 +348,13 @@ impl Recorder {
 
     /// Like `stop`, plus the facts of the recording.
     pub fn stop_with_stats(self) -> (Result<Vec<u8>>, Stats) {
+        let (r, stats) = self.stop_quiet();
+        crate::runlog::line(&stats.line());
+        (r, stats)
+    }
+
+    /// As `stop_with_stats`, writing nothing about it into the log (the setup's microphone test).
+    pub fn stop_quiet(self) -> (Result<Vec<u8>>, Stats) {
         let held = self.started.elapsed().as_secs_f32();
         std::thread::sleep(Duration::from_millis(TAIL_MS)); // don't clip the last word
         self.heal();
@@ -380,7 +387,6 @@ impl Recorder {
             reopened,
             mic: shared.name.clone(),
         };
-        crate::runlog::line(&stats.line());
         let r = if dead && all.len() < (TARGET_RATE as f32 * 0.25) as usize {
             Err(anyhow!("The microphone stopped. Please try again."))
         } else {

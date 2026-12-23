@@ -69,6 +69,8 @@ mod overlay;
 mod safety;
 mod screen;
 mod settings;
+mod setup;
+mod fetch;
 mod speech;
 mod stt;
 mod reply;
@@ -97,6 +99,11 @@ fn main() -> anyhow::Result<()> {
     set_dpi_aware();
     let args: Vec<String> = std::env::args().collect();
     let settings = Settings::load();
+    if let Some(i) = args.iter().position(|a| a == "--setup-pictures") {
+        attach_console();
+        let dir = args.get(i + 1).cloned().unwrap_or_else(|| "setup-pictures".into());
+        return ui::setup_pictures(&dir);
+    }
     if let Some(i) = args.iter().position(|a| a == "--bubble-preview") {
         attach_console();
         let out = args.get(i + 1).cloned().unwrap_or_else(|| "bubble-preview.png".into());
@@ -227,7 +234,10 @@ fn main() -> anyhow::Result<()> {
         // Show Brian's cursor in headless runs too, so tests look like the GUI.
         let cursor = overlay::Overlay::start();
         cursor.set_reduce_motion(reduce_motion);
-        h.run(agent::Command::Text(cmd));
+        if !h.run(agent::Command::Text(cmd)) {
+            println!("[error] {}", setup::FINISH_FIRST);
+            std::process::exit(1);
+        }
         loop {
             std::thread::sleep(std::time::Duration::from_millis(50));
             for e in h.try_events() {

@@ -381,15 +381,20 @@ impl AgentHandle {
         AgentHandle { cmd_tx, ev_rx: Mutex::new(ev_rx), shared, rt: rt_slot }
     }
 
-    pub fn run(&self, cmd: Command) {
+    /// False when the setup is not finished: the command is not run.
+    pub fn run(&self, cmd: Command) -> bool {
+        if !crate::setup::ready(&self.shared.live.read().unwrap_or_else(|e| e.into_inner())) {
+            return false;
+        }
         if self.shared.busy.swap(true, Ordering::SeqCst) {
-            return;
+            return true;
         }
         *self.shared.last_cmd.lock().unwrap() = match &cmd {
             Command::Text(t) => t.clone(),
             Command::Voice { .. } => String::new(),
         };
         let _ = self.cmd_tx.send(cmd);
+        true
     }
 
     /// Words said to a job that ended before it could read them.

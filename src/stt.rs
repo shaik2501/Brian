@@ -61,6 +61,11 @@ fn assign_to_kill_job(child: &Child) {
     }
 }
 
+/// whisper-server.exe in this folder or a subfolder.
+pub fn find_server(dir: &Path) -> Option<PathBuf> {
+    find_exe(dir, 0)
+}
+
 fn find_exe(dir: &Path, depth: u32) -> Option<PathBuf> {
     if depth > 4 {
         return None;
@@ -98,12 +103,8 @@ fn http() -> &'static reqwest::Client {
 }
 
 fn launch(s: &Settings) -> Result<u16> {
-    let dir = PathBuf::from(&s.whisper_dir);
+    let (dir, model) = crate::setup::whisper_place(s);
     let exe = find_exe(&dir, 0).ok_or_else(|| anyhow!("whisper-server.exe not found under {}", dir.display()))?;
-    let model = {
-        let m = PathBuf::from(&s.whisper_model);
-        if m.is_absolute() { m } else { dir.join(&s.whisper_model) }
-    };
     if !model.is_file() {
         return Err(anyhow!("Whisper model not found: {}", model.display()));
     }
@@ -174,11 +175,7 @@ pub fn local_available(s: &Settings) -> std::result::Result<(), &'static str> {
     if s.stt != "whisper" {
         return Err("I can't listen: speech recognition is set to Gemini, and listening only uses the one on this computer.");
     }
-    let dir = PathBuf::from(&s.whisper_dir);
-    let model = {
-        let m = PathBuf::from(&s.whisper_model);
-        if m.is_absolute() { m } else { dir.join(&s.whisper_model) }
-    };
+    let (dir, model) = crate::setup::whisper_place(s);
     if find_exe(&dir, 0).is_none() || !model.is_file() {
         return Err("I can't listen: speech recognition on this computer isn't installed (Whisper or its model is missing).");
     }
@@ -321,6 +318,88 @@ pub fn start(s: &Settings) {
         .ok();
 }
 
+/// The setup installed or moved Whisper: start the server again with the settings of now.
+pub fn restart(s: &Settings) {
+    {
+        let mut st = state().lock().unwrap();
+        if let Some(mut c) = child_slot().lock().unwrap().take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        *st = State::NotStarted;
+    }
+    start(s);
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CheckError {
+    Missing,
+    /// Windows could not load a runtime library the program needs
+    NeedsRuntime,
+    Stopped,
+    NoAnswer,
+}
+
+impl std::fmt::Display for CheckError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            CheckError::Missing => "The speech program or its model is missing.",
+            CheckError::NeedsRuntime => "Windows is missing the Microsoft Visual C++ runtime that the speech program needs.",
+            CheckError::Stopped => "The speech program started and then stopped.",
+            CheckError::NoAnswer => "The speech program did not answer a test recording.",
+        })
+    }
+}
+
+/// The exit code of a program whose DLL is missing (0xC0000135).
+const DLL_NOT_FOUND: i32 = 0xC000_0135u32 as i32;
+
+/// The setup's check: a server of its own is started, given a short recording and stopped.
+pub fn check(dir: &Path, model: &Path, lang: &str) -> std::result::Result<(), CheckError> {
+    use windows::Win32::System::Diagnostics::Debug::{SetErrorMode, SEM_FAILCRITICALERRORS};
+    let exe = find_exe(dir, 0).filter(|_| model.is_file()).ok_or(CheckError::Missing)?;
+    let port = free_port().map_err(|_| CheckError::NoAnswer)?;
+    let lang = if lang.trim().is_empty() { "en" } else { lang.trim() }.to_string();
+    // no Windows error box for a missing DLL: the exit code says it
+    unsafe { SetErrorMode(SEM_FAILCRITICALERRORS) };
+    let mut child = Command::new(&exe)
+        .current_dir(exe.parent().unwrap_or(dir))
+        .arg("-m").arg(model)
+        .args(["--host", "127.0.0.1", "--port"]).arg(port.to_string())
+        .args(["-l", &lang, "-t"]).arg(cpu_threads(std::thread::available_parallelism().map_or(4, |n| n.get())).to_string())
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| CheckError::Stopped)?;
+    assign_to_kill_job(&child);
+    let r = crate::blocking::block_on(async {
+        let t = Instant::now();
+        let at = format!("http://127.0.0.1:{port}/");
+        while http().get(&at).timeout(Duration::from_secs(2)).send().await.is_err() {
+            if let Ok(Some(status)) = child.try_wait() {
+                return Err(if status.code() == Some(DLL_NOT_FOUND) { CheckError::NeedsRuntime } else { CheckError::Stopped });
+            }
+            if t.elapsed() > Duration::from_secs(180) {
+                return Err(CheckError::NoAnswer);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let part = reqwest::multipart::Part::bytes(silence_wav(1.0)).file_name("check.wav").mime_str("audio/wav").map_err(|_| CheckError::NoAnswer)?;
+        let form = reqwest::multipart::Form::new().part("file", part).text("response_format", "json").text("language", lang.clone());
+        let resp = http().post(format!("{at}inference")).multipart(form).timeout(Duration::from_secs(180)).send().await.map_err(|_| CheckError::NoAnswer)?;
+        let body = resp.text().await.map_err(|_| CheckError::NoAnswer)?;
+        match serde_json::from_str::<serde_json::Value>(&body) {
+            Ok(v) if v["text"].is_string() => Ok(()),
+            _ => Err(CheckError::NoAnswer),
+        }
+    });
+    let _ = child.kill();
+    let _ = child.wait();
+    r
+}
+
 async fn wait_ready() -> Result<u16> {
     let t = Instant::now();
     loop {
@@ -355,7 +434,7 @@ pub fn set_job(busy: bool) {
     JOB_BUSY.store(busy, Ordering::SeqCst);
 }
 
-fn nvidia_listed(present_only: bool) -> bool {
+pub fn nvidia_listed(present_only: bool) -> bool {
     use windows::core::w;
     use windows::Win32::Devices::DeviceAndDriverInstallation::*;
     let class = w!("{4d36e968-e325-11ce-bfc1-08002be10318}"); // display adapters

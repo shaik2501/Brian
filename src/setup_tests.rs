@@ -1,0 +1,160 @@
+use super::*;
+
+#[test]
+fn steps_open_in_order_and_only_the_key_cannot_wait() {
+    let mut m = Marks::default();
+    assert!(m.can_open(Step::Key) && !m.can_open(Step::Speech) && !m.can_finish());
+    m.later[Step::Key.index()] = true;
+    assert!(!m.done(Step::Key), "there is no later for the key");
+    m.passed[Step::Key.index()] = true;
+    assert!(m.can_open(Step::Speech) && !m.can_open(Step::Mic));
+    m.later[Step::Speech.index()] = true;
+    assert!(m.can_open(Step::Mic) && !m.can_open(Step::Vad));
+    m.passed[Step::Mic.index()] = true;
+    assert!(m.can_open(Step::Vad) && !m.can_open(Step::Extras) && !m.can_open(Step::Ready));
+    m.later[Step::Vad.index()] = true;
+    assert!(m.can_open(Step::Extras) && m.can_open(Step::Ready) && m.can_finish(), "the extras never block");
+    assert_eq!(Step::Key.id(), None);
+}
+
+#[test]
+fn an_existing_user_sees_no_change() {
+    let old = Settings::from_toml("onboarded = true\nwhisper_dir = \"D:\\\\SetUp-files\\\\Whisper\"\n").unwrap();
+    assert!(ready(&old));
+    assert!(old.tools_dir.is_empty() && old.setup_later.is_empty() && later_names(&old).is_empty());
+    assert_eq!(old.whisper_dir, r"D:\SetUp-files\Whisper");
+    assert!(!ready(&Settings::default()), "a new user is not ready");
+}
+
+#[test]
+fn every_way_of_giving_a_command_asks_the_gate() {
+    let agent = include_str!("agent.rs");
+    let run = &agent[agent.find("pub fn run(&self, cmd: Command)").unwrap()..];
+    assert!(run[..300].contains("crate::setup::ready"), "the one place where jobs start");
+    let ui = include_str!("ui.rs");
+    for name in ["fn begin_talk(&mut self)", "fn submit_text(&mut self)", "crate::remote::RemoteEvent::Command { text, device } =>"] {
+        let at = ui.find(name).unwrap_or_else(|| panic!("{name}"));
+        assert!(ui[at..at + 500].contains("self.gated()"), "{name}");
+    }
+    let listen = include_str!("ui_listen.rs");
+    let at = listen.find("pub(super) fn toggle_listening").unwrap();
+    assert!(listen[at..at + 400].contains("self.gated()"), "hands-free listening");
+    assert!(include_str!("remote.rs").contains("s.live.setup_needed"), "the phone is told at once");
+    assert!(include_str!("main.rs").contains("FINISH_FIRST"), "the command line too");
+}
+
+#[test]
+fn key_answers_are_told_apart() {
+    let cases = [
+        (400, "API key not valid. Please pass a valid API key.", KeyCheck::WrongKey),
+        (401, "unauthenticated", KeyCheck::WrongKey),
+        (403, "Your API key was reported as leaked.", KeyCheck::WrongKey),
+        (403, "Permission denied", KeyCheck::NotAllowed),
+        (400, "User location is not supported for the API use.", KeyCheck::NotAllowed),
+        (404, "models/x is not found", KeyCheck::ModelUnavailable),
+        (429, "Resource has been exhausted", KeyCheck::LimitReached),
+        (0, "network error: error sending request", KeyCheck::NoInternet),
+        (0, "request timed out", KeyCheck::Timeout),
+        (503, "high demand", KeyCheck::ServerBusy),
+        (400, "something else", KeyCheck::Other(400)),
+    ];
+    for (status, text, want) in cases {
+        assert_eq!(classify(status, text), want, "{status} {text}");
+    }
+    assert!(KeyCheck::Works.passed() && KeyCheck::LimitReached.passed() && !KeyCheck::ModelUnavailable.passed());
+}
+
+#[test]
+fn no_message_holds_the_key_or_what_google_sent() {
+    let secret = "AIzaMadeUpNotARealKey123";
+    for status in [0, 400, 401, 403, 404, 429, 500, 418] {
+        let m = classify(status, &format!("bad key {secret}")).message();
+        assert!(!m.contains(secret) && !m.contains("bad key"), "{m}");
+    }
+    assert_eq!(check_key("two words", "m"), KeyCheck::WrongKey, "refused before anything is sent");
+}
+
+#[test]
+fn the_component_table_is_sound() {
+    let mut ids = std::collections::HashSet::new();
+    for c in &COMPONENTS {
+        assert!(ids.insert(c.id), "{}", c.id);
+        assert!(c.url.starts_with("https://"), "{}", c.url);
+        assert!(c.sha256.len() == 64 && c.sha256.chars().all(|x| x.is_ascii_hexdigit()), "{}", c.id);
+        assert!(c.size > 1_000_000 && !c.licence.is_empty() && !c.target.is_empty() && !c.from.is_empty(), "{}", c.id);
+        assert_eq!(c.wanted.is_some(), c.url.ends_with(".zip"), "{}", c.id);
+        assert_eq!(c.wanted.is_some(), c.unpacked > 0, "{}", c.id);
+    }
+}
+
+fn folder(name: &str) -> PathBuf {
+    let p = std::env::temp_dir().join(format!("brian-setup-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&p);
+    std::fs::create_dir_all(&p).unwrap();
+    p
+}
+
+fn touch(p: &Path) {
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, b"x").unwrap();
+}
+
+#[test]
+fn helpers_are_found_in_the_old_place_first_and_otherwise_in_tools() {
+    let d = folder("paths");
+    let (old, tools) = (d.join("old"), d.join("tools"));
+    let rel = r"silero-vad\silero_vad.onnx";
+    assert_eq!(place(&old, &tools, rel), tools.join(rel), "a computer without the old folders");
+    assert_eq!(cdp_profile_in(&old, &tools), tools.join("cdp-profile"));
+    touch(&old.join(rel));
+    assert_eq!(place(&old, &tools, rel), old.join(rel), "an existing installation keeps its files");
+    assert_eq!(cdp_profile_in(&old, &tools), old.join("cdp-profile"));
+    let local = d.join("appdata");
+    assert_eq!(default_tools(&d, Some(&local)), d.join("tools"));
+    assert_eq!(default_tools(&d.join("no-such-folder"), Some(&local)), local.join("Brian").join("tools"), "a folder that cannot be written");
+}
+
+#[test]
+fn whisper_is_planned_by_card_and_reused_when_present() {
+    let d = folder("whisper");
+    let (conf, tools) = (d.join("conf"), d.join("tools"));
+    let mut s = Settings { whisper_dir: conf.to_string_lossy().into_owned(), ..Default::default() };
+    let ids = |p: &SpeechPlan| p.missing.iter().map(|c| c.id).collect::<Vec<_>>();
+    assert_eq!(ids(&speech_plan(&s, &tools, true)), ["whisper-cuda", "model-turbo"]);
+    assert_eq!(ids(&speech_plan(&s, &tools, false)), ["whisper-cpu", "model-small"]);
+    s.whisper_language = "auto".into();
+    assert_eq!(ids(&speech_plan(&s, &tools, false)), ["whisper-cpu", "model-turbo"]);
+    s.whisper_language = "en".into();
+    // installed by the setup: found in the tools folder
+    touch(&tools.join(r"whisper\bin\Release\whisper-server.exe"));
+    touch(&tools.join(r"whisper\ggml-small.en-q5_1.bin"));
+    let p = speech_plan(&s, &tools, false);
+    assert!(p.missing.is_empty());
+    assert_eq!((p.dir.clone(), p.model_setting()), (tools.join("whisper"), "ggml-small.en-q5_1.bin".to_string()));
+    s.whisper_model = p.model_setting();
+    assert_eq!(whisper_place_in(&s, &tools).0, tools.join("whisper"));
+    // an installation of the user's own wins
+    touch(&conf.join("whisper-server.exe"));
+    touch(&conf.join("ggml-small.en-q5_1.bin"));
+    assert_eq!(speech_plan(&s, &tools, false).dir, conf);
+    assert_eq!(whisper_place_in(&s, &tools).0, conf);
+}
+
+/// Read-only, with the files already on this computer; does nothing elsewhere.
+#[test]
+fn live_checks_with_the_installed_whisper_and_voice_detector() {
+    let s = Settings::default();
+    let (dir, model) = whisper_place(&s);
+    if crate::stt::find_server(&dir).is_none() || !model.is_file() {
+        eprintln!("live check: Whisper is not installed here; skipped");
+    } else {
+        crate::stt::check(&dir, &model, "en").expect("the speech check passes");
+        eprintln!("live check: Whisper started and answered");
+    }
+    if !vad_missing().is_empty() {
+        eprintln!("live check: the voice detector is not installed where tests look; skipped");
+    } else {
+        crate::vad::check().expect("the hands-free check passes");
+        eprintln!("live check: Silero loaded and ran one chunk");
+    }
+}

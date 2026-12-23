@@ -63,6 +63,12 @@ pub struct Settings {
     pub routines_on: bool,
     /// the first-run setup screen has been shown (or skipped)
     pub onboarded: bool,
+    /// where the setup installs helpers; "" = `tools` beside brian.exe
+    pub tools_dir: String,
+    /// setup steps the user chose to do later
+    pub setup_later: Vec<String>,
+    /// the microphone test passed
+    pub setup_mic_ok: bool,
     /// the phone remote's port (Settings > Advanced); the remote itself is always off at start
     pub remote_port: u16,
     /// check free GPU/RAM before loading the local model, embedder and helpers
@@ -192,6 +198,9 @@ impl Default for Settings {
             log_transcripts: false,
             routines_on: true,
             onboarded: false,
+            tools_dir: String::new(),
+            setup_later: Vec::new(),
+            setup_mic_ok: false,
             remote_port: 8443,
             memory_guard: true,
             free_idle_memory: false,

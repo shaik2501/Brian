@@ -168,7 +168,7 @@ function Invoke-BenchTask {
     $copy = Join-Path $work 'brian.exe'
     Copy-Item -LiteralPath $Exe -Destination $copy -Force
     # own small settings; no API key is written (it is resolved from the environment)
-    $toml = "bubble = false`r`nvoice_on = false`r`npermission_mode = `"ask`"`r`nstt = `"off`"`r`nvision_engine = `"$Engine`"`r`n"
+    $toml = "onboarded = true`r`nbubble = false`r`nvoice_on = false`r`npermission_mode = `"ask`"`r`nstt = `"off`"`r`nvision_engine = `"$Engine`"`r`n"
     if ($MemorySeed) { Copy-Item -LiteralPath $MemorySeed -Destination (Join-Path $work 'memory') -Recurse }
     if (-not ($keepName -and (Test-Path -LiteralPath (Join-Path $work 'settings.toml')))) { Set-Content -LiteralPath (Join-Path $work 'settings.toml') -Value $toml -Encoding ASCII }
     if ($Task.Command.Contains('"') -or $Task.Window.Contains('"')) { throw "command of $($Task.Name) must not contain double quotes" }

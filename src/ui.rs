@@ -20,6 +20,8 @@ const MARGIN: f32 = 16.0;
 
 #[path = "ui_listen.rs"]
 mod listening;
+#[path = "ui_setup.rs"]
+mod setup_screen;
 
 pub fn run(settings: Settings, instance: crate::single::Instance) -> anyhow::Result<()> {
     let icon = {
@@ -211,7 +213,15 @@ pub fn tour_stops() -> Vec<(String, crate::pages::Page, view::Section, bool)> {
     for s in view::Section::ALL {
         v.push((format!("settings-{}", s.label().to_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join("-")), Page::Settings, s, false));
     }
+    for n in setup_screen::SAMPLES {
+        v.push((format!("setup-{n}"), Page::Home, view::Section::General, true));
+    }
     v
+}
+
+/// Every state of the setup screen as pictures, drawn without a window (`--setup-pictures <folder>`).
+pub fn setup_pictures(dir: &str) -> anyhow::Result<()> {
+    setup_screen::pictures(dir)
 }
 
 /// Walks the real window through every stop, in the light and then the dark theme, saving what the app's own
@@ -233,6 +243,9 @@ impl Tour {
     }
     fn onboarding(&self) -> bool {
         self.stops.get(self.i).is_some_and(|s| s.3)
+    }
+    fn stop_name(&self) -> &str {
+        self.stops.get(self.i).map_or("", |s| s.0.strip_prefix("setup-").unwrap_or("key-empty"))
     }
     fn theme(&self) -> &'static str {
         if self.pass == 0 { "light" } else { "dark" }
@@ -442,8 +455,7 @@ struct BrianApp {
     hist_ui: crate::pages::HistUi,
     usage_limits: (u32, u32),
     alert_at: Option<Instant>,
-    onb_key: String,
-    onb_msg: Option<String>,
+    setup: setup_screen::SetupUi,
     vad: Option<crate::vad::EndDetector>,
     vad_cursor: usize,
     hands_free: bool,
@@ -553,8 +565,7 @@ impl BrianApp {
             hist_ui: crate::pages::HistUi::default(),
             usage_limits: (0, 0),
             alert_at: None,
-            onb_key: String::new(),
-            onb_msg: None,
+            setup: Default::default(),
             vad: None,
             vad_cursor: 0,
             hands_free: false,
@@ -649,7 +660,7 @@ impl BrianApp {
     /// The talk key went down (or the bubble was double-clicked). Idle: record a command. A permission
     /// question waiting: record an answer. Busy with nothing to answer: ignored, as before.
     fn begin_talk(&mut self) {
-        if self.recorder.is_some() || matches!(self.pick, Pick::Capturing(_)) {
+        if self.recorder.is_some() || matches!(self.pick, Pick::Capturing(_)) || self.gated() {
             return;
         }
         self.answer_mode = self.confirm.is_some();
@@ -1005,7 +1016,7 @@ impl BrianApp {
 
     fn submit_text(&mut self) {
         let t = self.input.trim().to_string();
-        if t.is_empty() || self.busy || self.recorder.is_some() {
+        if t.is_empty() || self.busy || self.recorder.is_some() || self.gated() {
             return;
         }
         self.input.clear();
@@ -1377,96 +1388,6 @@ impl BrianApp {
     }
 
     /// At 80 % of the daily limit: one notice and one short spoken line, once a day.
-    /// First run: engine, microphone, voice and the optional Firecrawl key. Skippable; Settings can show it again.
-    fn onboarding_screen(&mut self, ui: &mut egui::Ui) {
-        let mut finish: Option<bool> = None;
-        let have_key = self.settings.read().unwrap().resolve_api_key().is_some();
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(egui::RichText::new("Welcome to Brian").size(22.0).strong());
-            view::label_muted(ui, "A few choices to start. You can skip this and change everything later in Settings.");
-            ui.add_space(view::S2);
-            view::card(view::pal::RAISED(), egui::Stroke::new(1.0, view::pal::BORDER())).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(egui::RichText::new("How Brian thinks").strong());
-                for (v, t) in [("gemini", "Gemini (online, needs a key)"), ("local", "Local model (nothing leaves this computer)"), ("gemini_then_local", "Gemini, with the local model as backup")] {
-                    ui.radio_value(&mut self.edit.vision_engine, v.to_string(), t);
-                }
-                if have_key {
-                    view::label_muted(ui, "A Gemini key is already set.");
-                } else {
-                    view::label_muted(ui, "No Gemini key yet. Add it in Settings > General when you have it.");
-                }
-            });
-            ui.add_space(view::S2);
-            view::card(view::pal::RAISED(), egui::Stroke::new(1.0, view::pal::BORDER())).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(egui::RichText::new("Talking").strong());
-                view::label_muted(ui, &format!("Hold {} to talk. Change the key in Settings > Voice.", self.talk_key()));
-                let cur = if self.edit.mic_device.is_empty() { "Default microphone".to_string() } else { self.edit.mic_device.clone() };
-                egui::ComboBox::from_id_salt("onb_mic").selected_text(cur).show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.edit.mic_device, String::new(), "Default microphone");
-                    for m in &self.mics {
-                        ui.selectable_value(&mut self.edit.mic_device, m.clone(), m);
-                    }
-                });
-            });
-            ui.add_space(view::S2);
-            view::card(view::pal::RAISED(), egui::Stroke::new(1.0, view::pal::BORDER())).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(egui::RichText::new("Web reading (optional)").strong());
-                view::label_muted(ui, "A Firecrawl key lets Brian read web pages through the Firecrawl connector. It is kept encrypted for this Windows user only.");
-                ui.add(egui::TextEdit::singleline(&mut self.onb_key).password(true).hint_text("Firecrawl key (optional)").desired_width(f32::INFINITY));
-            });
-            if let Some(m) = &self.onb_msg {
-                ui.add_space(view::S1);
-                ui.label(egui::RichText::new(m).color(view::pal::ERROR()));
-            }
-            ui.add_space(view::S2);
-            ui.horizontal(|ui| {
-                if view::button(ui, "Finish", view::Btn::Primary, None, true, None).clicked() {
-                    finish = Some(true);
-                }
-                if view::button(ui, "Skip for now", view::Btn::Secondary, None, true, None).clicked() {
-                    finish = Some(false);
-                }
-            });
-        });
-        if let Some(apply) = finish {
-            let mut new = self.settings.read().unwrap().clone();
-            if apply {
-                new.vision_engine = self.edit.vision_engine.clone();
-                new.mic_device = self.edit.mic_device.clone();
-                let k = self.onb_key.trim().to_string();
-                if !k.is_empty() {
-                    let mut store = crate::mcp::load_store();
-                    if !store.connectors.iter().any(|c| c.id == "firecrawl") {
-                        let mut c = crate::mcp::preset_firecrawl();
-                        if crate::mcp::vault::set(&c.id, &k).is_ok() {
-                            c.has_key = true;
-                            store.connectors.push(c);
-                            if let Err(e) = crate::mcp::save_store(&store) {
-                                self.onb_msg = Some(format!("Could not save the connector: {e}"));
-                                return;
-                            }
-                        }
-                    }
-                }
-            }
-            new.onboarded = true;
-            self.onb_key.clear();
-            match new.save() {
-                Ok(()) => {
-                    self.agent.apply_settings(&new);
-                    *self.settings.write().unwrap() = new.clone();
-                    self.edit = new;
-                    self.onb_msg = None;
-                }
-                Err(e) => self.onb_msg = Some(format!("Could not save: {e}")),
-            }
-        }
-    }
-
     /// The Remote control page and the phone link: what the page shows, what the phone asked for.
     fn remote_view(&self) -> crate::pages::RemoteView {
         let now = Instant::now();
@@ -1535,11 +1456,13 @@ impl BrianApp {
         let phone_job = crate::remote::job_active();
         let confirm = self.confirm.as_ref().filter(|_| phone_job).map(|(id, d, _)| (*id, view::clip(d, 200), crate::remote::needs_typed_confirm(&self.confirm_kind)));
         let (busy, locked) = (self.busy, crate::remote::session_locked());
+        let setup_needed = !crate::setup::ready(&self.settings.read().unwrap());
         // the phone sees and answers a question only in a job it started itself
         let question = if phone_job { self.agent.open_question() } else { None };
         let events = crate::remote::with(|s| {
             s.live.question = question;
             s.live.busy = busy;
+            s.live.setup_needed = setup_needed;
             s.live.locked = locked;
             s.live.steps = steps;
             s.live.confirm = confirm;
@@ -1551,7 +1474,7 @@ impl BrianApp {
         for ev in events {
             match ev {
                 crate::remote::RemoteEvent::Command { text, device } => {
-                    if self.busy || crate::remote::session_locked() {
+                    if self.gated() || self.busy || crate::remote::session_locked() {
                         crate::remote::with(|s| s.live.reserved = false);
                         continue;
                     }
@@ -2040,6 +1963,10 @@ impl BrianApp {
                         new.allowed = live.allowed.clone();
                         new.push_to_talk = live.push_to_talk.clone();
                         new.bubble_pos = live.bubble_pos;
+                        new.onboarded = live.onboarded;
+                        new.tools_dir = live.tools_dir.clone();
+                        new.setup_later = live.setup_later.clone();
+                        new.setup_mic_ok = live.setup_mic_ok;
                     }
                     match new.save() {
                         Ok(()) => {
@@ -2077,6 +2004,7 @@ impl BrianApp {
                     *self.settings.write().unwrap() = s;
                 }
                 SAct::VoiceChanged => self.apply_voice_now(),
+                SAct::ShowSetup => self.reopen_setup(),
                 SAct::MemEditFact(id, t) => {
                     if let Err(e) = self.agent.memory().ui_edit_fact(&crate::memory::UiAction::from_memory_page(), id, &t, &crate::memory::Now::system()) {
                         self.log_now(Kind::Info, e);
@@ -2435,7 +2363,7 @@ impl eframe::App for BrianApp {
             Page::Activity => self.activity_screen(ui),
             Page::Usage => self.usage_screen(ui),
             Page::Remote => self.remote_screen(ui),
-            Page::Home if self.tour.as_ref().map_or(!self.settings.read().unwrap().onboarded, |t| t.onboarding()) => self.onboarding_screen(ui),
+            Page::Home if self.setup_showing() => self.onboarding_screen(ui),
             Page::Home => self.main_screen(ui, now),
         });
     }

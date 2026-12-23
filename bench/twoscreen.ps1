@@ -40,7 +40,7 @@ function Run-Brian($name, $cmd, $winArg, $mail) {
     if (-not [TS]::Front($mail)) { throw 'setup: the practice mail could not be put in front' }
     $work = Join-Path $PSScriptRoot "work\ts-$name"; New-Item -ItemType Directory $work -Force | Out-Null; $script:profiles += $work
     Copy-Item $Exe "$work\brian.exe"
-    Set-Content "$work\settings.toml" "bubble = false`r`nvoice_on = false`r`npermission_mode = `"ask`"`r`nstt = `"off`"`r`n" -Encoding ASCII
+    Set-Content "$work\settings.toml" "onboarded = true`r`nbubble = false`r`nvoice_on = false`r`npermission_mode = `"ask`"`r`nstt = `"off`"`r`n" -Encoding ASCII
     $a = '--text "' + $cmd + '"'; if ($winArg) { $a += ' --window "' + $winArg + '"' }
     $before = [TS]::Rect($mail) -join ','
     $p = Start-Process "$work\brian.exe" -ArgumentList $a -WorkingDirectory $work -WindowStyle Hidden -PassThru -RedirectStandardOutput "$out\$name.txt" -RedirectStandardError "$out\$name.err"

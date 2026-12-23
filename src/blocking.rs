@@ -122,7 +122,8 @@ mod after26_tests {
     #[test]
     fn tour_visits_every_page_section_and_the_first_run_screen() {
         let s = crate::ui::tour_stops();
-        assert_eq!(s.len(), 2 + 3 + crate::view::Section::ALL.len());
+        assert_eq!(s.iter().filter(|x| !x.0.starts_with("setup-")).count(), 2 + 3 + crate::view::Section::ALL.len());
+        assert!(s.iter().any(|x| x.3 && x.0 == "setup-speech-downloading") && s.iter().any(|x| x.0 == "setup-ready-done"));
         assert!(s.iter().any(|x| x.3 && x.0 == "first-run"));
         assert!(s.iter().any(|x| x.0 == "settings-advanced") && s.iter().any(|x| x.0 == "remote-control"));
     }
