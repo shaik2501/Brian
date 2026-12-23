@@ -4,6 +4,7 @@ mod screenlock;
 mod watch;
 mod screenmap;
 mod mapcmd;
+mod formfill;
 mod blocking;
 mod files;
 mod routines;

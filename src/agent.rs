@@ -793,7 +793,17 @@ pub fn system_text() -> String {
     if !jt.chat {
         cut("CHAT JOBS:", "COMMITS:");
     }
+    if crate::watch::enabled() {
+        s.push_str(crate::formfill::PROMPT);
+    }
     s
+}
+
+/// With "Watch the screen" on, the backup model is asked sooner, while it has requests to spare.
+const EARLY_BACKUP_MS: u64 = 3000;
+
+fn backup_after(configured_ms: u64, watching: bool, spare: bool) -> u64 {
+    if watching && spare && configured_ms > 0 { configured_ms.min(EARLY_BACKUP_MS) } else { configured_ms }
 }
 
 fn build_body(s: &Settings, contents: &[Value], think: bool, level: &str) -> Value {
@@ -962,10 +972,11 @@ async fn call_model(mdl: &dyn Model, key: &str, s: &Settings, sh: &Shared, em: &
             anyhow::bail!("request cap reached ({} requests, BRIAN_MAX_REQUESTS)", gemini::request_cap().unwrap_or(0));
         }
         let hedge = s.hedge_after_ms > 0 && backup;
+        let after_ms = backup_after(s.hedge_after_ms, crate::watch::enabled(), backup && gemini::has_budget(&order[idx + 1], s.rpm_limit.saturating_sub(5)));
         let first = if hedge {
             tokio::select! {
                 r = &mut primary => Some(r),
-                _ = tokio::time::sleep(Duration::from_millis(s.hedge_after_ms)) => None,
+                _ = tokio::time::sleep(Duration::from_millis(after_ms)) => None,
             }
         } else {
             Some((&mut primary).await)
@@ -973,7 +984,7 @@ async fn call_model(mdl: &dyn Model, key: &str, s: &Settings, sh: &Shared, em: &
         let res = match first {
             Some(r) => r,
             None => {
-                em.log(format!("{} slow (>{} ms); hedging with {}", order[idx], s.hedge_after_ms, order[idx + 1]));
+                em.log(format!("{} slow (>{} ms); hedging with {}", order[idx], after_ms, order[idx + 1]));
                 consumed = 2;
                 gemini::REQ_HEDGES.fetch_add(1, Ordering::SeqCst);
                 let secondary = try_model(mdl, key, s, sh, em, contents, &order[idx + 1], level);
@@ -3064,6 +3075,15 @@ mod hybrid_tests {
     }
 
     #[test]
+    fn the_backup_model_is_asked_sooner_only_while_watching_and_with_requests_to_spare() {
+        assert_eq!(backup_after(5000, false, true), 5000);
+        assert_eq!(backup_after(5000, true, false), 5000);
+        assert_eq!(backup_after(5000, true, true), 3000);
+        assert_eq!(backup_after(0, true, true), 0);
+        assert!(!serde_json::to_string(&tools::declarations()).unwrap().contains(crate::formfill::TOOL));
+    }
+
+    #[test]
     fn the_watcher_ends_the_wait_only_on_a_change_that_settled() {
         assert_eq!(settled(0.3, true, false, 220, 250, 2500), Some(true));
         assert_eq!(settled(0.3, false, false, 900, 250, 2500), None, "still drawing");
@@ -4947,6 +4967,93 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
             }};
         }
 
+        // one call of a model reply: a form is carried out field by field, each click and type checked like any other
+        macro_rules! dispatch {
+            ($name:expr, $args:expr) => {{
+                let name: &str = $name;
+                let args: &Value = $args;
+                if name != crate::formfill::TOOL || !s.hybrid || abort_rest || finished.is_some() {
+                    handle_call!(name, args);
+                } else {
+                    let first_response = responses.len();
+                    let mut filled = 0usize;
+                    let mut stop: Option<String> = None;
+                    match crate::formfill::parse(args) {
+                        Err(e) => stop = Some(e),
+                        Ok(fields) => {
+                            let hw = windows::Win32::Foundation::HWND(tgt.hwnd as *mut _);
+                            let area = (frame.screen_x, frame.screen_y, frame.screen_w, frame.screen_h);
+                            let look = || -> Option<Vec<crate::formfill::Seen>> {
+                                let v = uia::collect_in(hw, area, crate::screenmap::FULL, ELEMENT_BUDGET).ok()?;
+                                Some(v.iter().map(|e| (e.ctype.to_string(), e.name.clone(), e.dialog)).collect())
+                            };
+                            let before = look();
+                            for f in &fields {
+                                let Some(i) = elems.iter().position(|e| e.id as i64 == f.id && matches!(e.ctype, "Edit" | "ComboBox") && !e.synthetic) else {
+                                    stop = Some(format!("element {} is not a text field in the list", f.id));
+                                    break;
+                                };
+                                // the field as it is now: earlier typing may have moved it
+                                let el = elems[i].el.clone();
+                                let secret = unsafe { el.CurrentIsPassword() }.map_or(true, |b| b.as_bool());
+                                let enabled = unsafe { el.CurrentIsEnabled() }.is_ok_and(|b| b.as_bool());
+                                let (Some((x, y)), Some(r), false, true) = (uia::element_center(&el), uia::element_rect(&el), secret, enabled) else {
+                                    stop = Some(format!("the field '{}' is gone, disabled or a password field", elems[i].name));
+                                    break;
+                                };
+                                elems[i].cx = x;
+                                elems[i].cy = y;
+                                elems[i].rect = r;
+                                if tgt.hwnd == 0 || apps::root_at_point(x, y) != tgt.hwnd {
+                                    stop = Some(format!("something is on top of the field '{}'", elems[i].name));
+                                    break;
+                                }
+                                let field_name = elems[i].name.clone();
+                                for (sub, a) in [("click_element", json!({"id": f.id})), ("type_text", json!({"text": f.text, "replace": f.replace}))] {
+                                    for _ in 0..1 {
+                                        handle_call!(sub, &a);
+                                    }
+                                    if step_problem || abort_rest {
+                                        break;
+                                    }
+                                }
+                                if step_problem || abort_rest {
+                                    stop = Some(format!("the field '{field_name}' could not be filled: {}", responses.last().map_or(String::new(), |r| r.to_string().chars().take(300).collect())));
+                                    break;
+                                }
+                                filled += 1;
+                                let (sm, _) = settle(sh, sel, prev_thumb.clone(), fg0, s.settle_ms, s.max_settle_ms.max(s.settle_ms));
+                                settle_total += sm;
+                                if !crate::formfill::took(uia::value_of(&el).as_deref(), &f.text) {
+                                    stop = Some(format!("the field '{field_name}' does not read back as typed; check it"));
+                                    break;
+                                }
+                                match (&before, look()) {
+                                    (Some(b), Some(now)) => stop = crate::formfill::surprise(b, &now),
+                                    _ => stop = Some("the screen could not be checked".to_string()),
+                                }
+                                if stop.is_some() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    // one answer for the one call: the model's history holds only fill_form
+                    responses.truncate(first_response);
+                    let note = match stop {
+                        None => format!("filled {filled} fields; each read back as typed"),
+                        Some(why) => {
+                            em.log(format!("Form: stopped after {filled} fields: {why}"));
+                            // what was to follow (Send and the like) waits until the model has looked
+                            abort_rest = true;
+                            format!("filled {filled} fields, then stopped: {why}. Look at the screen, deal with it, and fill the rest")
+                        }
+                    };
+                    responses.push(fr(name, &note, Some(step_changed)));
+                }
+            }};
+        }
+
         // ---- a saved routine: the next step comes from the saved list, checked against what is on the screen ----
         let mut streamed = false;
         let mut replay_call: Option<(String, Value)> = None;
@@ -5056,7 +5163,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                                 first_call_ms.get_or_insert(tm.elapsed().as_millis());
                                 let cname = fc["name"].as_str().unwrap_or("").to_string();
                                 let cargs = fc["args"].clone();
-                                handle_call!(&cname, &cargs);
+                                dispatch!(&cname, &cargs);
                             }
                         }
                     },
@@ -5112,7 +5219,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                     calls_n += 1;
                     let cname = fc["name"].as_str().unwrap_or("").to_string();
                     let cargs = fc["args"].clone();
-                    handle_call!(&cname, &cargs);
+                    dispatch!(&cname, &cargs);
                 }
             }
         }

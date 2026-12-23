@@ -279,6 +279,12 @@ pub fn declarations() -> Value {
             !(PAGE_TOOL_NAMES.contains(&n) && !page) && !(n == "files" && !jt.files) && !(n == "wait_for_reply" && !jt.chat) && !(n == "switch_monitor" && !jt.monitors)
         });
     }
+    // filling a whole form in one reply: with "Watch the screen" on only
+    if crate::watch::enabled() {
+        if let Some(a) = v[0]["functionDeclarations"].as_array_mut() {
+            a.push(crate::formfill::declaration());
+        }
+    }
     let extra = crate::mcp::offered_decls();
     if !extra.is_empty() {
         if let Some(a) = v[0]["functionDeclarations"].as_array_mut() {
