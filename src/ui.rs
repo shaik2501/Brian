@@ -2006,6 +2006,7 @@ fn retry_line(_key: &str) -> String {
 pub fn progress_line(status: &str) -> Option<&'static str> {
     match status {
         "Transcribing" => Some("Listening to what you said\u{2026}"),
+        "Getting ready" => Some("Getting ready\u{2026}"),
         "Capturing screen" => Some("Looking at the screen\u{2026}"),
         "Acting" => Some("Working on it\u{2026}"),
         "Paused. I'll continue when you stop." => Some("Paused. I'll continue when you stop."),

@@ -2511,6 +2511,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                         em.send(AgentEvent::Error("I didn't catch that.".into()));
                         return Ok(());
                     }
+                    em.send(AgentEvent::Status("Getting ready".into()));
                     Command::Text(text)
                 }
                 Err(e) => {
@@ -2574,7 +2575,11 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
         }
         sh.memory.begin_job();
     }
-    let mut tgt = match decide_target(s, sh, em, &user_cmd) {
+    crate::runlog::line("choosing the window");
+    let tc = Instant::now();
+    let decided = decide_target(s, sh, em, &user_cmd);
+    crate::runlog::line(&format!("window choice done in {} ms", tc.elapsed().as_millis()));
+    let mut tgt = match decided {
         Ok(t) => t,
         Err(q) => {
             let summary = match q.strip_prefix(NO_ANSWER) {

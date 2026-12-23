@@ -15,7 +15,8 @@ fn wide(s: &str) -> Vec<u16> {
 
 pub fn title_of(h: HWND) -> String {
     let mut buf = [0u16; 512];
-    let n = unsafe { GetWindowTextW(h, &mut buf) };
+    // never sends WM_GETTEXT: a window of our own process whose thread doesn't pump (wgpu's) would block for ever
+    let n = unsafe { InternalGetWindowText(h, &mut buf) };
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 

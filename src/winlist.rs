@@ -27,6 +27,10 @@ pub fn scene() -> Scene {
     unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL {
         let v = unsafe { &mut *(lp.0 as *mut Vec<Win>) };
         unsafe {
+            // hidden windows never belong in the scene (see `keep_window`): don't touch them at all
+            if !IsWindowVisible(h).as_bool() {
+                return BOOL(1);
+            }
             let title = apps::title_of(h);
             let class = apps::class_of(h);
             let shell = matches!(class.as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Progman" | "WorkerW");
@@ -310,4 +314,35 @@ pub fn rect_of(id: isize) -> (i32, i32, i32, i32) {
         let _ = GetWindowRect(hw(id), &mut r);
     }
     (r.left, r.top, r.right, r.bottom)
+}
+
+#[cfg(test)]
+mod silent_window_tests {
+    use super::*;
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+    use windows::core::w;
+
+    /// wgpu keeps a hidden window of Brian's own process on a thread that never pumps messages.
+    #[test]
+    fn a_window_that_never_answers_does_not_block_scene_or_title() {
+        let (made_tx, made_rx) = channel::<isize>();
+        let (quit_tx, quit_rx) = channel::<()>();
+        let owner = std::thread::spawn(move || unsafe {
+            let h = CreateWindowExW(Default::default(), w!("STATIC"), w!("silent test window"), WS_OVERLAPPED, 0, 0, 100, 100, None, None, None, None).unwrap();
+            made_tx.send(h.0 as isize).unwrap();
+            let _ = quit_rx.recv(); // no message loop
+            let _ = DestroyWindow(h);
+        });
+        let id = made_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (done_tx, done_rx) = channel::<String>();
+        std::thread::spawn(move || {
+            let _ = scene();
+            let _ = done_tx.send(apps::title_of(hw(id)));
+        });
+        let got = done_rx.recv_timeout(Duration::from_secs(2));
+        drop(quit_tx);
+        owner.join().unwrap();
+        assert_eq!(got.expect("scene/title_of blocked on a window that does not answer"), "silent test window");
+    }
 }
