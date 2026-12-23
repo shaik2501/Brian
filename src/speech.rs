@@ -8,7 +8,24 @@
 //! takes focus, is excluded from screen capture and is hidden for the instant of Brian's own clicks.
 
 use crate::overlay::{load_font, paint, rounded_rect};
-use crate::view::dark as pal;
+/// The box is always light, whatever the app's or Windows' theme: the app's light palette, fixed.
+mod pal {
+    use egui::Color32;
+    const fn c(r: u8, g: u8, b: u8) -> Color32 {
+        Color32::from_rgb(r, g, b)
+    }
+    pub const RAISED: Color32 = c(0xFF, 0xFF, 0xFF);
+    pub const PANEL: Color32 = c(0xFF, 0xFF, 0xFF);
+    pub const HOVER: Color32 = c(0xEA, 0xE7, 0xDF);
+    pub const BORDER: Color32 = c(0xD6, 0xD3, 0xCC);
+    pub const TEXT: Color32 = c(0x22, 0x21, 0x1F);
+    pub const MUTED: Color32 = c(0x5C, 0x59, 0x53);
+    pub const ACCENT: Color32 = c(0x3F, 0x6F, 0xB5);
+    pub const ACCENT_HOVER: Color32 = c(0x2D, 0x52, 0x88);
+    pub const ON_ACCENT: Color32 = c(0xFF, 0xFF, 0xFF);
+    pub const WARNING: Color32 = c(0x94, 0x59, 0x0B);
+    pub const ERROR: Color32 = c(0xB3, 0x41, 0x2F);
+}
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -418,7 +435,7 @@ pub fn render_box(font: &ab_glyph::FontVec, l: &BoxLayout, u: f32, side: Side, t
     let fill = if l.perm { pal::RAISED } else { pal::PANEL };
     let border = if l.perm { rgb(pal::WARNING) } else { rgb(pal::BORDER) };
     // soft shadow
-    let mut sp = paint([7, 8, 10], 0.35);
+    let mut sp = paint([0, 0, 0], 0.16);
     sp.anti_alias = true;
     pm.fill_path(&rounded_rect(x0, 2.0 * u, bw, bh - 2.0 * u, RADIUS * u), &sp, FillRule::Winding, Transform::identity(), None);
     pm.fill_path(&rounded_rect(x0, 0.0, bw, bh - 1.0, RADIUS * u), &paint(rgb(fill), 1.0), FillRule::Winding, Transform::identity(), None);
@@ -885,6 +902,29 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore]
+    fn render_light_box_pictures() {
+        let font = load_font().expect("font");
+        let long = "I looked through your downloads and found three invoices from last month. The newest one is from the electricity company and is due on Friday. I left the files where they are and did not change anything.";
+        let perm = Content::Perm(PermContent { id: 1, desc: "Send this message?\nTo: Sam\nAre we still on for lunch tomorrow?".into(), remember: Some("send messages to Sam".into()), hint: "Hold F9 and say allow or deny".into() });
+        let short = Content::Text { kind: BoxKind::Say, text: "Done. Notepad is open.".into() };
+        let long = Content::Text { kind: BoxKind::Say, text: long.into() };
+        for (name, c, hover) in [("short", short, None), ("long", long, None), ("permission", perm, Some(Hit::Deny))] {
+            let l = layout(&font, &c, 600.0);
+            let pm = render_box(&font, &l, 1.5, Side::Right, 40, hover);
+            let (w, h) = (pm.width(), pm.height());
+            // over a white window on the left and a dark one on the right
+            let mut out = Pixmap::new(2 * w + 60, h + 40).unwrap();
+            out.fill(tiny_skia::Color::from_rgba8(255, 255, 255, 255));
+            out.fill_path(&rounded_rect(w as f32 + 30.0, 0.0, w as f32 + 30.0, h as f32 + 40.0, 0.0), &paint([20, 23, 28], 1.0), FillRule::Winding, Transform::identity(), None);
+            for x in [15, w as i32 + 45] {
+                out.draw_pixmap(x, 20, pm.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+            }
+            out.save_png(format!(r"E:\Brian\bench\live44\box-{name}.png")).unwrap();
+        }
+    }
+
     use super::*;
 
     /// 7 px per character, so layouts are deterministic without a system font.
