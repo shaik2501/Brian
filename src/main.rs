@@ -4,6 +4,7 @@ mod screenlock;
 mod watch;
 mod screenmap;
 mod mapcmd;
+mod webjob;
 mod formfill;
 #[cfg(test)]
 mod simdesk;

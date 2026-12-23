@@ -330,6 +330,10 @@ impl AgentHandle {
                     with_second_press(|g| g.clear());
                     uia::forget_dropdown();
                     focus_begin(if home_is_brian { 0 } else { home });
+                    OWN_WINDOW.store(0, Ordering::SeqCst);
+                    NAV_IN_PLACE.store(false, Ordering::SeqCst);
+                    PAGE_OPENED.store(false, Ordering::SeqCst);
+                    *PLACE_NEW.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     crate::profiles::set_job(None);
                     crate::screenlock::set(None);
                     sh.fixed_mon.store(false, Ordering::SeqCst);
@@ -359,6 +363,7 @@ impl AgentHandle {
                     crate::watch::set_job(false);
                     crate::screenmap::look_ahead();
                     focus_covered(0);
+                    close_leftover(sh.last_target.load(Ordering::SeqCst));
                     crate::profiles::set_job(None);
                     focus_tick(sh.last_target.load(Ordering::SeqCst), false, &|m| em.log(m));
                     crate::screenlock::set(None);
@@ -1324,6 +1329,15 @@ fn note_field_click(action: &Action, direct: Option<usize>, elems: &[uia::Elem])
         }
     }
 }
+/// The window Brian opened for a named profile in this job.
+static OWN_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+/// open_url used the working window's own tab: there is no new window to adopt.
+static NAV_IN_PLACE: AtomicBool = AtomicBool::new(false);
+/// An address or a browser was opened in this step: the page has to draw before it is looked at.
+static PAGE_OPENED: AtomicBool = AtomicBool::new(false);
+/// The job's screen (and half of it), so a new browser window is moved the moment it exists.
+static PLACE_NEW: Mutex<Option<(usize, Option<(i32, i32)>)>> = Mutex::new(None);
+
 /// Windows scene from before a launch, open or focus action
 static PRE_SCENE: Mutex<Option<crate::target::Scene>> = Mutex::new(None);
 /// The job's last action on the screen: the windows before it, the working window then, and whether it was a press.
@@ -1499,8 +1513,17 @@ fn wait_new_browser_window(before: &[isize]) -> String {
     let title = |id: isize| apps::title_of(windows::Win32::Foundation::HWND(id as *mut _));
     let mut seen: Option<(isize, String, Instant)> = None;
     while t0.elapsed() < Duration::from_secs(8) {
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(if seen.is_none() { 20 } else { 100 }));
         let Some(id) = seen.as_ref().map(|s| s.0).or_else(|| browser_windows().into_iter().find(|w| !before.contains(w))) else { continue };
+        if seen.is_none() {
+            // onto the job's screen now, not once its page has loaded
+            if let Some((mon, span)) = *PLACE_NEW.lock().unwrap_or_else(|e| e.into_inner()) {
+                let sc = winlist::scene();
+                if let Some(op) = sc.find(id).and_then(|w| crate::target::planned_move(&sc, w, mon, span)) {
+                    winlist::apply(&op);
+                }
+            }
+        }
         let t = title(id);
         match &seen {
             Some((_, old, since)) if *old == t => {
@@ -1649,7 +1672,115 @@ fn open_profile(tgt: &mut TargetCtx, sh: &Shared, em: &Emitter, dir: &str) -> Op
     if let Some(msg) = adopt_new_window(tgt, sh, em, "chrome") {
         return Some(msg.strip_prefix(NO_ANSWER).unwrap_or(&msg).to_string());
     }
+    OWN_WINDOW.store(tgt.hwnd, Ordering::SeqCst);
     (tgt.hwnd == 0).then(|| "I couldn't open a Chrome window for that profile.".into())
+}
+
+/// Close the blank window Brian opened and then did not use.
+fn close_leftover(ended_in: isize) {
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+    let own = OWN_WINDOW.swap(0, Ordering::SeqCst);
+    if own == 0 || !winlist::exists(own) {
+        return;
+    }
+    let h = windows::Win32::Foundation::HWND(own as *mut _);
+    if crate::webjob::leftover_blank(own, ended_in, &apps::title_of(h)) {
+        unsafe {
+            let _ = PostMessageW(Some(h), WM_CLOSE, Default::default(), Default::default());
+        }
+        crate::runlog::line("closed the blank window Brian had opened and not used");
+    }
+}
+
+/// Type the address into the working window's blank tab; the focus is held only for the keys.
+fn navigate_in_place(sh: &Shared, em: &Emitter, url: &str, s: &Settings, tgt: &TargetCtx) -> anyhow::Result<String> {
+    let u = url.trim();
+    let low = u.to_lowercase();
+    anyhow::ensure!((low.starts_with("http://") || low.starts_with("https://")) && !u.contains(char::is_whitespace), "open_url only accepts http/https URLs without spaces");
+    wait_for_gap(sh, em);
+    anyhow::ensure!(!stopped(sh), "stopped");
+    let h = windows::Win32::Foundation::HWND(tgt.hwnd as *mut _);
+    let before = apps::title_of(h);
+    let prev = winlist::root(apps::fg().0 as isize);
+    anyhow::ensure!(bring_working_forward(em, tgt.hwnd), "the working window could not take focus, so the address was not typed");
+    let front = || crate::target::may_send_keys(tgt.hwnd, winlist::root(apps::fg().0 as isize));
+    let typed = (|| -> anyhow::Result<()> {
+        anyhow::ensure!(front(), "the active window changed; the address was not typed");
+        input::press_keys("ctrl+l")?;
+        std::thread::sleep(Duration::from_millis(80));
+        anyhow::ensure!(front(), "the active window changed; the address was not typed");
+        input::type_text(u, s.type_delay_ms)?;
+        anyhow::ensure!(front(), "the active window changed; Enter was not pressed");
+        input::press_keys("enter")
+    })();
+    if prev != tgt.hwnd {
+        let _ = give_back(prev, tgt.hwnd);
+    }
+    typed?;
+    NAV_IN_PLACE.store(true, Ordering::SeqCst);
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(5) && apps::title_of(h) == before && !stopped(sh) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok("opened the address in the working window's own tab. The page may still be loading; Brian waits for it, so do not call wait.".into())
+}
+
+/// After opening an address or a browser: wait until the page has drawn and holds still, 8 s at most.
+fn wait_drawn(sh: &Shared, sel: screen::Sel, hwnd: isize) -> u128 {
+    let t0 = Instant::now();
+    let h = if hwnd != 0 { hwnd } else { winlist::root(apps::fg().0 as isize) };
+    if !winlist::is_browser_exe(&apps::exe_of(windows::Win32::Foundation::HWND(h as *mut _))) {
+        return 0;
+    }
+    let mut prev: Option<screen::Fine> = None;
+    let mut calm = 0;
+    while t0.elapsed() < Duration::from_secs(8) && !stopped(sh) {
+        let Ok(cur) = screen::fine(sel, Some(crate::webjob::content_region(visible_rect(h)))) else { break };
+        let ok = crate::webjob::drawn(&cur.luma) && prev.as_ref().is_some_and(|p| crate::webjob::still(&p.luma, &cur.luma));
+        calm = if ok { calm + 1 } else { 0 };
+        if calm >= 3 {
+            break;
+        }
+        prev = Some(cur);
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    t0.elapsed().as_millis()
+}
+
+/// Text to be typed with no field selected: the one search field of the page is selected for it.
+fn select_search_field(em: &Emitter, command: &str, text: &str, elems: &[uia::Elem], hwnd: isize) {
+    if hwnd == 0 || !crate::webjob::meant_for_search(command, text) {
+        return;
+    }
+    let in_front = winlist::root(apps::fg().0 as isize) == hwnd;
+    let none_selected = if in_front {
+        uia::focused_probe().is_some_and(|p| !crate::clickguard::can_type_into(p.0, true, uia::focused_value_writable()))
+    } else {
+        LAST_EDIT.lock().unwrap().is_none()
+    };
+    if !none_selected {
+        return;
+    }
+    let listed: Vec<(&str, &str)> = elems.iter().map(|e| (if e.synthetic { "" } else { e.ctype }, e.name.as_str())).collect();
+    let Some(e) = crate::webjob::search_field(&listed).map(|i| &elems[i]) else { return };
+    *LAST_EDIT.lock().unwrap() = Some(SendEl(e.name.clone(), e.el.clone()));
+    if in_front {
+        uia::refocus(&e.name, &e.el);
+    }
+    em.log("No field was selected: the page's one search field was taken");
+}
+
+/// The controls of the window with their places, for the video checks.
+fn shown_controls(hwnd: isize, frame: &screen::Frame) -> Vec<(&'static str, String, i32, i32)> {
+    let h = if hwnd != 0 { hwnd } else { winlist::root(apps::fg().0 as isize) };
+    let hw = windows::Win32::Foundation::HWND(h as *mut _);
+    if !winlist::is_browser_exe(&apps::exe_of(hw)) {
+        return Vec::new();
+    }
+    let r = visible_rect(h);
+    let (w, hh) = ((r.2 - r.0).max(1), (r.3 - r.1).max(1));
+    let Ok(v) = uia::collect_in(hw, (frame.screen_x, frame.screen_y, frame.screen_w, frame.screen_h), crate::screenmap::FULL, ELEMENT_BUDGET) else { return Vec::new() };
+    v.into_iter().map(|e| (e.ctype, e.name, (e.cx - r.0) * 100 / w, (e.cy - r.1) * 100 / hh)).collect()
 }
 
 fn decide_target(s: &Settings, sh: &Shared, em: &Emitter, cmd: &str, screen_words: &str) -> Result<TargetCtx, String> {
@@ -1972,6 +2103,12 @@ fn begin_working(tgt: &TargetCtx, sh: &Shared) {
 
 /// After a successful launch, open or focus action: find the window, place it, hand the focus back.
 fn adopt_after(action: &Action, tgt: &mut TargetCtx, sh: &Shared, em: &Emitter) -> Option<String> {
+    if NAV_IN_PLACE.swap(false, Ordering::SeqCst) {
+        PRE_SCENE.lock().unwrap().take();
+        winlist::NEW_ASKED.store(false, Ordering::SeqCst);
+        focus_tick(tgt.hwnd, false, &|m| em.log(m));
+        return None;
+    }
     let hint = match action {
         Action::LaunchApp { name } => name.clone(),
         Action::FocusWindow { title } => title.clone(),
@@ -1995,7 +2132,7 @@ fn adopt_new_window(tgt: &mut TargetCtx, sh: &Shared, em: &Emitter, hint: &str) 
         &mut || (winlist::scene(), winlist::root(apps::fg().0 as isize)),
         &mut || t0.elapsed().as_millis(),
         &mut || {
-            std::thread::sleep(Duration::from_millis(150));
+            std::thread::sleep(Duration::from_millis(if new_only { 20 } else { 150 }));
             !stopped(sh)
         },
     );
@@ -2108,6 +2245,12 @@ fn guarded_inner(sh: &Shared, em: &Emitter, action: &Action, frame: &screen::Fra
         Action::Click { .. } => s.cursor_mode == "real",
         _ => false,
     };
+    if let Action::OpenUrl { url, .. } = action {
+        let title = apps::title_of(windows::Win32::Foundation::HWND(tgt.hwnd as *mut _));
+        if crate::webjob::nav_in_place(crate::profiles::job().is_some(), OWN_WINDOW.load(Ordering::SeqCst), tgt.hwnd, &title) {
+            return navigate_in_place(sh, em, url, s, tgt);
+        }
+    }
     if let (Action::OpenUrl { url, .. }, true, Some(u)) = (action, tgt.new_window, tgt.user_win) {
         wait_for_gap(sh, em);
         let before = browser_windows();
@@ -2453,6 +2596,7 @@ impl crate::files::Io for AgentIo<'_> {
 fn guarded_execute(sh: &Shared, em: &Emitter, action: &Action, frame: &screen::Frame, s: &Settings, elem: Option<&uia::Elem>, tgt: &TargetCtx) -> anyhow::Result<String> {
     let act = ActingGuard::new();
     crate::watch::mark();
+    *PLACE_NEW.lock().unwrap_or_else(|e| e.into_inner()) = tgt.sep_mon.map(|m| (m, tgt.sep_span));
     if matches!(action, Action::OpenUrl { .. } | Action::LaunchApp { .. } | Action::FocusWindow { .. }) {
         winlist::NEW_ASKED.store(false, Ordering::SeqCst);
         *PRE_SCENE.lock().unwrap() = Some(winlist::scene());
@@ -2505,6 +2649,9 @@ fn guarded_execute(sh: &Shared, em: &Emitter, action: &Action, frame: &screen::F
     apps::set_keep_focus(false);
     drop(guard);
     drop(act);
+    if r.is_ok() && matches!(action, Action::OpenUrl { .. } | Action::LaunchApp { .. }) {
+        PAGE_OPENED.store(true, Ordering::SeqCst);
+    }
     let mut field: Option<String> = None;
     let mut options_note = String::new();
     if matches!(action, Action::Click { .. }) && r.is_ok() && tgt.hwnd != 0 {
@@ -3146,6 +3293,17 @@ fn test_memory() -> Arc<crate::memory::Memory> {
 
 #[cfg(test)]
 mod hybrid_tests {
+    #[test]
+    fn a_window_that_does_not_fill_the_screen_is_never_nearly_blank() {
+        // the recorded run: a 2080x1360 window on a 2560x1440 screen covers 77% of it, so the 90% rule for emptied
+        // pages could not apply to a page still loading in it; the window's own content is judged instead
+        let (w, h) = (crate::screen::THUMB_W, crate::screen::THUMB_H);
+        let thumb: Vec<u8> = (0..w * h).map(|i| if i % w < w * 2080 / 2560 && i / w < h * 1360 / 1440 { 15 } else { 90 + (i % 7) as u8 * 20 }).collect();
+        assert!(!super::nearly_blank(&thumb));
+        let content: Vec<u8> = vec![15; 20_000];
+        assert!(!crate::webjob::drawn(&content), "the content alone says so");
+    }
+
     use super::*;
     use crate::mapcmd::Want;
 
@@ -3507,6 +3665,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
     let mut total_actions = 0u32;
     let mut prev_step_changed = false;
     let mut done_rejected = false;
+    let mut play_rejected = false;
     let mut recent_acts: Vec<crate::clickguard::ActionEvt> = Vec::new();
     let mut state_rounds = 0u32;
     let mut commit_unchanged: Option<String> = None;
@@ -3839,6 +3998,9 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                     }
                 };
                 let mut direct: Option<usize> = None;
+                if let Action::TypeText { text, .. } = &action {
+                    select_search_field(em, &sess.user_text, text, &elems, tgt.hwnd);
+                }
                 let mut action = match action {
                     Action::ClickElement { id } => match elems.iter().position(|e| e.id as i64 == id) {
                         Some(i) => {
@@ -4298,7 +4460,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                         responses.push(fr(name, &format!("rejected: {msg}"), None));
                         continue;
                     }
-                    Action::Done { summary, expect, .. } if s.local_verify && step_actions > 0 && !step_problem && expect.as_ref().is_some_and(|e| !e.is_empty()) => {
+                    Action::Done { summary, expect, .. } if s.local_verify && step_actions > 0 && !step_problem && expect.as_ref().is_some_and(|e| !e.is_empty()) && !crate::webjob::play_command(&sess.user_text) => {
                         let e = expect.clone().unwrap();
                         if tools::eval_expect(&e, &pre_ctx) == Some(true) {
                             em.log("done.expect was already true before the actions; ignoring it");
@@ -4329,6 +4491,23 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                         continue;
                     }
                     Action::Done { summary, .. } => {
+                        if crate::webjob::play_command(&sess.user_text) {
+                            let found = shown_controls(tgt.hwnd, &frame);
+                            let shown: Vec<crate::webjob::Shown> = found.iter().map(|c| crate::webjob::Shown { kind: c.0, name: &c.1, x: c.2, y: c.3 }).collect();
+                            if crate::webjob::ad_showing(&shown) {
+                                // the task is done: the video follows the ad by itself
+                                finished = Some(crate::webjob::AD_FIRST.to_string());
+                                responses.push(fr(name, "ok", None));
+                                continue;
+                            }
+                            if crate::webjob::video_paused(&shown) && !play_rejected {
+                                play_rejected = true;
+                                step_problem = true;
+                                em.log("Rejected done: the video is not playing");
+                                responses.push(fr(name, "rejected: the video is paused. Start it, then call done", None));
+                                continue;
+                            }
+                        }
                         let changed_recent = step_changed || prev_step_changed;
                         let field_now = LAST_EDIT.lock().unwrap().as_ref().and_then(|SendEl(_, e)| uia::value_of(e));
                         let typed_ok = !changed_recent && crate::clickguard::typed_confirmed(&recent_acts, field_now.as_deref());
@@ -5423,6 +5602,12 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
         if step_actions > 0 {
             let (sm, _) = settle(sh, sel, prev_thumb.take(), fg0, s.settle_ms, s.max_settle_ms.max(s.settle_ms));
             settle_total += sm;
+            if PAGE_OPENED.swap(false, Ordering::SeqCst) {
+                let drawn = wait_drawn(sh, pick_sel(s, sh), tgt.hwnd);
+                settle_total += drawn;
+                em.log(format!("Waited {drawn} ms for the page to draw"));
+                prev_thumb = screen::thumb(sel).ok();
+            }
             em.log(format!("Settle {settle_total} ms (step {step})"));
         }
         em.log(format!(
