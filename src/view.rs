@@ -381,6 +381,7 @@ pub struct ConfirmInfo<'a> {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum UiAct {
+    ToggleListening,
     Run,
     Stop,
     OpenSettings,
@@ -413,6 +414,8 @@ pub struct MainView<'a> {
     pub reduce_motion: bool,
     /// a fact Brian just saved, with its undo id
     pub saved: Option<(u64, &'a str)>,
+    /// listening without the talk key is on
+    pub standby: bool,
 }
 
 fn status_icon(face: Face) -> (Icon, Color32) {
@@ -434,7 +437,7 @@ pub fn main_screen(ui: &mut Ui, v: &mut MainView) -> Vec<UiAct> {
     let compact_goal = !v.rows.is_empty() || v.busy || v.confirm.is_some() || v.recording || v.say.is_some();
     let t = ui.ctx().animate_bool_with_time_and_easing(ui.id().with("hdr_compact"), compact_goal, if v.reduce_motion { 0.0 } else { 0.28 }, egui::emath::easing::cubic_out);
     let lerp = |a: f32, b: f32| a + (b - a) * t;
-    let status_txt = if v.status == "Idle" { "Ready" } else { v.status };
+    let status_txt = if v.status == "Idle" { if v.standby { "Listening" } else { "Ready" } } else { v.status };
     let (hrect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), lerp(184.0, 56.0)), Sense::hover());
     let fs = lerp(136.0, 52.0);
     let fc = Pos2::new(lerp(hrect.center().x, hrect.left() + fs / 2.0), lerp(hrect.top() + fs / 2.0 + 8.0, hrect.top() + fs / 2.0 + 2.0));
@@ -477,7 +480,7 @@ pub fn main_screen(ui: &mut Ui, v: &mut MainView) -> Vec<UiAct> {
     }
     ui.add_space(S1);
 
-    talk_line(ui, v);
+    talk_line(ui, v, &mut acts);
     ui.add_space(S1);
     if let Some((k, t)) = v.say {
         say_card(ui, k, t);
@@ -1662,7 +1665,7 @@ mod plain_tests {
 }
 
 /// The one line that replaces the old buttons: how to talk, and the live state while the key is held.
-fn talk_line(ui: &mut Ui, v: &MainView) {
+fn talk_line(ui: &mut Ui, v: &MainView, acts: &mut Vec<UiAct>) {
     let stroke = Stroke::new(1.0, if v.recording { RECORD() } else { BORDER() });
     card(if v.recording { RAISED() } else { PANEL() }, stroke).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -1672,8 +1675,12 @@ fn talk_line(ui: &mut Ui, v: &MainView) {
             ui.vertical(|ui| {
                 if v.recording {
                     ui.label(RichText::new("Listening. Release to send").size(16.0).strong());
+                } else if v.waiting_answer && v.standby {
+                    ui.label(RichText::new("Say \"Brian, allow it\" or \"deny\"").size(16.0).strong());
                 } else if v.waiting_answer {
                     ui.label(RichText::new(format!("Hold {} and say yes, allow it or deny", v.ptt)).size(16.0).strong());
+                } else if v.standby {
+                    ui.label(RichText::new("Listening").size(16.0).strong());
                 } else {
                     ui.label(RichText::new(talk_prompt(v.ptt)).size(16.0).strong());
                 }
@@ -1681,6 +1688,8 @@ fn talk_line(ui: &mut Ui, v: &MainView) {
                     "Speak now.".to_string()
                 } else if v.waiting_answer {
                     "Your answer goes to the question below.".to_string()
+                } else if v.standby {
+                    "Say \"Brian\" and then what you want.".to_string()
                 } else {
                     "Double-click the bubble to start and stop talking.".to_string()
                 };
@@ -1690,6 +1699,10 @@ fn talk_line(ui: &mut Ui, v: &MainView) {
         if v.recording {
             let w = ui.available_width();
             meter(ui, v.level, w, true);
+        }
+        let (label, ic) = if v.standby { ("End listening", Icon::MicOff) } else { ("Start listening", Icon::Ear) };
+        if button(ui, label, Btn::Secondary, Some(ic), true, None).clicked() {
+            acts.push(UiAct::ToggleListening);
         }
     });
 }

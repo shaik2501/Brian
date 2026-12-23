@@ -22,11 +22,13 @@ const WM_NOTE: u32 = WM_APP + 5;
 pub const ID_OPEN: usize = 1;
 pub const ID_BUBBLE: usize = 2;
 pub const ID_QUIT: usize = 4;
+pub const ID_LISTEN: usize = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayEvent {
     Open,
     ToggleBubble,
+    ToggleListening,
     Quit,
 }
 
@@ -76,9 +78,10 @@ pub struct MenuItem {
     pub separator_before: bool,
 }
 
-pub fn menu_items(bubble_on: bool) -> Vec<MenuItem> {
+pub fn menu_items(bubble_on: bool, listening: bool) -> Vec<MenuItem> {
     vec![
         MenuItem { id: ID_OPEN, label: "Open Brian", checked: false, separator_before: false },
+        MenuItem { id: ID_LISTEN, label: listen_label(listening), checked: false, separator_before: false },
         MenuItem { id: ID_BUBBLE, label: "Show bubble", checked: bubble_on, separator_before: false },
         MenuItem { id: ID_QUIT, label: "Quit Brian", checked: false, separator_before: true },
     ]
@@ -88,8 +91,28 @@ pub fn event_for_command(id: usize) -> Option<TrayEvent> {
     match id {
         ID_OPEN => Some(TrayEvent::Open),
         ID_BUBBLE => Some(TrayEvent::ToggleBubble),
+        ID_LISTEN => Some(TrayEvent::ToggleListening),
         ID_QUIT => Some(TrayEvent::Quit),
         _ => None,
+    }
+}
+
+pub fn listen_label(listening: bool) -> &'static str {
+    if listening { "End listening" } else { "Start listening" }
+}
+
+static LISTENING: AtomicBool = AtomicBool::new(false);
+
+pub fn set_listening(on: bool) {
+    LISTENING.store(on, Ordering::SeqCst);
+}
+
+/// The tooltip with listening without the talk key: it says so whenever the microphone is on.
+pub fn tip_now(recording: bool, listening: bool, busy: bool, error: bool) -> &'static str {
+    if listening && busy && !recording && !error {
+        "Brian: working, listening"
+    } else {
+        status_tip(recording || listening, busy, error)
     }
 }
 
@@ -318,7 +341,7 @@ unsafe fn run(test_instance: bool) {
 unsafe fn menu(hwnd: HWND) {
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
-        for it in menu_items(BUBBLE_ON.load(Ordering::SeqCst)) {
+        for it in menu_items(BUBBLE_ON.load(Ordering::SeqCst), LISTENING.load(Ordering::SeqCst)) {
             if it.separator_before {
                 let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
             }
@@ -439,16 +462,21 @@ mod tests {
 
     #[test]
     fn menu_has_the_tick_and_a_separator_before_quit() {
-        let on = menu_items(true);
-        let off = menu_items(false);
-        assert_eq!(on.iter().map(|i| i.label).collect::<Vec<_>>(), ["Open Brian", "Show bubble", "Quit Brian"]);
-        assert!(on[1].checked && !off[1].checked);
-        assert!(!on[0].checked && !on[2].checked);
-        assert!(on[2].separator_before && !on[0].separator_before && !on[1].separator_before);
+        let on = menu_items(true, false);
+        let off = menu_items(false, true);
+        assert_eq!(on.iter().map(|i| i.label).collect::<Vec<_>>(), ["Open Brian", "Start listening", "Show bubble", "Quit Brian"]);
+        assert_eq!(off[1].label, "End listening");
+        assert!(on[2].checked && !off[2].checked);
+        assert!(!on[0].checked && !on[1].checked && !on[3].checked);
+        assert!(on[3].separator_before && !on[0].separator_before && !on[2].separator_before);
         assert_eq!(event_for_command(ID_OPEN), Some(TrayEvent::Open));
         assert_eq!(event_for_command(ID_BUBBLE), Some(TrayEvent::ToggleBubble));
         assert_eq!(event_for_command(ID_QUIT), Some(TrayEvent::Quit));
-        assert_eq!(event_for_command(3), None);
+        assert_eq!(event_for_command(ID_LISTEN), Some(TrayEvent::ToggleListening));
+        assert_eq!(event_for_command(9), None);
+        assert_eq!(tip_now(false, true, false, false), "Brian: listening");
+        assert_eq!(tip_now(false, true, true, false), "Brian: working, listening");
+        assert_eq!(tip_now(false, false, false, false), "Brian: idle");
     }
 
     #[test]

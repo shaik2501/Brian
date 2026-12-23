@@ -45,6 +45,7 @@ pub enum BubbleEvent {
     OpenMain,
     Quit,
     DragEnd(i32, i32),
+    ToggleListening,
 }
 
 struct Drag {
@@ -58,6 +59,8 @@ struct Shared {
     reduce: AtomicBool,
     state: AtomicU8,
     level: AtomicU32,
+    /// the microphone is on for listening without the talk key
+    listening: std::sync::atomic::AtomicBool,
     flash: AtomicU8,
     pointer: Mutex<Option<(i32, i32)>>,
     events: Mutex<Vec<BubbleEvent>>,
@@ -97,6 +100,7 @@ impl Bubble {
             reduce: AtomicBool::new(false),
             state: AtomicU8::new(0),
             level: AtomicU32::new(0),
+            listening: Default::default(),
             flash: AtomicU8::new(0),
             pointer: Mutex::new(None),
             events: Mutex::new(Vec::new()),
@@ -134,6 +138,9 @@ impl Bubble {
     }
     pub fn set_state(&self, s: BubbleState) {
         self.sh.state.store(s as u8, Ordering::Relaxed);
+    }
+    pub fn set_listening(&self, on: bool) {
+        self.sh.listening.store(on, Ordering::Relaxed);
     }
     pub fn set_level(&self, l: f32) {
         self.sh.level.store(l.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
@@ -207,11 +214,12 @@ pub struct Look {
     pub sq: (f32, f32),  // squash scale
     pub alpha: f32,
     pub scale: f32, // whole-logo scale about the centre
+    pub mic: f32,   // ring shown while listening without the key (0 = none)
 }
 
 impl Default for Look {
     fn default() -> Self {
-        Look { t: 1.0, rot: 0.0, orb: 1.0, eye_h: 1.0, blink: 0.0, happy: false, look: (0.0, 0.0), off: (0.0, 0.0), sq: (1.0, 1.0), alpha: 1.0, scale: 1.0 }
+        Look { t: 1.0, rot: 0.0, orb: 1.0, eye_h: 1.0, blink: 0.0, happy: false, look: (0.0, 0.0), off: (0.0, 0.0), sq: (1.0, 1.0), alpha: 1.0, scale: 1.0, mic: 0.0 }
     }
 }
 
@@ -321,6 +329,13 @@ pub fn render_with(pm: &mut Pixmap, lk: &Look, u: f32, shape: Option<&crate::liq
     let mm = shape.map_or(0.0, |s| s.m.clamp(0.0, 1.0));
     let face = shape.map_or((0.0, 0.0), |s| s.face);
     let a = lk.alpha;
+
+    // listening without the key: a quiet ring that only changes its strength, never its place
+    if lk.mic > 0.0 {
+        let ring = PathBuilder::from_circle(0.0, 0.0, r + 10.0).unwrap();
+        pm.stroke_path(&ring, &paint([0xFF, 0xFF, 0xFF], 0.75 * lk.mic * a), &Stroke { width: 5.5, ..Default::default() }, base, None);
+        pm.stroke_path(&ring, &paint([0x4C, 0x7D, 0xEB], lk.mic * a), &Stroke { width: 2.6, ..Default::default() }, base, None);
+    }
 
     // tinted shadow under the star (no glow): stacked translucent strokes, offset downward
     let sh_c = [0x1B, 0x1E, 0x42];
@@ -762,6 +777,11 @@ fn run(sh: Arc<Shared>) -> anyhow::Result<()> {
             liq.step(dt, listening, f32::from_bits(sh.level.load(Ordering::Relaxed)), red);
             let shape = if liq.active() { Some(liq.shape(lk.rot.to_radians(), red)) } else { None };
 
+            // the microphone is on (not while the talk key's own liquid shows)
+            if sh.listening.load(Ordering::Relaxed) && !listening {
+                lk.mic = if red { 0.8 } else { 0.65 + 0.2 * ((now as f32) * std::f32::consts::TAU / 4.0).sin() };
+            }
+
             if state == BubbleState::Muted as u8 {
                 lk.blink = 1.0;
             }
@@ -910,6 +930,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_RBUTTONUP => {
                 if let Ok(menu) = CreatePopupMenu() {
                     let _ = AppendMenuW(menu, MF_STRING, 1, w!("Open Brian"));
+                    let label = if sh.listening.load(Ordering::Relaxed) { w!("End listening") } else { w!("Start listening") };
+                    let _ = AppendMenuW(menu, MF_STRING, 5, label);
                     let _ = AppendMenuW(menu, MF_STRING, 2, w!("Hide bubble"));
                     let _ = AppendMenuW(menu, MF_STRING, 4, w!("Quit Brian"));
                     let mut p = POINT::default();
@@ -920,6 +942,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     match cmd.0 {
                         1 => sh.push(BubbleEvent::OpenMain),
                         2 => sh.push(BubbleEvent::Hide),
+                        5 => sh.push(BubbleEvent::ToggleListening),
                         4 => sh.push(BubbleEvent::Quit),
                         _ => {}
                     }
@@ -967,7 +990,7 @@ pub fn preview(path: &str) -> anyhow::Result<()> {
     let u = 1.5f32;
     let cell = (WIN * u).ceil() as u32;
     let cols = 4u32;
-    let rows = 2u32;
+    let rows = 3u32;
     let lab_h = 28u32;
     let u2 = 0.75f32;
     let c2 = (WIN * u2).ceil() as u32;
@@ -984,6 +1007,7 @@ pub fn preview(path: &str) -> anyhow::Result<()> {
         ("blink".into(), Look { t: 1.0, blink: 1.0, ..Default::default() }),
         ("listening".into(), Look { t: 1.0, orb: 1.08, eye_h: 1.12, ..Default::default() }),
         ("done".into(), Look { t: 1.0, happy: true, sq: (1.1, 0.9), ..Default::default() }),
+        ("standby".into(), Look { t: 1.0, mic: 0.8, ..Default::default() }),
     ];
     let mut cellpm = Pixmap::new(cell, cell).unwrap();
     for (i, (name, lk)) in frames.iter().enumerate() {

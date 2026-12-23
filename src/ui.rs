@@ -18,6 +18,9 @@ use std::time::{Duration, Instant};
 
 const MARGIN: f32 = 16.0;
 
+#[path = "ui_listen.rs"]
+mod listening;
+
 pub fn run(settings: Settings, instance: crate::single::Instance) -> anyhow::Result<()> {
     let icon = {
         let img = view::face_image(Face::Idle, 128);
@@ -331,6 +334,11 @@ struct BrianApp {
     level: f32,
     faces: HashMap<u8, egui::TextureHandle>,
     flash: Option<(Face, Instant)>,
+    /// listening without the talk key (off at every start)
+    listening: Option<listening::Listening>,
+    listen_muted: Arc<std::sync::atomic::AtomicBool>,
+    tap: crate::listen::TalkTap,
+    card_since: Option<(u64, Instant)>,
     // settings page
     page: crate::pages::Page,
     theme_applied: String,
@@ -477,6 +485,10 @@ impl BrianApp {
             quitting: false,
             restore: None,
             mic_open: recording,
+            listening: None,
+            listen_muted: Default::default(),
+            tap: Default::default(),
+            card_since: None,
         };
         app
     }
@@ -545,6 +557,8 @@ impl BrianApp {
         self.talk_card = self.confirm.as_ref().map(|c| c.0);
         // busy with no question waiting: what the user says now is a correction to the running task
         self.correction_mode = self.busy && self.confirm.is_none();
+        // at once: listening must not hear what the key is recording
+        self.listen_muted.store(true, std::sync::atomic::Ordering::SeqCst);
         self.start_recording();
     }
 
@@ -627,6 +641,7 @@ impl BrianApp {
             return;
         }
         self.mic_open.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.said_to_brian();
         if matches!(self.item.as_ref().map(|i| &i.content), Some(Content::Text { kind: BoxKind::Listening, .. })) {
             self.item = None;
         }
@@ -721,11 +736,14 @@ impl BrianApp {
     fn question_tick(&mut self) {
         let q = self.agent.open_question();
         match (&q, &self.asked) {
-            (Some((text, _)), prev) if prev.as_deref() != Some(text.as_str()) => {
+            (Some((text, choices)), prev) if prev.as_deref() != Some(text.as_str()) => {
                 self.asked = Some(text.clone());
                 self.window_hidden = false;
                 self.reveal = true;
-                self.say(LineKind::Question, text);
+                match self.question_hint(choices) {
+                    Some(h) => self.say(LineKind::Question, &format!("{text}\n{h}")),
+                    None => self.say(LineKind::Question, text),
+                }
             }
             (None, Some(_)) => {
                 self.asked = None;
@@ -740,6 +758,9 @@ impl BrianApp {
         let Some((q, choices)) = self.agent.open_question() else { return };
         ui.add_space(8.0);
         ui.label(RichText::new(&q).size(15.0));
+        if let Some(h) = self.question_hint(&choices) {
+            ui.label(RichText::new(h).size(13.0).color(MUTED()));
+        }
         let mut picked: Option<String> = None;
         ui.horizontal_wrapped(|ui| {
             for c in &choices {
@@ -948,8 +969,10 @@ impl BrianApp {
             BubbleState::Idle
         };
         self.bubble.set_state(st);
+        self.bubble.set_listening(self.is_listening());
+        crate::tray::set_listening(self.is_listening());
         let err_now = matches!(self.flash, Some((Face::Error, t)) if t.elapsed() < Duration::from_secs(4));
-        crate::tray::set_status(crate::tray::status_tip(self.recorder.is_some(), self.busy, err_now));
+        crate::tray::set_status(crate::tray::tip_now(self.recorder.is_some(), self.is_listening(), self.busy, err_now));
         self.bubble.set_level(self.level);
         for ev in self.bubble.poll() {
             match ev {
@@ -968,6 +991,7 @@ impl BrianApp {
                     }
                 }
                 BubbleEvent::Hide => self.set_bubble(false, None),
+                BubbleEvent::ToggleListening => self.toggle_listening(),
                 BubbleEvent::DragEnd(x, y) => {
                     let on = self.bubble_on;
                     self.set_bubble(on, Some((x, y)));
@@ -999,7 +1023,7 @@ impl BrianApp {
                 id: *id,
                 desc: view::plain_question(desc),
                 remember: remember.clone(),
-                hint: self.perm_note.clone().unwrap_or_else(|| perm_hint(&self.talk_key())),
+                hint: self.perm_note.clone().unwrap_or_else(|| self.card_hint_line()),
             })),
             None => self.item.as_ref().map(|i| i.content.clone()),
         };
@@ -1193,6 +1217,7 @@ impl BrianApp {
                 UiAct::DismissSaved => self.saved = None,
                 UiAct::Run => self.submit_text(),
                 UiAct::Stop => self.stop_task(),
+                UiAct::ToggleListening => self.toggle_listening(),
                 UiAct::Continue => self.agent.control(Control::Continue),
                 UiAct::OpenSettings => self.go_page(crate::pages::page_for_open_settings()),
                 UiAct::Allow(id) => self.answer_permission(id, true, false),
@@ -1759,6 +1784,7 @@ impl BrianApp {
             gear_rect: &mut gear,
             reduce_motion: self.reduce_motion,
             saved: self.saved.as_ref().map(|(i, t)| (*i, t.as_str())),
+            standby: self.is_listening(),
         };
         let acts = view::main_screen(ui, &mut v);
         drop(v);
@@ -1782,7 +1808,7 @@ impl BrianApp {
             });
         });
         let mut acts = Vec::new();
-        let hint = self.perm_note.clone().unwrap_or_else(|| perm_hint(&self.talk_key()));
+        let hint = self.perm_note.clone().unwrap_or_else(|| self.card_hint_line());
         if let Some(cf) = self.confirm_info(&hint) {
             view::permission_card(ui, &cf, &mut acts);
         }
@@ -2145,6 +2171,7 @@ impl BrianApp {
                     self.show_window(ctx);
                 }
                 crate::tray::TrayEvent::ToggleBubble => self.set_bubble(!self.bubble_on, None),
+                crate::tray::TrayEvent::ToggleListening => self.toggle_listening(),
                 crate::tray::TrayEvent::Quit => {
                     crate::runlog::line("quit from tray");
                     self.quit(ctx, "Quit Brian (tray menu)");
@@ -2173,13 +2200,15 @@ impl eframe::App for BrianApp {
                     crate::runlog::line("hotkey down");
                     if !self.key_talk && !matches!(self.pick, Pick::Capturing(_)) {
                         self.key_talk = true;
-                        self.begin_talk();
+                        let t = self.tap.press(Instant::now());
+                        self.tap_act(t);
                     }
                 }
                 HotkeyEvent::TalkReleased => {
                     crate::runlog::line("hotkey up");
                     self.key_talk = false;
-                    self.end_talk();
+                    let t = self.tap.release(Instant::now());
+                    self.tap_act(t);
                 }
                 HotkeyEvent::Stop => self.on_stop_key(),
             }
@@ -2210,6 +2239,7 @@ impl eframe::App for BrianApp {
         self.card_hint_tick();
         self.next_command_tick();
         self.test_speech_tick(ctx);
+        self.listen_tick();
         self.overlay.set_reduce_motion(self.reduce_motion);
         self.bubble_tick(ctx);
         self.box_tick(ctx);
@@ -2365,7 +2395,7 @@ pub fn ui_preview(dir: &str) -> anyhow::Result<()> {
             let img = r.render(w, h, ppp, |ui| {
                 egui::CentralPanel::default().frame(egui::Frame::new().fill(BG()).inner_margin(egui::Margin::same(MARGIN as i8))).show(ui, |ui| {
                     let confirm = if conf { Some(ConfirmInfo { id: 1, desc: perm_desc, remember: Some("send in Gmail"), hint: &hint }) } else { None };
-                    let mut v = MainView { face: Some(&tex), state: face, status, ptt: "F9", recording: rec, busy, bypass: false, hotkey_err: None, waiting_answer: conf, level: if rec { 0.22 } else { 0.0 }, say, confirm, rows: &rows, details: &mut details, input: &mut input, gear_rect: &mut gear, reduce_motion: false, saved: None };
+                    let mut v = MainView { face: Some(&tex), state: face, status, ptt: "F9", recording: rec, busy, bypass: false, hotkey_err: None, waiting_answer: conf, level: if rec { 0.22 } else { 0.0 }, say, confirm, rows: &rows, details: &mut details, input: &mut input, gear_rect: &mut gear, reduce_motion: false, saved: None, standby: false };
                     view::main_screen(ui, &mut v);
                 });
             });
@@ -2772,7 +2802,7 @@ fn preview_pages(dir: &str, outputs: &mut Vec<String>) -> anyhow::Result<()> {
                         let confirm = if mode == "perm" { Some(ConfirmInfo { id: 1, desc: perm_desc, remember: Some("send in Gmail"), hint: &hint }) } else { None };
                         let saved = if mode == "saved" { Some((1u64, "Moved 3 files to Documents")) } else { None };
                         let face = if busy { Face::Working } else { Face::Idle };
-                        let mut v = MainView { face: Some(&tex), state: face, status: if busy { "Looking at the screen" } else { "Idle" }, ptt: "F9", recording: false, busy, bypass: false, hotkey_err: None, waiting_answer: mode == "perm", level: 0.0, say: None, confirm, rows: &rows, details: &mut details, input: &mut input, gear_rect: &mut gear, reduce_motion: false, saved };
+                        let mut v = MainView { face: Some(&tex), state: face, status: if busy { "Looking at the screen" } else { "Idle" }, ptt: "F9", recording: false, busy, bypass: false, hotkey_err: None, waiting_answer: mode == "perm", level: 0.0, say: None, confirm, rows: &rows, details: &mut details, input: &mut input, gear_rect: &mut gear, reduce_motion: false, saved, standby: false };
                         view::main_screen(ui, &mut v);
                     }
                     Page::Activity => {

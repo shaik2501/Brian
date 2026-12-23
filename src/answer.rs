@@ -13,56 +13,86 @@ pub fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn is_name(w: &str) -> bool {
-    matches!(w, "brian" | "bryan" | "brain" | "brayan" | "briana" | "brien")
+/// How the name at the start was heard. Speech recognition often writes it wrongly.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Heard {
+    No,
+    /// the name, good enough for anything
+    Strong,
+    /// "Brand", "Ryan", "Ban": only with a clear command after it, and never for permission
+    Weak,
 }
 
-/// (said the name first, the rest of the sentence with the name and a leading "hey/hi/ok" removed)
-pub fn strip_name(text: &str) -> (bool, String) {
-    let mut w = words(text);
-    let mut had = false;
+/// Verbs that make what follows a clear command.
+const COMMANDS: [&str; 34] = [
+    "open", "close", "play", "pause", "resume", "search", "find", "show", "type", "click", "scroll", "go", "switch", "turn", "set", "launch", "minimize", "maximize", "copy", "paste", "create", "make", "take", "check", "read", "send", "write", "mute", "unmute", "save", "move", "select", "stop", "end",
+];
+
+fn clear_command(rest: &[String]) -> bool {
+    let mut w: Vec<&str> = rest.iter().map(|s| s.as_str()).collect();
+    loop {
+        match w.as_slice() {
+            ["please", ..] => {
+                w.remove(0);
+            }
+            ["can" | "could" | "would", "you", ..] => {
+                w.drain(..2);
+            }
+            _ => break,
+        }
+    }
+    match w.as_slice() {
+        ["stop" | "pause" | "resume" | "mute" | "unmute"] => true,
+        [v, _, ..] => COMMANDS.contains(v),
+        _ => false,
+    }
+}
+
+/// The one matcher for the name: how it was heard at the start (after "hey", "okay" and the like), and the rest of
+/// the sentence in its own casing and punctuation.
+pub fn heard_name(text: &str) -> (Heard, String) {
+    let w = words(text);
     let mut i = 0;
     while i < w.len() && i < 2 && matches!(w[i].as_str(), "hey" | "hi" | "ok" | "okay" | "hello") {
         i += 1;
     }
-    if i < w.len() && is_name(&w[i]) {
-        had = true;
-        w.drain(..=i);
-    } else if i > 0 && !had {
-        // "hey" not followed by the name: leave the text alone
-    }
-    // keep original casing/punctuation of the rest when the name was first
-    if had {
-        let lower = text.to_lowercase();
-        let pos = lower.find(|_c: char| true).unwrap_or(0);
-        let _ = pos;
-        let cut = text
-            .char_indices()
-            .scan(0usize, |seen, (i, c)| {
-                let _ = c;
-                *seen += 1;
-                Some(i)
-            })
-            .count();
-        let _ = cut;
-        // find the end of the name token in the original text
-        let mut idx = 0;
-        let mut found = 0;
-        for (n, tok) in text.split_inclusive(|c: char| !(c.is_alphanumeric() || c == '\'' || c == '\u{2019}')).enumerate() {
-            let t = tok.trim_matches(|c: char| !(c.is_alphanumeric() || c == '\''));
-            idx += tok.len();
-            if is_name(&t.to_lowercase()) {
-                found = idx;
-                break;
-            }
-            if n > 4 {
+    let none = (Heard::No, text.trim().to_string());
+    let Some(name) = w.get(i) else { return none };
+    // where the rest begins in the original text: after the (i+1)th word
+    let is_word = |c: char| c.is_alphanumeric() || c == '\'' || c == '\u{2019}';
+    let (mut seen, mut inside, mut end) = (0, false, text.len());
+    for (at, c) in text.char_indices() {
+        if is_word(c) {
+            inside = true;
+        } else if inside {
+            inside = false;
+            seen += 1;
+            if seen == i + 1 {
+                end = at;
                 break;
             }
         }
-        let rest = text[found..].trim_start_matches(|c: char| c == ',' || c == '.' || c == ':' || c == '-' || c.is_whitespace()).to_string();
-        return (true, rest);
     }
-    (false, text.trim().to_string())
+    let after = &text[end..];
+    let paused = after.trim_start().starts_with([',', '.', ':', '!', '?', '-']);
+    let rest = after.trim_start_matches(|c: char| matches!(c, ',' | '.' | ':' | '!' | '?' | '-') || c.is_whitespace()).to_string();
+    let tail = &w[i + 1..];
+    let heard = match name.as_str() {
+        "brian" | "bryan" | "brayan" | "briana" | "brien" => Heard::Strong,
+        // "Brain surgery is hard" is not for Brian: "Brain" needs a pause after it or a command or an answer
+        "brain" if tail.is_empty() || paused || clear_command(tail) || matches!(tail[0].as_str(), "allow" | "deny" | "yes" | "no") => Heard::Strong,
+        "brand" | "ryan" | "ban" if clear_command(tail) || tail.first().is_some_and(|x| x == "deny") => Heard::Weak,
+        _ => Heard::No,
+    };
+    if heard == Heard::No { none } else { (heard, rest) }
+}
+
+/// (said the name first, the rest of the sentence with the name and a leading "hey/hi/ok" removed)
+pub fn strip_name(text: &str) -> (bool, String) {
+    match heard_name(text) {
+        (Heard::Strong, rest) => (true, rest),
+        _ => (false, text.trim().to_string()),
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]

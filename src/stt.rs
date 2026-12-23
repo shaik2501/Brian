@@ -138,6 +138,34 @@ fn launch(s: &Settings) -> Result<u16> {
 
 /// Recordings being transcribed right now: the server is never stopped under them.
 static IN_USE: AtomicUsize = AtomicUsize::new(0);
+/// Listening without the key is on: the server is not stopped then either.
+static LISTENING: AtomicBool = AtomicBool::new(false);
+
+pub fn set_listening(on: bool) {
+    LISTENING.store(on, Ordering::SeqCst);
+}
+
+/// Can speech be transcribed on this computer? Err is what to tell the user.
+pub fn local_available(s: &Settings) -> std::result::Result<(), &'static str> {
+    if s.stt != "whisper" {
+        return Err("I can't listen: speech recognition is set to Gemini, and listening only uses the one on this computer.");
+    }
+    let dir = PathBuf::from(&s.whisper_dir);
+    let model = {
+        let m = PathBuf::from(&s.whisper_model);
+        if m.is_absolute() { m } else { dir.join(&s.whisper_model) }
+    };
+    if find_exe(&dir, 0).is_none() || !model.is_file() {
+        return Err("I can't listen: speech recognition on this computer isn't installed (Whisper or its model is missing).");
+    }
+    wake(s);
+    start(s);
+    if matches!(*state().lock().unwrap(), State::Failed(_)) {
+        return Err("I can't listen: speech recognition on this computer could not start.");
+    }
+    Ok(())
+}
+
 /// The last voice command (or server start).
 static USED: Mutex<Option<Instant>> = Mutex::new(None);
 
@@ -184,7 +212,7 @@ fn idle_tick(s: &Settings, recording: bool, limit: Duration) {
     let mut st = state().lock().unwrap();
     let quiet = USED.lock().unwrap().map_or(Duration::ZERO, |t| t.elapsed());
     let ready = matches!(*st, State::Ready(_));
-    if !crate::idle::due(ready, recording || IN_USE.load(Ordering::SeqCst) > 0, quiet, limit) {
+    if !crate::idle::due(ready, recording || LISTENING.load(Ordering::SeqCst) || IN_USE.load(Ordering::SeqCst) > 0, quiet, limit) {
         return;
     }
     // taken out under the state lock, so a restart can't have its new child killed
@@ -452,6 +480,9 @@ mod tests {
             idle_tick(&s, false, Duration::ZERO);
         }
         idle_tick(&Settings::default(), false, Duration::ZERO);
+        set_listening(true);
+        idle_tick(&s, false, Duration::ZERO);
+        set_listening(false);
         assert!(matches!(*state().lock().unwrap(), State::Ready(_)));
         idle_tick(&s, false, Duration::from_secs(600));
         assert!(matches!(*state().lock().unwrap(), State::Ready(_)));

@@ -390,7 +390,7 @@ impl Recorder {
     }
 
     /// 16 kHz mono samples to WAV bytes (silence trimmed, level normalised).
-    fn finish(mut res: Vec<f32>) -> Result<Vec<u8>> {
+    pub(crate) fn finish(mut res: Vec<f32>) -> Result<Vec<u8>> {
         let prep_t = std::time::Instant::now();
         let secs = res.len() as f32 / TARGET_RATE as f32;
         if secs < 0.25 {
@@ -412,6 +412,68 @@ impl Recorder {
         }
         LAST_PREP_MS.store(prep_t.elapsed().as_millis() as u64, Ordering::Relaxed);
         Ok(cursor.into_inner())
+    }
+}
+
+/// A microphone stream of its own for listening without the key: only the last second and a half is ever in memory,
+/// and it does not disturb the talk key's recordings.
+pub struct Stream16k {
+    engine: Engine,
+    cursor: u64,
+    resampler: Chunked,
+}
+
+impl Stream16k {
+    pub fn open(device_name: &str) -> Result<Stream16k> {
+        let engine = open_engine(device_name)?;
+        let resampler = Chunked::new(engine.shared.rate);
+        Ok(Stream16k { engine, cursor: 0, resampler })
+    }
+    /// The sound since the last call, at 16 kHz; None when the stream has failed.
+    pub fn read(&mut self) -> Option<Vec<f32>> {
+        if self.engine.shared.failed.load(Ordering::SeqCst) {
+            return None;
+        }
+        let b = self.engine.shared.buf.lock().unwrap();
+        let from = (self.cursor.saturating_sub(b.base) as usize).min(b.samples.len());
+        let part = b.samples[from..].to_vec();
+        self.cursor = b.base + b.samples.len() as u64;
+        drop(b);
+        Some(self.resampler.push(&part))
+    }
+}
+
+impl Drop for Stream16k {
+    fn drop(&mut self) {
+        let _ = self.engine.stop_tx.send(());
+    }
+}
+
+/// Resampling to 16 kHz piece by piece, with enough neighbouring sound that the joins do not click.
+struct Chunked {
+    rate: u32,
+    context: usize,
+    step: usize,
+    buf: Vec<f32>,
+}
+
+impl Chunked {
+    fn new(rate: u32) -> Chunked {
+        let step = (rate / gcd(rate, TARGET_RATE)).max(1) as usize;
+        let context = step * 64usize.div_ceil(step);
+        Chunked { rate, context, step, buf: vec![0.0; context] }
+    }
+    fn push(&mut self, new: &[f32]) -> Vec<f32> {
+        self.buf.extend_from_slice(new);
+        let n = self.buf.len().saturating_sub(2 * self.context) / self.step * self.step;
+        if n == 0 {
+            return Vec::new();
+        }
+        let out = resample(&self.buf[..self.context * 2 + n], self.rate, TARGET_RATE);
+        let at = |x: usize| x * TARGET_RATE as usize / self.rate as usize;
+        let part = out[at(self.context)..at(self.context) + at(n)].to_vec();
+        self.buf.drain(..n);
+        part
     }
 }
 
@@ -516,6 +578,20 @@ mod stream_tests {
             glitches: AtomicU32::new(0),
             name: "Test mic".into(),
         })
+    }
+
+    #[test]
+    fn resampling_in_pieces_is_the_same_as_in_one() {
+        for rate in [48_000u32, 44_100, 16_000] {
+            let x: Vec<f32> = (0..rate as usize).map(|i| 0.4 * (i as f32 * 0.05).sin()).collect();
+            let whole = resample(&x, rate, TARGET_RATE);
+            let mut c = Chunked::new(rate);
+            let pieces: Vec<f32> = x.chunks(1234).flat_map(|p| c.push(p)).collect();
+            assert!(pieces.len() > 15_000, "{rate}: {}", pieces.len());
+            for (i, v) in pieces.iter().enumerate().skip(200) {
+                assert!((v - whole[i]).abs() < 0.01, "{rate} at {i}: {v} {}", whole[i]);
+            }
+        }
     }
 
     #[test]
