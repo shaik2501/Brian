@@ -310,6 +310,24 @@ pub struct SseStream {
     buf: Vec<u8>,
 }
 
+/// The seam between what the brain is shown (the request body: command, element list, picture) and which brain
+/// answers: a reply arrives as events in Gemini's shape, one after another. A streaming connection (Gemini Live)
+/// would be a second implementation; whole replies go through `agent::Model`.
+pub trait Reply {
+    fn event<'a>(&'a mut self) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<Value>>> + 'a>>;
+}
+
+impl Reply for SseStream {
+    fn event<'a>(&'a mut self) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<Value>>> + 'a>> {
+        Box::pin(self.next())
+    }
+}
+
+/// Start a reply from the cloud model that arrives in pieces.
+pub async fn open_reply(key: &str, model: &str, body: &Value, timeout_s: u64) -> Result<Box<dyn Reply>> {
+    Ok(Box::new(stream_open(key, model, body, timeout_s).await?))
+}
+
 pub async fn stream_open(key: &str, model: &str, body: &Value, timeout_s: u64) -> Result<SseStream> {
     CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     if cap_reached() {

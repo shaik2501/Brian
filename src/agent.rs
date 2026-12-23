@@ -274,6 +274,7 @@ impl AgentHandle {
                     let s0 = settings.read().unwrap().clone();
                     crate::local::configure(&s0);
                     crate::memmon::configure(&s0);
+                    hybrid_setting(&s0);
                     if s0.vision_engine == "local" {
                         crate::local::warm_background();
                     } else if s0.warm_up {
@@ -339,6 +340,7 @@ impl AgentHandle {
                     crate::runlog::set_level(&s.log_level);
                     crate::runlog::job_begin(&format!("{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)), &sh.last_cmd.lock().unwrap().clone(), &s.vision_engine);
                     crate::runlog::line(&format!("job start engine={}", s.vision_engine));
+                    hybrid_begin(&s);
                     // a panic inside one task must not kill the agent thread (busy would stay set forever)
                     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rt.block_on(run_task(&s, cmd, &sh, &em))));
                     crate::runlog::line(&format!("job end {}ms{}", started.elapsed().as_millis(), match &res { Ok(Ok(())) => String::new(), Ok(Err(e)) => format!(" error: {}", crate::memory::secrets::redact(&e.to_string())), Err(_) => " panic".into() }));
@@ -349,6 +351,8 @@ impl AgentHandle {
                         Ok(Ok(())) => {}
                     }
                     let _ = started;
+                    crate::watch::set_job(false);
+                    crate::screenmap::look_ahead();
                     focus_tick(sh.last_target.load(Ordering::SeqCst), false, &|m| em.log(m));
                     crate::screenlock::set(None);
                     apps::set_work_window(0);
@@ -396,6 +400,8 @@ impl AgentHandle {
 
     /// Apply the memory switches from the settings right away (called when settings are saved).
     pub fn apply_settings(&self, s: &Settings) {
+        // turned off: the watcher stops and what it kept is dropped
+        hybrid_setting(s);
         apply_memory_settings(&self.shared.memory, s);
     }
 
@@ -663,14 +669,61 @@ fn strip_old_media(contents: &mut [Value]) {
     }
 }
 
+/// With "Watch the screen" on: the watcher runs for this job and the background looker waits.
+fn hybrid_begin(s: &Settings) {
+    hybrid_setting(s);
+    if s.hybrid {
+        crate::watch::set_job(true);
+    }
+}
+
+/// Turned on: the looker is there (it also serves listening without the key). Off: everything kept is dropped.
+fn hybrid_setting(s: &Settings) {
+    crate::watch::set_enabled(s.hybrid);
+    if s.hybrid {
+        crate::screenmap::start(s.screenshot_max_width, s.jpeg_quality);
+    } else {
+        crate::screenmap::clear();
+    }
+}
+
 fn foreground() -> isize {
     unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as isize }
+}
+
+/// How long only video and spinners may move before the page counts as usable.
+const WATCH_QUIET: Duration = Duration::from_millis(200);
+
+/// What the watcher's figures say. Some(true): go on. Some(false): it saw nothing, decide as without it.
+fn settled(changed_share: f32, still: bool, window_changed: bool, waited_ms: u64, quiet_ms: u64, cap_ms: u64) -> Option<bool> {
+    let changed = changed_share > 0.005 || window_changed;
+    if waited_ms >= cap_ms || (changed && still) {
+        Some(true)
+    } else if !changed && waited_ms >= quiet_ms {
+        // a small change (a tick, a typed letter) or none: two equal thumbnails end it at once
+        Some(false)
+    } else {
+        None
+    }
 }
 
 /// Adaptive settle: returns (elapsed ms, last thumbnail). Stops when the screen (or foreground window)
 /// changed and two consecutive thumbnails match, or nothing changed for `quiet_ms`, or `cap_ms` passes.
 fn settle(sh: &Shared, sel: screen::Sel, base: Option<Vec<u8>>, fg0: isize, quiet_ms: u64, cap_ms: u64) -> (u128, Option<Vec<u8>>) {
     let t0 = Instant::now();
+    if let (Some(mon), Some(mark)) = (crate::watch::watching(), crate::watch::marked()) {
+        let area = (mon.2 - mon.0).max(0) as u64 * (mon.3 - mon.1).max(0) as u64;
+        while !stopped(sh) {
+            std::thread::sleep(Duration::from_millis(20));
+            let Some((share, still)) = crate::watch::with_log(|l| (l.changed_share(mark, area), l.still(Instant::now(), WATCH_QUIET))) else { break };
+            match settled(share, still, foreground() != fg0, t0.elapsed().as_millis() as u64, quiet_ms, cap_ms) {
+                Some(true) => return (t0.elapsed().as_millis(), screen::thumb(sel).ok()),
+                Some(false) => break,
+                None => {}
+            }
+        }
+        // the watcher went away, or saw nothing happen: the thumbnails below decide as before
+    }
     let mut prev = base.clone();
     let mut changed = false;
     loop {
@@ -2255,6 +2308,7 @@ impl crate::files::Io for AgentIo<'_> {
 /// can activate the window too). Works without a separate screen (forced window, named screen).
 fn guarded_execute(sh: &Shared, em: &Emitter, action: &Action, frame: &screen::Frame, s: &Settings, elem: Option<&uia::Elem>, tgt: &TargetCtx) -> anyhow::Result<String> {
     let act = ActingGuard::new();
+    crate::watch::mark();
     if matches!(action, Action::OpenUrl { .. } | Action::LaunchApp { .. } | Action::FocusWindow { .. }) {
         *PRE_SCENE.lock().unwrap() = Some(winlist::scene());
     }
@@ -2742,12 +2796,20 @@ fn gather_elems(s: &Settings, em: &Emitter, frame: &screen::Frame) -> (Vec<uia::
         return (Vec::new(), 0, String::new());
     }
     let t = Instant::now();
-    let collect = || uia::collect((frame.screen_x, frame.screen_y, frame.screen_w, frame.screen_h), 60, ELEMENT_BUDGET);
-    let mut elems = match collect() {
-        Ok(v) => v,
-        Err(e) => {
-            em.log(format!("Element list skipped: {e}"));
-            Vec::new()
+    let mon = (frame.screen_x, frame.screen_y, frame.screen_w, frame.screen_h);
+    let collect = || uia::collect(mon, 60, ELEMENT_BUDGET);
+    let mapped = crate::watch::watching().and_then(|_| crate::screenmap::elements(winlist::root(apps::effective_fg().0 as isize), (mon.0, mon.1, mon.0 + mon.2 as i32, mon.1 + mon.3 as i32)));
+    let mut elems = match mapped {
+        Some(mut v) => {
+            v.truncate(60);
+            v
+        }
+        None => {
+            let _scan = crate::screenmap::SCAN.lock().unwrap_or_else(|e| e.into_inner());
+            collect().unwrap_or_else(|e| {
+                em.log(format!("Element list skipped: {e}"));
+                Vec::new()
+            })
         }
     };
     // a browser builds its page tree on first use: a list of only toolbar buttons and tabs is read once more
@@ -2929,6 +2991,46 @@ fn test_memory() -> Arc<crate::memory::Memory> {
     static N: AtomicU64 = AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!("brian-mem-test-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
     Arc::new(crate::memory::Memory::open(dir, &crate::memory::Now::system()))
+}
+
+#[cfg(test)]
+mod hybrid_tests {
+    use super::*;
+    use crate::mapcmd::Want;
+
+    /// What the map path presses is an ordinary click to every check: the rules see it, and its words are judged.
+    #[test]
+    fn a_planned_press_is_checked_like_a_models() {
+        let calls = map_calls(&Want::Click { name: "Subscribe".into(), tab: false }, "Subscribe to Some Channel.", 500, 400);
+        assert_eq!(calls.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["click", "done"]);
+        let a = tools::parse_call(&calls[0].0, &calls[0].1).unwrap();
+        assert!(matches!(&a, Action::Click { x: 500, y: 400, target, .. } if target == "Subscribe to Some Channel."));
+        assert!(rule_acts(&a, 0, None).iter().any(|x| matches!(x, crate::rules::Act::Click(_))));
+        // and the permission question is judged from what is really under the point
+        assert!(safety::click_risk_ctx(&a, Some("Button"), Some("Delete account"), None).is_some());
+        let search = map_calls(&Want::Search("cats".into()), "Search", 1, 2);
+        let typed = tools::parse_call(&search[1].0, &search[1].1).unwrap();
+        // the Enter of a search goes through the same submit checks
+        assert!(matches!(&typed, Action::TypeText { text, .. } if safety::has_newline(text)));
+    }
+
+    #[test]
+    fn with_the_setting_off_nothing_is_watched_or_planned() {
+        let s = Settings::default();
+        assert!(!s.hybrid);
+        hybrid_begin(&s);
+        assert!(!crate::watch::enabled() && !crate::watch::wanted() && crate::watch::watching().is_none() && crate::watch::marked().is_none());
+    }
+
+    #[test]
+    fn the_watcher_ends_the_wait_only_on_a_change_that_settled() {
+        assert_eq!(settled(0.3, true, false, 220, 250, 2500), Some(true));
+        assert_eq!(settled(0.3, false, false, 900, 250, 2500), None, "still drawing");
+        assert_eq!(settled(0.0, true, true, 220, 250, 2500), Some(true), "another window came up");
+        assert_eq!(settled(0.0, true, false, 100, 250, 2500), None);
+        assert_eq!(settled(0.001, true, false, 260, 250, 2500), Some(false), "a tick: left to the thumbnails");
+        assert_eq!(settled(0.3, false, false, 2500, 250, 2500), Some(true), "cap");
+    }
 }
 
 #[cfg(test)]
@@ -3129,7 +3231,10 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
     em.send(AgentEvent::Status("Capturing screen".into()));
     let mut sel = pick_sel(s, sh);
     let mut last_mon: Option<screen::Sel> = None;
-    let (mut frame, mut cap_ms) = screen::capture(sel, s.screenshot_max_width, s.jpeg_quality)?;
+    let (mut frame, mut cap_ms) = match ready_picture(s, sel, &tgt) {
+        Some(f) => (f, 0),
+        None => screen::capture(sel, s.screenshot_max_width, s.jpeg_quality)?,
+    };
     log_monitor(em, &mut last_mon, sel, &frame);
     em.log(format!("Screenshot {}x{} (screen {}x{}), {} KB, {} ms", frame.width, frame.height, frame.screen_w, frame.screen_h, frame.jpeg.len() / 1024, cap_ms));
     let (mut elems, mut elem_ms, elem_text) = gather_elems(s, em, &frame);
@@ -3185,6 +3290,11 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
             em.send(AgentEvent::Notice("Using saved routine. Press Stop to take over.".into()));
         }
     }
+    // a fresh typed command that names one thing may need no model reply at all
+    let mut planned = match &cmd {
+        Command::Text(t) if !continued && replay.is_none() && (instant_note == tgt.browser_note || instant_note.contains("(0 tabs match")) => plan_from_map(s, sh, em, t, &frame, &tgt),
+        _ => None,
+    };
     let mut total_actions = 0u32;
     let mut prev_step_changed = false;
     let mut done_rejected = false;
@@ -3431,7 +3541,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
         };
 
         // a rule can keep a window away from the cloud model: with a local backup the step goes there, otherwise the task stops
-        if crate::local::engine() != "local" {
+        if planned.is_none() && crate::local::engine() != "local" {
             let subj = subject_of(landing_hwnd(&tgt));
             match crate::rules::current().cloud_verdict(&subj) {
                 crate::rules::Verdict::Block(r) => {
@@ -4823,6 +4933,30 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
             }
         }
 
+        // ---- from the screen map: the calls are known already; each goes through every check a model call does ----
+        if let Some(calls) = planned.take() {
+            streamed = true;
+            first_call_ms = Some(0);
+            for (cn, ca) in calls {
+                // after a failed or refused call nothing more is planned: the model looks at the screen
+                if step_problem || abort_rest {
+                    break;
+                }
+                // "done" is judged on the settled screen, not on the first 60 ms after the press
+                if cn == "done" && !step_changed {
+                    let (sm, now) = settle(sh, sel, prev_thumb.clone(), fg0, s.settle_ms, s.max_settle_ms.max(s.settle_ms));
+                    settle_total += sm;
+                    step_changed = matches!((&prev_thumb, &now), (Some(a), Some(b)) if screen::thumb_changed(a, b));
+                    if now.is_some() {
+                        prev_thumb = now;
+                    }
+                }
+                calls_n += 1;
+                all_parts.push(json!({"functionCall": {"name": cn, "args": ca}, "thoughtSignature": "skip_thought_signature_validator"}));
+                handle_call!(&cn, &ca);
+            }
+        }
+
         // the page tools read Brian's own browser: offered only while that browser is running and is the window worked in
         {
             let title = if tgt.hwnd != 0 { apps::title_of(windows::Win32::Foundation::HWND(tgt.hwnd as *mut _)) } else { String::new() };
@@ -4834,10 +4968,10 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
             if let Some(model) = pick_stream_model(s, sh) {
                 let body = build_body(s, &contents, !sh.no_thinking.load(Ordering::SeqCst), &level);
                 let mut failure: Option<anyhow::Error> = None;
-                match gemini::stream_open(&key, &model, &body, s.request_timeout_s).await {
+                match gemini::open_reply(&key, &model, &body, s.request_timeout_s).await {
                     Err(e) => failure = Some(e),
                     Ok(mut st) => loop {
-                        let ev = match st.next().await {
+                        let ev = match st.event().await {
                             Ok(Some(v)) => v,
                             Ok(None) => break,
                             Err(e) => {
@@ -5038,6 +5172,59 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
     }
     em.send(AgentEvent::Done { summary: format!("Stopped: reached max_steps ({})", s.max_steps), steps, total_ms: t0.elapsed().as_millis() });
     Ok(())
+}
+
+/// Watch the screen this step shows, and take the looker's picture when nothing has changed since.
+fn ready_picture(s: &Settings, sel: screen::Sel, tgt: &TargetCtx) -> Option<screen::Frame> {
+    if !s.hybrid {
+        return None;
+    }
+    let screen::Sel::Index(i) = sel else { return None };
+    let m = screen::monitors().ok()?.get(i).cloned()?;
+    let mon = (m.x, m.y, m.x + m.w as i32, m.y + m.h as i32);
+    crate::watch::ensure(mon);
+    let hwnd = if tgt.hwnd != 0 { tgt.hwnd } else { winlist::root(apps::effective_fg().0 as isize) };
+    crate::screenmap::picture(hwnd, mon, s.screenshot_max_width, s.jpeg_quality)
+}
+
+/// The calls for a command that plainly names one thing in the window, or None (the model decides then).
+fn plan_from_map(s: &Settings, sh: &Shared, em: &Emitter, cmd: &str, frame: &screen::Frame, tgt: &TargetCtx) -> Option<Vec<(String, Value)>> {
+    if !s.hybrid || tgt.hwnd == 0 {
+        return None;
+    }
+    let want = crate::mapcmd::parse(cmd)?;
+    let mon = (frame.screen_x, frame.screen_y, frame.screen_x + frame.screen_w as i32, frame.screen_y + frame.screen_h as i32);
+    let full = match crate::screenmap::elements(tgt.hwnd, mon) {
+        Some(v) => v,
+        None => {
+            let _scan = crate::screenmap::SCAN.lock().unwrap_or_else(|e| e.into_inner());
+            uia::collect_in(windows::Win32::Foundation::HWND(tgt.hwnd as *mut _), (frame.screen_x, frame.screen_y, frame.screen_w, frame.screen_h), crate::screenmap::FULL, ELEMENT_BUDGET).ok()?
+        }
+    };
+    if full.len() >= crate::screenmap::FULL || stopped(sh) {
+        return None;
+    }
+    let items: Vec<crate::mapcmd::Item> = full.iter().map(|e| crate::mapcmd::Item { ctype: e.ctype, name: &e.name, dialog: e.dialog }).collect();
+    let e = &full[crate::mapcmd::find(&want, &items)?];
+    // enabled, on the allowed screen, and really the thing under that point in the working window
+    let (x, y) = uia::element_center(&e.el)?;
+    let enabled = unsafe { e.el.CurrentIsEnabled() }.is_ok_and(|b| b.as_bool());
+    let under = uia::probe_clickable(x, y)?;
+    if !enabled || e.synthetic || !crate::screenlock::allows_point(x, y) || apps::root_at_point(x, y) != tgt.hwnd || under.1.trim() != e.name.trim() {
+        return None;
+    }
+    let (nx, ny) = norm_xy(frame, x, y);
+    em.log(format!("From the screen map, no model reply: {} '{}'", e.ctype, e.name));
+    Some(map_calls(&want, &e.name, nx, ny))
+}
+
+/// What the map path does, as the calls a model would have made.
+fn map_calls(want: &crate::mapcmd::Want, name: &str, x: i64, y: i64) -> Vec<(String, Value)> {
+    let click = ("click".to_string(), json!({"x": x, "y": y, "target": name}));
+    match want {
+        crate::mapcmd::Want::Click { .. } => vec![click, ("done".to_string(), json!({"summary": format!("Pressed {name}.")}))],
+        crate::mapcmd::Want::Search(q) => vec![click, ("type_text".to_string(), json!({"text": q, "replace": true, "submit": true})), ("done".to_string(), json!({"summary": format!("Searched for {q}.")}))],
+    }
 }
 
 /// Choose which monitor the next screenshot shows.

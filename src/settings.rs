@@ -73,6 +73,8 @@ pub struct Settings {
     pub log_level: String,
     pub bubble: bool,
     pub instant_commands: bool,
+    /// watch the screen for faster steps (see watch.rs)
+    pub hybrid: bool,
     pub local_verify: bool,
     pub bubble_pos: Option<(i32, i32)>,
     pub allowed: Vec<crate::perms::Allowed>,
@@ -196,6 +198,7 @@ impl Default for Settings {
             log_level: "normal".into(),
             bubble: false,
             instant_commands: true,
+            hybrid: false,
             local_verify: true,
             bubble_pos: None,
             pointer_lead_ms: 120,

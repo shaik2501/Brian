@@ -53,6 +53,7 @@ impl BrianApp {
         match started {
             Ok(listener) => {
                 crate::stt::set_listening(true);
+                crate::watch::set_listening(true);
                 self.listening = Some(Listening { session: listen::Session::new(Instant::now()), listener, lock_checked: Instant::now(), wall: std::time::SystemTime::now() });
                 crate::runlog::line("listening: started");
                 self.listen_line("I'm listening. Start with \"Brian\".");
@@ -68,6 +69,7 @@ impl BrianApp {
     pub(super) fn end_listening(&mut self, why: &str) {
         let Some(l) = self.listening.take() else { return };
         crate::stt::set_listening(false);
+        crate::watch::set_listening(false);
         crate::runlog::line(&format!("listening: ended; {} not for Brian", l.session.dropped));
         self.listen_line(why);
     }

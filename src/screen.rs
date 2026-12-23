@@ -2,6 +2,7 @@ use anyhow::{anyhow, Result};
 use image::{codecs::jpeg::JpegEncoder, imageops::FilterType, DynamicImage, RgbaImage};
 use std::time::Instant;
 
+#[derive(Clone)]
 pub struct Frame {
     pub jpeg: Vec<u8>,
     pub width: u32,
@@ -106,9 +107,20 @@ fn grab(sel: Sel) -> Result<Grab> {
 
 pub fn capture(sel: Sel, max_width: u32, quality: u8) -> Result<(Frame, u128)> {
     let t = Instant::now();
-    let g = grab(sel)?;
-    let (sw, sh) = (g.w, g.h);
-    let raw = RgbaImage::from_raw(sw, sh, g.rgba).ok_or_else(|| anyhow!("bad image buffer"))?;
+    let watched = match sel {
+        Sel::Index(i) if crate::watch::watching().is_some() => monitors()?.get(i).and_then(|m| crate::watch::latest((m.x, m.y, m.x + m.w as i32, m.y + m.h as i32)).map(|(w, h, rgba)| Grab { w, h, x: m.x, y: m.y, rgba })),
+        _ => None,
+    };
+    let g = match watched {
+        Some(g) => g,
+        None => grab(sel)?,
+    };
+    Ok((encode(g.x, g.y, g.w, g.h, g.rgba, max_width, quality)?, t.elapsed().as_millis()))
+}
+
+/// The picture the model gets, from the pixels of a screen whose top left is at (x, y).
+pub fn encode(x: i32, y: i32, sw: u32, sh: u32, rgba: Vec<u8>, max_width: u32, quality: u8) -> Result<Frame> {
+    let raw = RgbaImage::from_raw(sw, sh, rgba).ok_or_else(|| anyhow!("bad image buffer"))?;
     let dynimg = DynamicImage::ImageRgba8(raw);
     let resized = if sw > max_width && max_width > 0 {
         let nh = ((sh as f64) * (max_width as f64) / (sw as f64)).round().max(1.0) as u32;
@@ -122,10 +134,7 @@ pub fn capture(sel: Sel, max_width: u32, quality: u8) -> Result<(Frame, u128)> {
     JpegEncoder::new_with_quality(&mut out, quality.clamp(10, 100))
         .encode_image(&rgb)
         .map_err(|e| anyhow!("jpeg: {e}"))?;
-    Ok((
-        Frame { jpeg: out, width: w, height: h, screen_x: g.x, screen_y: g.y, screen_w: sw, screen_h: sh },
-        t.elapsed().as_millis(),
-    ))
+    Ok(Frame { jpeg: out, width: w, height: h, screen_x: x, screen_y: y, screen_w: sw, screen_h: sh })
 }
 
 /// The pixels of `r` out of a grab whose top left is at `origin` (screens left of or above the primary are negative).

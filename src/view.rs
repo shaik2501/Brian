@@ -941,6 +941,8 @@ fn general(ui: &mut Ui, c: &mut SettingsCtx, acts: &mut Vec<SAct>) {
     ui.checkbox(&mut e.always_on_top_while_running, "Shrink to a corner bar while running");
     ui.checkbox(c.reduce_motion, "Reduce motion");
     ui.checkbox(&mut e.instant_commands, "Run simple commands instantly (open, switch, scroll)");
+    ui.checkbox(&mut e.hybrid, "Watch the screen for faster steps (hybrid)")
+        .on_hover_text("Keeps track of the window in memory during a job, while listening, and for a minute after, so that steps start sooner.");
     ui.checkbox(&mut e.local_verify, "Verify results on this computer before asking Gemini again");
     ui.checkbox(&mut e.pause_on_input, "Pause when I use the window Brian is working in");
     field(ui, "Where Brian works");
