@@ -1,8 +1,9 @@
-//! When to free what is not being used: the voice engine and, if asked, the Whisper server.
+//! When to free what is not being used: the Whisper server, if asked.
 
 use std::time::Duration;
 
-/// Kokoro is unloaded after this long without speaking.
+/// An example limit for the idle rules (tests).
+#[cfg(test)]
 pub const VOICE_IDLE: Duration = Duration::from_secs(5 * 60);
 /// Whisper is stopped after this long without a voice command ("Free memory when idle").
 pub const WHISPER_IDLE: Duration = Duration::from_secs(10 * 60);

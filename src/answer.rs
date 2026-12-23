@@ -128,7 +128,7 @@ pub fn finishing_line(summary: &str, steps: u32, stopped: bool, denied: bool) ->
     }
     let unverified = summary.contains("(unverified)");
     let low = summary.to_lowercase();
-    let body = crate::tts::spoken_summary(summary);
+    let body = crate::reply::spoken_summary(summary);
     let nothing = low.starts_with("nothing moved") || low.contains("couldn't") || low.contains("could not") || low.contains("unable") || low.contains("failed");
     if unverified {
         let mut s = body;
@@ -149,7 +149,7 @@ pub fn permission_question(desc: &str, remember: Option<&str>, uncertain: bool) 
     let (first, rest) = desc.split_once('\n').unwrap_or((desc, ""));
     let mut s = if first.trim_end().ends_with('?') {
         // already a plain question; the recipient or amount line is read after it
-        let mut q = crate::tts::clean_text(first.trim());
+        let mut q = crate::reply::clean_text(first.trim());
         let facts = rest.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).map(|l| if l.starts_with("To:") || l.starts_with("Amount:") { l.replacen(":", "", 1) } else { l.to_string() }).collect::<Vec<_>>().join(". ");
         if !facts.is_empty() {
             q.push(' ');
@@ -158,7 +158,7 @@ pub fn permission_question(desc: &str, remember: Option<&str>, uncertain: bool) 
         }
         q
     } else {
-        let d = crate::tts::clean_text(first);
+        let d = crate::reply::clean_text(first);
         format!("Should I {}?", d.trim_end_matches('.').to_lowercase_first())
     };
     if uncertain {

@@ -9,8 +9,8 @@ use crate::overlay::Overlay;
 use crate::speech::{BoxKind, Content, Life, PermContent, SpeechBox, SpeechEvent};
 use crate::perms::PermMode;
 use crate::settings::Settings;
-use crate::tts::{self, FillerState, LineKind, Speak, Tts};
-use crate::view::{self, pal::*, ConfirmInfo, Face, MainView, RowKind, SAct, Section, SettingsCtx, UiAct, ViewRow, VoiceUi};
+use crate::reply::{self, LineKind};
+use crate::view::{self, pal::*, ConfirmInfo, Face, MainView, RowKind, SAct, Section, SettingsCtx, UiAct, ViewRow };
 use egui::{Pos2, Rect, RichText, Vec2};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
@@ -305,11 +305,6 @@ struct BrianApp {
     busy: bool,
     details: bool,
     // voice
-    tts: Option<Tts>,
-    filler: FillerState,
-    voices: Vec<tts::VoiceInfo>,
-    voice_ui: VoiceUi,
-    playing: Option<(String, Instant)>,
     acked: bool,
     stopped: bool,
     denied: bool,
@@ -364,8 +359,6 @@ impl BrianApp {
         let (talk, stop) = (settings.push_to_talk.clone(), settings.stop_key.clone());
         let edit = settings.clone();
         let (bon, bpos) = (settings.bubble, settings.bubble_pos);
-        let voice_on = settings.voice_on;
-        let kokoro = settings.kokoro_dir.clone();
         let shared = Arc::new(RwLock::new(settings));
         let agent = AgentHandle::spawn(shared.clone(), Box::new(move || ctx.request_repaint()));
         let (hotkeys, hotkey_err) = match Hotkeys::new(&talk, &stop) {
@@ -374,7 +367,6 @@ impl BrianApp {
         };
         let (answer_tx, answer_rx) = std::sync::mpsc::channel();
         let (corr_tx, corr_rx) = std::sync::mpsc::channel();
-        let tts = if voice_on { Some(Tts::start(kokoro, 4)) } else { None };
         let recording = Arc::new(std::sync::atomic::AtomicBool::new(false));
         if TOUR_DIR.get().is_none() {
             crate::stt::watch_idle(shared.clone(), recording.clone());
@@ -425,11 +417,6 @@ impl BrianApp {
             bypass_confirm: false,
             busy: false,
             details: false,
-            tts,
-            filler: FillerState::default(),
-            voices: Vec::new(),
-            voice_ui: VoiceUi::default(),
-            playing: None,
             acked: false,
             stopped: false,
             denied: false,
@@ -470,11 +457,6 @@ impl BrianApp {
             restore: None,
             mic_open: recording,
         };
-        if let Some(t) = &app.tts {
-            // load the voice engine now so the first sentence is quick
-            let s = app.settings.read().unwrap().clone();
-            t.say(Speak { text: String::new(), sid: 0, lang: lang_of(&s.voice_name), speed: 1.0, volume: 1.0 });
-        }
         app
     }
 
@@ -502,52 +484,13 @@ impl BrianApp {
 
     // ---- voice ----
 
-    fn ensure_tts(&mut self) {
-        if self.tts.is_none() {
-            let k = self.settings.read().unwrap().kokoro_dir.clone();
-            self.tts = Some(Tts::start(k, 4));
-        }
-    }
-
-    fn voice_sid(&mut self) -> (i32, char) {
-        if self.voices.is_empty() {
-            if let Some(t) = &self.tts {
-                self.voices = t.voices();
-            }
-        }
-        let name = self.settings.read().unwrap().voice_name.clone();
-        let sid = self.voices.iter().find(|v| v.name == name).map(|v| v.id).unwrap_or(3);
-        (sid, lang_of(&name))
-    }
-
-    /// Speak a line if voice is on. Returns the line (with any filler) so it can be shown.
-    fn speak(&mut self, kind: LineKind, text: &str) -> String {
-        let s = self.settings.read().unwrap().clone();
-        let (r1, r2) = (self.rand(), self.rand());
-        let line = self.filler.apply(kind, text, r1, r2, s.voice_reactions && s.voice_on);
-        if !s.voice_on {
-            return line;
-        }
-        self.ensure_tts();
-        let (sid, lang) = self.voice_sid();
-        if let Some(t) = &self.tts {
-            if !t.ready() && t.failure().is_some() {
-                return line; // continue silently; the reason is in Settings > Voice
-            }
-            t.say_after(Speak { text: line.clone(), sid, lang, speed: s.voice_speed, volume: s.voice_volume });
-        }
-        line
-    }
-
-    /// Say a line: show it in the speech box (also with voice off) and speak it when voice is on.
+    /// Show a short reply in the speech box.
     fn say(&mut self, kind: LineKind, text: &str) {
-        let line = self.speak(kind, text);
-        let will_speak = self.settings.read().unwrap().voice_on && self.tts.as_ref().map_or(true, |t| t.failure().is_none());
-        self.show_text(if kind == LineKind::Error { BoxKind::Error } else { BoxKind::Say }, &line, will_speak);
+        self.show_text(if kind == LineKind::Error { BoxKind::Error } else { BoxKind::Say }, text);
     }
 
     /// Put ordinary text in the box. A waiting permission card has priority and is never replaced.
-    fn show_text(&mut self, kind: BoxKind, text: &str, will_speak: bool) {
+    fn show_text(&mut self, kind: BoxKind, text: &str) {
         if self.confirm.is_some() || text.trim().is_empty() {
             return;
         }
@@ -564,25 +507,9 @@ impl BrianApp {
         }
         let life = match kind {
             BoxKind::Listening | BoxKind::Progress => None,
-            _ => Some(Life::new(text.chars().count(), will_speak)),
+            _ => Some(Life::new(text.chars().count(), false)),
         };
         self.item = Some(BoxItem { content: Content::Text { kind, text: text.to_string() }, life });
-    }
-
-    fn stop_speech(&mut self) {
-        tts::stop_all();
-        self.playing = None;
-    }
-
-    fn voice_note(&self) -> String {
-        match &self.tts {
-            None => "Voice is off.".into(),
-            Some(t) => match t.failure() {
-                Some(e) => format!("Voice is unavailable, Brian continues silently: {e}"),
-                None if !t.ready() => "Loading the voice. This takes a second.".into(),
-                None => String::new(),
-            },
-        }
     }
 
     // ---- talking ----
@@ -593,7 +520,6 @@ impl BrianApp {
         if self.recorder.is_some() || matches!(self.pick, Pick::Capturing(_)) {
             return;
         }
-        self.stop_speech(); // never record Brian's own voice
         self.answer_mode = self.confirm.is_some();
         // busy with no question waiting: what the user says now is a correction to the running task
         self.correction_mode = self.busy && self.confirm.is_none();
@@ -618,7 +544,7 @@ impl BrianApp {
                 self.vad_cursor = 0;
                 self.vad = if vad_applies(self.hands_free, self.settings.read().unwrap().vad_end_ms) { crate::vad::EndDetector::new().ok() } else { None };
                 self.status = "Listening".into();
-                self.show_text(BoxKind::Listening, "Listening\u{2026}", false);
+                self.show_text(BoxKind::Listening, "Listening\u{2026}");
             }
             Err(e) => {
                 self.answer_mode = false;
@@ -674,9 +600,9 @@ impl BrianApp {
                 if answering {
                     self.perm_note = Some(retry_line(&self.talk_key()));
                 } else if e.to_string().starts_with("The microphone stopped") {
-                    self.show_text(BoxKind::Error, "The microphone stopped. Please try again.", false);
+                    self.show_text(BoxKind::Error, "The microphone stopped. Please try again.");
                 } else {
-                    self.show_text(BoxKind::Error, "I didn't catch that. Hold the key while you speak.", false);
+                    self.show_text(BoxKind::Error, "I didn't catch that. Hold the key while you speak.");
                 }
             }
         }
@@ -710,7 +636,7 @@ impl BrianApp {
     fn spawn_correction(&mut self, wav: Vec<u8>) {
         let s = self.settings.read().unwrap().clone();
         if s.stt != "whisper" {
-            self.show_text(BoxKind::Say, "Correcting by voice needs local speech recognition.", false);
+            self.show_text(BoxKind::Say, "Correcting by voice needs local speech recognition.");
             return;
         }
         let tx = self.corr_tx.clone();
@@ -783,7 +709,7 @@ impl BrianApp {
             match r {
                 Ok(text) if text.trim().is_empty() => {}
                 Ok(text) if self.busy => {
-                    self.show_text(BoxKind::Heard, &text, false);
+                    self.show_text(BoxKind::Heard, &text);
                     self.agent.control(Control::Correct(text));
                 }
                 Ok(_) => {}
@@ -822,7 +748,6 @@ impl BrianApp {
             VoiceAnswer::Retry => {
                 self.log_now(Kind::Ignored, format!("Heard, not acted on: {text}"));
                 self.perm_note = Some("I didn't catch that. Allow or deny?".into());
-                let _ = self.speak(LineKind::Permission, "I didn't catch that. Allow or deny?");
             }
         }
     }
@@ -847,7 +772,6 @@ impl BrianApp {
     fn stop_task(&mut self) {
         self.stopped = true;
         self.agent.control(Control::Stop);
-        self.stop_speech();
     }
 
     /// Esc twice within a second: the task, the speech and any recording.
@@ -899,8 +823,6 @@ impl BrianApp {
             BubbleState::Listening
         } else if self.busy {
             BubbleState::Busy
-        } else if tts::speaking_within(0) {
-            BubbleState::Speaking
         } else {
             BubbleState::Idle
         };
@@ -913,7 +835,6 @@ impl BrianApp {
                 BubbleEvent::Click | BubbleEvent::OpenMain => self.show_window(ctx),
                 BubbleEvent::Quit => self.quit(ctx, "Quit Brian (bubble menu)"),
                 BubbleEvent::DoubleClick => {
-                    self.stop_speech();
                     if self.recorder.is_some() {
                         self.end_talk();
                     } else {
@@ -942,11 +863,10 @@ impl BrianApp {
     fn box_tick(&mut self, ctx: &egui::Context) {
         let dt = self.last_box_tick.elapsed().as_secs_f64() * 1000.0;
         self.last_box_tick = Instant::now();
-        let speaking = tts::speaking_within(0);
         let hovered = self.speech.hovered();
         if let Some(item) = self.item.as_mut() {
             if let Some(l) = item.life.as_mut() {
-                if !l.tick(dt.min(250.0), speaking, hovered) {
+                if !l.tick(dt.min(250.0), false, hovered) {
                     self.item = None;
                 }
             }
@@ -1178,7 +1098,6 @@ impl BrianApp {
                 if self.page != Page::Settings {
                     self.edit = self.settings.read().unwrap().clone();
                     self.mics = audio::input_devices();
-                    self.ensure_tts();
                 }
             }
             Page::Activity => {
@@ -1234,7 +1153,6 @@ impl BrianApp {
                         ui.selectable_value(&mut self.edit.mic_device, m.clone(), m);
                     }
                 });
-                ui.checkbox(&mut self.edit.voice_on, "Brian speaks (choose the voice in Settings > Voice)");
             });
             ui.add_space(view::S2);
             view::card(view::pal::RAISED(), egui::Stroke::new(1.0, view::pal::BORDER())).show(ui, |ui| {
@@ -1262,7 +1180,6 @@ impl BrianApp {
             if apply {
                 new.vision_engine = self.edit.vision_engine.clone();
                 new.mic_device = self.edit.mic_device.clone();
-                new.voice_on = self.edit.voice_on;
                 let k = self.onb_key.trim().to_string();
                 if !k.is_empty() {
                     let mut store = crate::mcp::load_store();
@@ -1382,7 +1299,7 @@ impl BrianApp {
                         continue;
                     }
                     crate::runlog::line(&format!("remote command from {device}"));
-                    self.show_text(BoxKind::Progress, &format!("Remote command from {device}: {}", view::clip(&text, 80)), false);
+                    self.show_text(BoxKind::Progress, &format!("Remote command from {device}: {}", view::clip(&text, 80)));
                     self.push_log(Kind::Action(true), format!("Remote command from {device}: {}", view::clip(&text, 80)), 0.0, 0.0);
                     let device_name = device.clone();
                     crate::remote::with(|s| s.live.remote_job = Some(device));
@@ -1418,7 +1335,7 @@ impl BrianApp {
         self.alert_at = Some(Instant::now());
         crate::memmon::check_low_ram();
         for n in crate::memmon::take_notices() {
-            self.show_text(BoxKind::Progress, &n, false);
+            self.show_text(BoxKind::Progress, &n);
         }
         let (engine, rpd) = {
             let s = self.settings.read().unwrap();
@@ -1428,7 +1345,7 @@ impl BrianApp {
             return;
         }
         if let Some(line) = crate::usage::alert(rpd) {
-            self.show_text(BoxKind::Progress, &line, false);
+            self.show_text(BoxKind::Progress, &line);
             self.say(LineKind::Done, "Heads up, I have used most of today's Gemini requests.");
         }
     }
@@ -1513,18 +1430,18 @@ impl BrianApp {
             let delay = if many { 0.0 } else { (i as f64 * 0.04).min(0.2) };
             match ev {
                 AgentEvent::Status(s) => {
-                    if s == "Capturing screen" && !self.acked && !tts::speaking_within(0) {
+                    if s == "Capturing screen" && !self.acked {
                         self.acked = true;
-                        let n = (self.rand() * tts::ACKS.len() as f32) as usize;
-                        self.say(LineKind::Ack, tts::ACKS[n.min(tts::ACKS.len() - 1)]);
+                        let n = (self.rand() * reply::ACKS.len() as f32) as usize;
+                        self.say(LineKind::Ack, reply::ACKS[n.min(reply::ACKS.len() - 1)]);
                     }
                     if let Some(p) = progress_line(&s) {
-                        self.show_text(BoxKind::Progress, p, false);
+                        self.show_text(BoxKind::Progress, p);
                     }
                     self.status = s
                 }
                 AgentEvent::Heard(t) => {
-                    self.show_text(BoxKind::Heard, &t, false);
+                    self.show_text(BoxKind::Heard, &t);
                     self.push_log(Kind::Heard, t, now, delay)
                 }
                 AgentEvent::Log(t) => {
@@ -1537,7 +1454,7 @@ impl BrianApp {
                     let _ = step;
                     let plain = view::plain_action(&desc, ok);
                     if ok {
-                        self.show_text(BoxKind::Progress, &view::clip(&plain, 70), false);
+                        self.show_text(BoxKind::Progress, &view::clip(&plain, 70));
                     }
                     self.push_log(Kind::Action(ok), plain, now, delay);
                     if let Some(r) = self.log.last_mut() {
@@ -1547,7 +1464,6 @@ impl BrianApp {
                 AgentEvent::ModelLatency { step, ms } => self.push_log(Kind::Latency, format!("Model step {step}: {ms} ms"), now, delay),
                 AgentEvent::NeedsConfirm { id, desc, remember, kind } => {
                     self.confirm_kind = kind;
-                    let q = crate::answer::permission_question(&desc, remember.as_deref(), false);
                     self.confirm = Some((id, desc.clone(), remember));
                     self.perm_note = None;
                     self.item = None;
@@ -1555,8 +1471,6 @@ impl BrianApp {
                         self.window_hidden = false;
                         self.reveal = true;
                     }
-                    let spoken = format!("{q} {}.", perm_hint(&self.talk_key()));
-                    let _ = self.speak(LineKind::Permission, &spoken);
                 }
                 AgentEvent::ConfirmTimedOut(id) => {
                     if self.confirm.as_ref().is_some_and(|c| c.0 == id) {
@@ -1581,7 +1495,7 @@ impl BrianApp {
                     self.say(if summary.trim_end().ends_with('?') { LineKind::Question } else { LineKind::Done }, &line);
                 }
                 AgentEvent::Notice(t) => {
-                    self.show_text(BoxKind::Progress, &t, false);
+                    self.show_text(BoxKind::Progress, &t);
                 }
                 AgentEvent::Pointer { x, y, kind } => {
                     self.bubble.pointer(if kind == crate::agent::PointerKind::Hide { None } else { Some((x, y)) });
@@ -1591,7 +1505,7 @@ impl BrianApp {
                     self.bubble.flash_error();
                     self.flash = Some((Face::Error, Instant::now()));
                     self.push_log(Kind::Error, e.clone(), now, delay);
-                    self.say(LineKind::Error, &tts::error_line(&e));
+                    self.say(LineKind::Error, &reply::error_line(&e));
                 }
             }
         }
@@ -1656,8 +1570,6 @@ impl BrianApp {
             Face::Listening
         } else if self.busy {
             Face::Working
-        } else if tts::speaking_within(0) {
-            Face::Speaking
         } else {
             Face::Idle
         }
@@ -1770,18 +1682,10 @@ impl BrianApp {
 
     fn apply_voice_now(&mut self) {
         let mut s = self.settings.read().unwrap().clone();
-        s.voice_on = self.edit.voice_on;
-        s.voice_name = self.edit.voice_name.clone();
-        s.voice_speed = self.edit.voice_speed;
-        s.voice_volume = self.edit.voice_volume;
-        s.voice_reactions = self.edit.voice_reactions;
+        s.mic_device = self.edit.mic_device.clone();
+        s.free_idle_memory = self.edit.free_idle_memory;
         let _ = s.save();
         *self.settings.write().unwrap() = s;
-        if self.edit.voice_on {
-            self.ensure_tts();
-        } else {
-            self.stop_speech();
-        }
     }
 
     fn settings_screen(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -1795,20 +1699,8 @@ impl BrianApp {
                 Err(e) => self.test_msg = Some((false, format!("Failed: {e}"))),
             }
         }
-        if let Some((_, t)) = &self.playing {
-            if t.elapsed() > Duration::from_millis(400) && !tts::speaking_within(0) {
-                self.playing = None;
-            }
-        }
-        if self.voices.is_empty() {
-            if let Some(t) = &self.tts {
-                self.voices = t.voices();
-            }
-        }
         let live_mode = self.settings.read().unwrap().mode();
         let allowed = self.settings.read().unwrap().allowed.clone();
-        let note = self.voice_note();
-        let playing = self.playing.as_ref().map(|p| p.0.clone());
         let test_msg = self.test_msg.clone();
         let save_msg = self.save_msg.clone();
         let mut edit = std::mem::take(&mut self.edit);
@@ -1839,10 +1731,6 @@ impl BrianApp {
                 live_mode,
                 allowed: &allowed,
                 bypass_confirm: self.bypass_confirm,
-                voices: &self.voices,
-                voice_ui: &mut self.voice_ui,
-                playing: playing.as_deref(),
-                tts_note: &note,
                 reduce_motion: &mut reduce,
                 show_cursor: &mut cursor,
                 talk_label: &talk_label,
@@ -1923,21 +1811,6 @@ impl BrianApp {
                     *self.settings.write().unwrap() = s;
                 }
                 SAct::VoiceChanged => self.apply_voice_now(),
-                SAct::Play(name) => {
-                    self.ensure_tts();
-                    let (s, id, lang) = {
-                        let s = self.settings.read().unwrap().clone();
-                        let id = self.voices.iter().find(|v| v.name == name).map(|v| v.id).unwrap_or(3);
-                        (s, id, lang_of(&name))
-                    };
-                    let sample = tts::lang_info(lang).map(|l| l.sample).unwrap_or("Hi, I'm Brian.");
-                    if let Some(t) = &self.tts {
-                        t.say(Speak { text: sample.into(), sid: id, lang, speed: self.edit.voice_speed, volume: self.edit.voice_volume.max(0.2) });
-                    }
-                    let _ = s;
-                    self.playing = Some((name, Instant::now()));
-                }
-                SAct::StopPlay => self.stop_speech(),
                 SAct::MemEditFact(id, t) => {
                     if let Err(e) = self.agent.memory().ui_edit_fact(&crate::memory::UiAction::from_memory_page(), id, &t, &crate::memory::Now::system()) {
                         self.log_now(Kind::Info, e);
@@ -2185,13 +2058,6 @@ impl eframe::App for BrianApp {
 
         self.drain_events(now);
         let busy = self.agent.is_busy();
-        if busy && !self.busy {
-            // a job started: have the voice loaded before the first reply
-            let s = self.settings.read().unwrap();
-            if let Some(t) = self.tts.as_ref().filter(|_| s.voice_on) {
-                t.warm(lang_of(&s.voice_name));
-            }
-        }
         if busy != self.busy {
             self.busy = busy;
             if let Some(h) = self.hotkeys.as_mut() {
@@ -2383,20 +2249,18 @@ pub fn ui_preview(dir: &str) -> anyhow::Result<()> {
             outputs.push(p);
         }
         // settings sections + voice picker + key picker states
-        let voices = tts::voices_from_names(&tts::SPEAKER_NAMES.iter().map(|s| s.to_string()).collect::<Vec<_>>());
-        for (name, sec, vui, pick, msg, label) in [
-            ("settings-general", Section::General, VoiceUi::default(), PickView::Idle, None, "F9"),
-            ("settings-general-changed", Section::General, VoiceUi::default(), PickView::Idle, Some((true, "Talk key is now Ctrl+Shift+F8.")), "Ctrl+Shift+F8"),
-            ("settings-general-capturing", Section::General, VoiceUi::default(), PickView::Capturing, Some((false, "Add another key.")), "F9"),
-            ("settings-general-warning", Section::General, VoiceUi::default(), PickView::Warn("A"), None, "F9"),
-            ("settings-general-in-use", Section::General, VoiceUi::default(), PickView::Idle, Some((false, "F10 is in use by another app, so Brian kept F9.")), "F9"),
-            ("settings-voice", Section::Voice, VoiceUi::default(), PickView::Idle, None, "F9"),
-            ("settings-voice-picker-british-female", Section::Voice, VoiceUi { filter: 1, lang: Some('b'), search: String::new() }, PickView::Idle, None, "F9"),
-            ("settings-permissions", Section::Permissions, VoiceUi::default(), PickView::Idle, None, "F9"),
-            ("settings-bubble", Section::Bubble, VoiceUi::default(), PickView::Idle, None, "F9"),
-            ("settings-advanced", Section::Advanced, VoiceUi::default(), PickView::Idle, None, "F9"),
+        for (name, sec, pick, msg, label) in [
+            ("settings-general", Section::General, PickView::Idle, None, "F9"),
+            ("settings-general-changed", Section::General, PickView::Idle, Some((true, "Talk key is now Ctrl+Shift+F8.")), "Ctrl+Shift+F8"),
+            ("settings-general-capturing", Section::General, PickView::Capturing, Some((false, "Add another key.")), "F9"),
+            ("settings-general-warning", Section::General, PickView::Warn("A"), None, "F9"),
+            ("settings-general-in-use", Section::General, PickView::Idle, Some((false, "F10 is in use by another app, so Brian kept F9.")), "F9"),
+            ("settings-voice", Section::Voice, PickView::Idle, None, "F9"),
+            ("settings-permissions", Section::Permissions, PickView::Idle, None, "F9"),
+            ("settings-bubble", Section::Bubble, PickView::Idle, None, "F9"),
+            ("settings-advanced", Section::Advanced, PickView::Idle, None, "F9"),
         ] {
-            let img = render_settings(&mut r, w, h, ppp, sec, vui, pick, msg, label, &voices);
+            let img = render_settings(&mut r, w, h, ppp, sec, pick, msg, label);
             if name == "settings-general" && ppp == 1.0 {
                 if let Some(rc) = r.ctx.data(|d| d.get_temp::<Rect>(egui::Id::new("rect_talk_key"))) {
                     coords.push_str(&format!("settings General 560x720: talk-key button: x {:.0}..{:.0}, y {:.0}..{:.0}, centre ({:.0}, {:.0})\n", rc.left(), rc.right(), rc.top(), rc.bottom(), rc.center().x, rc.center().y));
@@ -2408,7 +2272,7 @@ pub fn ui_preview(dir: &str) -> anyhow::Result<()> {
         }
         // the whole General page, taller than the window, to see the settings below the fold
         {
-            let img = render_settings(&mut r, w, 1100.0, ppp, Section::General, VoiceUi::default(), PickView::Idle, None, "F9", &voices);
+            let img = render_settings(&mut r, w, 1100.0, ppp, Section::General, PickView::Idle, None, "F9");
             let p = format!("{dir}/settings-general-tall-{tag}.png");
             img.save(&p)?;
             outputs.push(p);
@@ -2607,10 +2471,9 @@ mod answer_tests {
 
 /// One settings screen rendered offscreen (used by `--ui-preview` and the layout tests).
 #[allow(clippy::too_many_arguments)]
-fn render_settings(r: &mut crate::preview::Renderer, w: f32, h: f32, ppp: f32, sec: Section, vui: VoiceUi, pick: view::PickView, msg: Option<(bool, &str)>, label: &str, voices: &[tts::VoiceInfo]) -> image::RgbaImage {
+fn render_settings(r: &mut crate::preview::Renderer, w: f32, h: f32, ppp: f32, sec: Section, pick: view::PickView, msg: Option<(bool, &str)>, label: &str) -> image::RgbaImage {
     let mut edit = Settings::default();
     edit.api_key = "preview-not-a-real-key".into();
-    let mut vui = vui;
     let (mut reduce, mut cursor, mut bub, mut show_key) = (false, true, true, false);
     let allowed = vec![crate::perms::Allowed { category: "send".into(), place: "mail.google.com".into(), command: String::new() }];
     let mut section = sec;
@@ -2630,10 +2493,6 @@ fn render_settings(r: &mut crate::preview::Renderer, w: f32, h: f32, ppp: f32, s
                 live_mode: PermMode::Remember,
                 allowed: &allowed,
                 bypass_confirm: false,
-                voices,
-                voice_ui: &mut vui,
-                playing: Some("bf_emma"),
-                tts_note: "",
                 reduce_motion: &mut reduce,
                 show_cursor: &mut cursor,
                 bubble_on: &mut bub,
@@ -2675,7 +2534,6 @@ mod layout_tests {
     #[test]
     fn every_settings_section_stays_inside_the_right_margin() {
         let mut r = crate::preview::Renderer::new();
-        let voices = tts::voices_from_names(&tts::SPEAKER_NAMES.iter().map(|s| s.to_string()).collect::<Vec<_>>());
         let states: Vec<(PickView, Option<(bool, &str)>)> = vec![
             (PickView::Idle, None),
             (PickView::Capturing, Some((false, "Add another key."))),
@@ -2689,8 +2547,7 @@ mod layout_tests {
                         if sec != Section::General && *pick != PickView::Idle {
                             continue;
                         }
-                        let vui = if sec == Section::Voice { VoiceUi { filter: 1, lang: Some('b'), search: String::new() } } else { VoiceUi::default() };
-                        let img = render_settings(&mut r, w, 720.0, ppp, sec, vui, *pick, *msg, "F9", &voices);
+                        let img = render_settings(&mut r, w, 720.0, ppp, sec, *pick, *msg, "F9");
                         let limit = ((w - MARGIN) * ppp).round() as u32;
                         let right = rightmost(&img, ppp);
                         assert!(right <= limit + 1, "{sec:?} {pick:?} at {w} px, scale {ppp}: content reaches x={right}, limit {limit}");
@@ -2726,7 +2583,6 @@ fn preview_pages(dir: &str, outputs: &mut Vec<String>) -> anyhow::Result<()> {
     let (w, h) = (1280.0f32, 800.0f32);
     let mut r = crate::preview::Renderer::new();
     let hint = String::new();
-    let voices = tts::voices_from_names(&tts::SPEAKER_NAMES.iter().map(|s| s.to_string()).collect::<Vec<_>>());
     let now = 1_766_400_000i64;
     let ent = |i: i64, cmd: &str, out: &str, acts: &[&str]| crate::history::Entry { id: i as u64, ts: now - i * 3600, command: cmd.into(), app: "chrome.exe".into(), window: "Lofi mix - YouTube".into(), outcome: out.into(), steps: 4, secs: 14, engine: "Gemini".into(), tokens: 5200, device: if i == 2 { "Pixel 8".into() } else { String::new() }, actions: acts.iter().map(|s| s.to_string()).collect() };
     let hist = vec![
@@ -2821,13 +2677,12 @@ fn preview_pages(dir: &str, outputs: &mut Vec<String>) -> anyhow::Result<()> {
                         let mut edit = Settings::default();
                         edit.api_key = "preview-not-a-real-key".into();
                         edit.appearance = theme.to_string();
-                        let mut vui = VoiceUi::default();
                         let (mut reduce, mut cursor, mut bub, mut show_key) = (false, true, true, false);
                         let allowed = vec![crate::perms::Allowed { category: "send".into(), place: "mail.google.com".into(), command: String::new() }];
                         let mut section = sec.unwrap_or(Section::General);
                         let mem_view = view::MemView::default();
                         let (mut mem_ui, mut rules_ui) = (view::MemUi::default(), view::RulesUi::default());
-                        let mut cx = SettingsCtx { edit: &mut edit, models: &["gemini-3.1-flash-lite".to_string()], mics: &["Microphone Array (Realtek)".to_string()], show_key: &mut show_key, testing: false, test_msg: Some((true, "Key works. 42 models found.")), save_msg: Some((true, "Saved")), live_mode: PermMode::Remember, allowed: &allowed, bypass_confirm: false, voices: &voices, voice_ui: &mut vui, playing: None, tts_note: "", reduce_motion: &mut reduce, show_cursor: &mut cursor, bubble_on: &mut bub, talk_label: "F9", pick: PickView::Idle, pick_msg: None, mem: &mem_view, mem_ui: &mut mem_ui, rules_ui: &mut rules_ui };
+                        let mut cx = SettingsCtx { edit: &mut edit, models: &["gemini-3.1-flash-lite".to_string()], mics: &["Microphone Array (Realtek)".to_string()], show_key: &mut show_key, testing: false, test_msg: Some((true, "Key works. 42 models found.")), save_msg: Some((true, "Saved")), live_mode: PermMode::Remember, allowed: &allowed, bypass_confirm: false, reduce_motion: &mut reduce, show_cursor: &mut cursor, bubble_on: &mut bub, talk_label: "F9", pick: PickView::Idle, pick_msg: None, mem: &mem_view, mem_ui: &mut mem_ui, rules_ui: &mut rules_ui };
                         view::settings_page(ui, &mut section, &mut cx);
                     }
                 });

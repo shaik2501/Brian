@@ -252,8 +252,7 @@ pub fn warm_start(device_name: &str, preroll: bool) {
 impl Recorder {
     pub fn start(device_name: &str) -> Result<Recorder> {
         let keep_cfg = crate::settings::Settings::load().mic_preroll;
-        // pre-roll that overlaps Brian's own speech is discarded so it never records itself
-        let preroll = keep_cfg && !crate::tts::speaking_within(700);
+        let preroll = keep_cfg;
         let mut slot = engine_slot().lock().unwrap();
         let reopen = match slot.as_ref() {
             Some(e) => e.shared.failed.load(Ordering::SeqCst) || (e.device != device_name && !device_name.is_empty()),

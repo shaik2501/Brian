@@ -361,3 +361,13 @@ mod where_works_tests {
         assert_eq!(Settings::default().where_brian_works, "any");
     }
 }
+
+#[cfg(test)]
+mod old_voice_keys_tests {
+    #[test]
+    fn an_old_settings_file_with_voice_keys_loads() {
+        let text = "voice_on = true\nvoice_name = \"af_heart\"\nvoice_speed = 1.1\nvoice_volume = 0.5\nvoice_reactions = false\nkokoro_dir = \"D:/x\"\nmic_device = \"My mic\"\nfree_idle_memory = true\n";
+        let s: super::Settings = toml::from_str(text).expect("old keys are ignored");
+        assert_eq!((s.mic_device.as_str(), s.free_idle_memory), ("My mic", true));
+    }
+}

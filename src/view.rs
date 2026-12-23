@@ -3,7 +3,6 @@
 
 use crate::perms::{Allowed, PermMode};
 use crate::settings::Settings;
-use crate::tts::{self, VoiceInfo};
 use egui::{Color32, FontFamily, FontId, Pos2, Rect, Response, RichText, Sense, Stroke, TextStyle, Ui, Vec2};
 
 /// The dark palette (the original): the floating speech box keeps it, whatever the app theme is.
@@ -725,13 +724,6 @@ pub struct MemUi {
     pub confirm_all: Option<crate::memory::Kind>,
 }
 
-#[derive(Default)]
-pub struct VoiceUi {
-    pub filter: u8, // 0 all, 1 female, 2 male
-    pub lang: Option<char>,
-    pub search: String,
-}
-
 pub struct SettingsCtx<'a> {
     pub edit: &'a mut Settings,
     pub models: &'a [String],
@@ -743,10 +735,6 @@ pub struct SettingsCtx<'a> {
     pub live_mode: PermMode,
     pub allowed: &'a [Allowed],
     pub bypass_confirm: bool,
-    pub voices: &'a [VoiceInfo],
-    pub voice_ui: &'a mut VoiceUi,
-    pub playing: Option<&'a str>,
-    pub tts_note: &'a str,
     pub reduce_motion: &'a mut bool,
     pub show_cursor: &'a mut bool,
     pub bubble_on: &'a mut bool,
@@ -777,8 +765,6 @@ pub enum SAct {
     RemoveAllowed(usize),
     ClearAllowed,
     Quit,
-    Play(String),
-    StopPlay,
     VoiceChanged,
     CursorToggled,
     BubbleToggled,
@@ -1352,121 +1338,22 @@ fn memory_section(ui: &mut Ui, c: &mut SettingsCtx, acts: &mut Vec<SAct>) {
 }
 
 fn voice(ui: &mut Ui, c: &mut SettingsCtx, acts: &mut Vec<SAct>) {
-    let e = &mut *c.edit;
-    if ui.checkbox(&mut e.voice_on, "Brian speaks").changed() {
-        acts.push(SAct::VoiceChanged);
-    }
-    if !c.tts_note.is_empty() {
-        label_muted(ui, c.tts_note);
-    }
-    ui.checkbox(&mut e.voice_reactions, "Short reactions (\"Oh,\" \"Hmm,\") now and then");
-    ui.horizontal(|ui| {
-        field(ui, "Speed");
-        if ui.add(egui::Slider::new(&mut e.voice_speed, 0.7..=1.3).fixed_decimals(2)).changed() {
-            acts.push(SAct::VoiceChanged);
-        }
-    });
-    ui.horizontal(|ui| {
-        field(ui, "Volume");
-        if ui.add(egui::Slider::new(&mut e.voice_volume, 0.0..=1.5).fixed_decimals(2)).changed() {
-            acts.push(SAct::VoiceChanged);
-        }
-    });
+    label_muted(ui, &format!("How Brian listens. Hold {} and speak, or double-click the bubble to talk hands-free. Replies are shown as text.", c.talk_label));
     ui.add_space(S1);
-    ui.label(RichText::new("Voice").size(16.0).strong());
-    label_muted(ui, "Brian's replies are in English. Other languages are only for trying a voice.");
-    let vu = &mut *c.voice_ui;
-    ui.horizontal_wrapped(|ui| {
-        for (i, l) in ["All", "Female", "Male"].iter().enumerate() {
-            if ui.selectable_label(vu.filter == i as u8, *l).clicked() {
-                vu.filter = i as u8;
-            }
-        }
-        let cur = vu.lang.and_then(tts::lang_info).map(|l| format!("{} ({})", l.label, l.accent)).unwrap_or_else(|| "All languages".into());
-        egui::ComboBox::from_id_salt("vlang").selected_text(cur).show_ui(ui, |ui| {
-            if ui.selectable_label(vu.lang.is_none(), "All languages").clicked() {
-                vu.lang = None;
-            }
-            for l in tts::LANGS.iter().filter(|l| tts::OFFERED_LANGS.contains(&l.code)) {
-                if ui.selectable_label(vu.lang == Some(l.code), format!("{} ({})", l.label, l.accent)).clicked() {
-                    vu.lang = Some(l.code);
-                }
+    let e = &mut *c.edit;
+    let before = (e.mic_device.clone(), e.free_idle_memory);
+    ui.horizontal(|ui| {
+        field(ui, "Microphone");
+        let cur = if e.mic_device.is_empty() { "Default microphone".to_string() } else { e.mic_device.clone() };
+        egui::ComboBox::from_id_salt("vmic").selected_text(cur).show_ui(ui, |ui| {
+            ui.selectable_value(&mut e.mic_device, String::new(), "Default microphone");
+            for m in c.mics {
+                ui.selectable_value(&mut e.mic_device, m.clone(), m);
             }
         });
     });
-    ui.add(egui::TextEdit::singleline(&mut vu.search).hint_text("Search voices").desired_width(f32::INFINITY).margin(Vec2::new(S3, 8.0)));
-    let q = vu.search.trim().to_lowercase();
-    let mut any = false;
-    for l in tts::LANGS.iter().filter(|l| tts::OFFERED_LANGS.contains(&l.code)) {
-        if vu.lang.is_some_and(|x| x != l.code) {
-            continue;
-        }
-        for female in [true, false] {
-            if (vu.filter == 1 && !female) || (vu.filter == 2 && female) {
-                continue;
-            }
-            let list: Vec<&VoiceInfo> = c.voices.iter().filter(|v| v.lang == l.code && v.female == female && (q.is_empty() || v.friendly.to_lowercase().contains(&q) || l.label.to_lowercase().contains(&q) || l.accent.to_lowercase().contains(&q))).collect();
-            if list.is_empty() {
-                continue;
-            }
-            any = true;
-            ui.add_space(S1);
-            ui.label(RichText::new(format!("{} ({}) - {}", l.label, l.accent, if female { "Female" } else { "Male" })).size(13.0).color(MUTED()).strong());
-            for v in list {
-                voice_row(ui, v, l.accent, c.edit.voice_name == v.name, c.playing == Some(v.name.as_str()), acts, &mut c.edit.voice_name);
-            }
-        }
-    }
-    if !any {
-        ui.add_space(S2);
-        label_muted(ui, if c.voices.is_empty() { "No voices available yet. The voice engine has not loaded." } else { "No voices match." });
-    }
-}
-
-fn voice_row(ui: &mut Ui, v: &VoiceInfo, accent: &str, selected: bool, playing: bool, acts: &mut Vec<SAct>, cur: &mut String) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 38.0), Sense::hover());
-    let row = ui.interact(rect, ui.id().with(("vrow", v.id)), Sense::click());
-    let play_rect = Rect::from_min_size(Pos2::new(rect.right() - 84.0, rect.top() + 3.0), Vec2::new(80.0, 32.0));
-    let pr = ui.interact(play_rect, ui.id().with(("vplay", v.id)), Sense::click());
-    row.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &v.friendly));
-    let p = ui.painter();
-    if selected {
-        p.rect(rect, R_CTRL, RAISED(), Stroke::new(1.0, ACCENT()), egui::StrokeKind::Inside);
-    } else if row.hovered() {
-        p.rect_filled(rect, R_CTRL, HOVER());
-    }
-    if row.has_focus() {
-        p.rect_stroke(rect, R_CTRL, Stroke::new(2.0, TEXT()), egui::StrokeKind::Inside);
-    }
-    if selected {
-        icon(p, Icon::Check, Pos2::new(rect.left() + 16.0, rect.center().y), 8.0, ACCENT());
-    }
-    let name = p.layout_no_wrap(v.friendly.clone(), FontId::new(14.5, FontFamily::Proportional), TEXT());
-    let nw = name.size().x;
-    p.galley(Pos2::new(rect.left() + 34.0, rect.center().y - name.size().y / 2.0), name, TEXT());
-    let mut x = rect.left() + 34.0 + nw + S2;
-    if v.best {
-        let t = p.layout_no_wrap("Best quality".into(), FontId::new(12.0, FontFamily::Proportional), ON_ACCENT());
-        let r = Rect::from_min_size(Pos2::new(x, rect.center().y - 9.0), Vec2::new(t.size().x + 12.0, 18.0));
-        p.rect_filled(r, 9.0, ACCENT());
-        p.galley(Pos2::new(r.left() + 6.0, r.center().y - t.size().y / 2.0), t, ON_ACCENT());
-        x = r.right() + S2;
-    }
-    if play_rect.left() - x > 70.0 {
-        p.text(Pos2::new(x, rect.center().y), egui::Align2::LEFT_CENTER, accent, FontId::new(13.0, FontFamily::Proportional), MUTED());
-    }
-    // play button
-    let hv = pr.hovered();
-    p.rect(play_rect, R_CTRL, if hv { HOVER() } else { RAISED() }, Stroke::new(1.0, if hv { MUTED() } else { BORDER() }), egui::StrokeKind::Inside);
-    if pr.has_focus() {
-        p.rect_stroke(play_rect.expand(1.0), R_CTRL, Stroke::new(2.0, TEXT()), egui::StrokeKind::Outside);
-    }
-    icon(p, if playing { Icon::Square } else { Icon::Play }, Pos2::new(play_rect.left() + 16.0, play_rect.center().y), 7.0, TEXT());
-    p.text(Pos2::new(play_rect.left() + 30.0, play_rect.center().y), egui::Align2::LEFT_CENTER, if playing { "Stop" } else { "Play" }, FontId::new(13.5, FontFamily::Proportional), TEXT());
-    if pr.clicked() {
-        acts.push(if playing { SAct::StopPlay } else { SAct::Play(v.name.clone()) });
-    } else if row.clicked() && !selected {
-        *cur = v.name.clone();
+    ui.checkbox(&mut e.free_idle_memory, "Free memory when idle");
+    if before != (e.mic_device.clone(), e.free_idle_memory) {
         acts.push(SAct::VoiceChanged);
     }
 }
@@ -1634,9 +1521,6 @@ fn advanced(ui: &mut Ui, c: &mut SettingsCtx) {
         ui.end_row();
         ui.label("Mic pre-roll (restart to apply)");
         ui.checkbox(&mut e.mic_preroll, "");
-        ui.end_row();
-        ui.label("Kokoro folder");
-        ui.add(egui::TextEdit::singleline(&mut e.kokoro_dir).desired_width(200.0));
         ui.end_row();
     });
 }

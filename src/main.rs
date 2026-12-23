@@ -59,7 +59,7 @@ mod screen;
 mod settings;
 mod speech;
 mod stt;
-mod tts;
+mod reply;
 mod tools;
 mod uia;
 mod ui;
@@ -117,14 +117,6 @@ fn main() -> anyhow::Result<()> {
         attach_console();
         let dir = args.get(i + 1).cloned().unwrap_or_else(|| "ui-preview".into());
         return ui::ui_preview(&dir);
-    }
-    if let Some(i) = args.iter().position(|a| a == "--say") {
-        attach_console();
-        let text = args.get(i + 1).cloned().unwrap_or_default();
-        let val = |f: &str| args.iter().position(|a| a == f).and_then(|j| args.get(j + 1)).cloned();
-        let voice = val("--voice").unwrap_or_else(|| "af_heart".into());
-        let out = val("--out").unwrap_or_else(|| "say.wav".into());
-        return tts::say_to_wav(&settings.kokoro_dir, &text, &voice, &out, 4);
     }
     if let Some(i) = args.iter().position(|a| a == "--focus-selftest-windows") {
         std::process::exit(agent::focus_selftest_windows(&args[i + 1..]));
