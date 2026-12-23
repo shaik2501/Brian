@@ -75,7 +75,7 @@ pub fn run(settings: Settings, instance: crate::single::Instance) -> anyhow::Res
     r.map_err(|e| anyhow::anyhow!("gui: {e}"))
 }
 
-/// The same options with only a DX12 instance, on the integrated GPU when there is one.
+/// The same options with only a DX12 instance, on the discrete GPU when there is one.
 fn dx12_only(mut options: eframe::NativeOptions) -> eframe::NativeOptions {
     use eframe::{egui_wgpu::WgpuSetup, wgpu};
     // test instances only: pretend DX12 has no adapter, to exercise the fallback
@@ -83,14 +83,14 @@ fn dx12_only(mut options: eframe::NativeOptions) -> eframe::NativeOptions {
     let refuse = test && std::env::var_os("BRIAN_TEST_NO_DX12").is_some();
     if let WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
         setup.instance_descriptor.backends = wgpu::Backends::DX12;
-        setup.power_preference = wgpu::PowerPreference::LowPower;
+        setup.power_preference = wgpu::PowerPreference::HighPerformance;
         setup.native_adapter_selector = Some(Arc::new(move |adapters, surface| {
             let pick = adapters
                 .iter()
                 .filter(|a| !refuse && surface.map_or(true, |s| a.is_surface_supported(s)))
                 // never the software renderer: the default setup does better than that
                 .filter(|a| a.get_info().device_type != wgpu::DeviceType::Cpu)
-                .min_by_key(|a| a.get_info().device_type != wgpu::DeviceType::IntegratedGpu)
+                .min_by_key(|a| a.get_info().device_type != wgpu::DeviceType::DiscreteGpu)
                 .cloned()
                 .ok_or_else(|| "no DX12 graphics adapter".to_string())?;
             let info = pick.get_info();
