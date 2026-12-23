@@ -1626,6 +1626,12 @@ fn advanced(ui: &mut Ui, c: &mut SettingsCtx) {
         ui.label("Check memory before loading models");
         ui.checkbox(&mut e.memory_guard, "");
         ui.end_row();
+        ui.label("Free memory when idle");
+        ui.vertical(|ui| {
+            ui.checkbox(&mut e.free_idle_memory, "");
+            ui.add(egui::Label::new(RichText::new("Frees about 900 MB on the graphics card. Your first command after a break is slower.").size(13.0).color(MUTED())).wrap());
+        });
+        ui.end_row();
         ui.label("Mic pre-roll (restart to apply)");
         ui.checkbox(&mut e.mic_preroll, "");
         ui.end_row();

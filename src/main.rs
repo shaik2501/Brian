@@ -25,6 +25,7 @@ mod net;
 mod bubble;
 mod answer;
 mod iconmake;
+mod idle;
 mod runlog;
 mod single;
 mod preview;

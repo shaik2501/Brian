@@ -7,7 +7,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_char, c_void, CString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -484,6 +484,8 @@ pub struct Speak {
 
 enum Msg {
     Say(u64, Speak),
+    /// A job started: have the engine for this language loaded before the first reply.
+    Warm(char),
     Quit,
 }
 
@@ -587,6 +589,10 @@ impl Tts {
     pub fn stop(&self) {
         stop_all();
     }
+    /// Reload the engine in the background if it was freed while idle. Speaks nothing.
+    pub fn warm(&self, lang: char) {
+        let _ = self.tx.send(Msg::Warm(lang));
+    }
     pub fn first_sound_ms(&self) -> u64 {
         self.sh.first_sound_ms.load(Ordering::Relaxed)
     }
@@ -612,15 +618,36 @@ fn worker(root: String, threads: i32, rx: Receiver<Msg>, sh: Arc<Shared>) {
     let mut engine: Option<Engine> = None;
     let mut cache: HashMap<(i32, String, u32), Vec<f32>> = HashMap::new();
     let mut loaded_once = false;
-    while let Ok(msg) = rx.recv() {
-        let (gen, sp) = match msg {
-            Msg::Say(g, s) => (g, s),
+    let idle = crate::idle::limit(crate::idle::VOICE_IDLE, "BRIAN_TEST_VOICE_IDLE_SECS");
+    // the last time the engine was asked for; playback that ends later counts too (speaking_within)
+    let mut used = Instant::now();
+    loop {
+        let msg = match rx.recv_timeout(Duration::from_secs(1).min(idle)) {
+            Ok(m) => m,
+            Err(RecvTimeoutError::Timeout) => {
+                if crate::idle::due(engine.is_some(), speaking_within(idle.as_millis() as u64), used.elapsed(), idle) {
+                    engine = None;
+                    sh.queue.lock().unwrap().shrink_to_fit();
+                    crate::runlog::line("voice engine unloaded (idle)");
+                }
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+        used = Instant::now();
+        let (code, say) = match msg {
+            Msg::Say(g, s) => {
+                if sh.gen.load(Ordering::SeqCst) != g {
+                    continue;
+                }
+                (s.lang, Some((g, s)))
+            }
+            // an engine that is already loaded stays as it is: a warm-up never swaps languages
+            Msg::Warm(_) if engine.is_some() => continue,
+            Msg::Warm(l) => (l, None),
             Msg::Quit => break,
         };
-        if sh.gen.load(Ordering::SeqCst) != gen {
-            continue;
-        }
-        let lang = lang_info(sp.lang).unwrap_or(&LANGS[0]);
+        let lang = lang_info(code).unwrap_or(&LANGS[0]);
         if engine.as_ref().map_or(true, |e| e.key != lang.kokoro_lang) {
             let t = Instant::now();
             engine = None;
@@ -634,6 +661,7 @@ fn worker(root: String, threads: i32, rx: Receiver<Msg>, sh: Arc<Shared>) {
                         }
                     }
                     eprintln!("tts: loaded {} in {} ms", lang.kokoro_lang, t.elapsed().as_millis());
+                    crate::runlog::line(&format!("voice engine loaded in {} ms", t.elapsed().as_millis()));
                     sh.out_rate.load(Ordering::Relaxed);
                     engine = Some(e);
                     loaded_once = true;
@@ -645,6 +673,8 @@ fn worker(root: String, threads: i32, rx: Receiver<Msg>, sh: Arc<Shared>) {
                 }
             }
         }
+        used = Instant::now();
+        let Some((gen, sp)) = say else { continue };
         let eng = engine.as_ref().unwrap();
         sh.synth_busy.store(true, Ordering::Relaxed);
         let t0 = Instant::now();

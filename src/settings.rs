@@ -67,6 +67,8 @@ pub struct Settings {
     pub remote_port: u16,
     /// check free GPU/RAM before loading the local model, embedder and helpers
     pub memory_guard: bool,
+    /// stop the Whisper server after a while without a voice command, to free graphics memory
+    pub free_idle_memory: bool,
     /// "off", "normal" or "verbose": the technical job trace in logs\
     pub log_level: String,
     pub bubble: bool,
@@ -190,6 +192,7 @@ impl Default for Settings {
             onboarded: false,
             remote_port: 8443,
             memory_guard: true,
+            free_idle_memory: false,
             log_level: "normal".into(),
             bubble: false,
             instant_commands: true,
@@ -281,6 +284,13 @@ impl Settings {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn old_files_load_with_free_memory_off() {
+        let s = super::Settings::from_toml("memory_guard = true\nstt = \"whisper\"\n").unwrap();
+        assert!(!s.free_idle_memory);
+        assert!(super::Settings::from_toml("free_idle_memory = true\n").unwrap().free_idle_memory);
+    }
+
     use super::*;
     use crate::perms::PermMode;
     #[test]

@@ -4,7 +4,8 @@ use anyhow::{anyhow, Result};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -13,6 +14,8 @@ const PROMPT: &str = "Brian, Chrome, YouTube, Gmail, Notepad, tab, search, click
 #[derive(Clone, Debug)]
 enum State {
     NotStarted,
+    /// stopped to free memory; the next voice command starts it again
+    Idle,
     Starting,
     Ready(u16),
     Failed(String),
@@ -133,6 +136,79 @@ fn launch(s: &Settings) -> Result<u16> {
     Ok(port)
 }
 
+/// Recordings being transcribed right now: the server is never stopped under them.
+static IN_USE: AtomicUsize = AtomicUsize::new(0);
+/// The last voice command (or server start).
+static USED: Mutex<Option<Instant>> = Mutex::new(None);
+
+struct InUse;
+
+impl InUse {
+    fn new() -> InUse {
+        IN_USE.fetch_add(1, Ordering::SeqCst);
+        InUse
+    }
+}
+
+impl Drop for InUse {
+    fn drop(&mut self) {
+        touch();
+        IN_USE.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn touch() {
+    *USED.lock().unwrap() = Some(Instant::now());
+}
+
+/// A voice command begins (talk key, double-click, phone audio): start the server again if it was stopped to free
+/// memory. The recording is transcribed once it is ready.
+pub fn wake(s: &Settings) {
+    touch();
+    let st = state().lock().unwrap().clone();
+    if matches!(st, State::Idle) || (s.free_idle_memory && matches!(st, State::Failed(_))) {
+        crate::runlog::line("whisper starting again");
+        start(s);
+    }
+}
+
+/// One look at the idle rule. With the setting off, a server stopped earlier comes back.
+fn idle_tick(s: &Settings, recording: bool, limit: Duration) {
+    if !s.free_idle_memory {
+        let idle = matches!(*state().lock().unwrap(), State::Idle);
+        if idle {
+            start(s);
+        }
+        return;
+    }
+    let mut st = state().lock().unwrap();
+    let quiet = USED.lock().unwrap().map_or(Duration::ZERO, |t| t.elapsed());
+    let ready = matches!(*st, State::Ready(_));
+    if !crate::idle::due(ready, recording || IN_USE.load(Ordering::SeqCst) > 0, quiet, limit) {
+        return;
+    }
+    // taken out under the state lock, so a restart can't have its new child killed
+    if let Some(mut c) = child_slot().lock().unwrap().take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    *st = State::Idle;
+    crate::runlog::line("whisper stopped (idle)");
+}
+
+/// Stop the server after a long time without a voice command, when the setting asks for it.
+pub fn watch_idle(settings: Arc<RwLock<Settings>>, recording: Arc<AtomicBool>) {
+    let limit = crate::idle::limit(crate::idle::WHISPER_IDLE, "BRIAN_TEST_WHISPER_IDLE_SECS");
+    std::thread::Builder::new()
+        .name("whisper-idle".into())
+        .spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(1));
+            let s = settings.read().unwrap().clone();
+            idle_tick(&s, recording.load(Ordering::SeqCst), limit);
+        })
+        .ok();
+}
+
 /// Start the server in the background (idempotent). Safe to call at app start.
 pub fn start(s: &Settings) {
     if s.stt != "whisper" {
@@ -145,6 +221,7 @@ pub fn start(s: &Settings) {
         }
         *st = State::Starting;
     }
+    touch();
     let s = s.clone();
     std::thread::Builder::new()
         .name("whisper-start".into())
@@ -193,6 +270,7 @@ async fn wait_ready() -> Result<u16> {
         match state().lock().unwrap().clone() {
             State::Ready(p) => return Ok(p),
             State::Failed(e) => return Err(anyhow!("Whisper server unavailable: {e}")),
+            State::Idle => return Err(anyhow!("Whisper server is stopped")),
             State::NotStarted => return Err(anyhow!("Whisper server not started")),
             State::Starting => {}
         }
@@ -250,6 +328,8 @@ fn prompt_now() -> String {
 }
 
 pub async fn transcribe(wav: &[u8], s: &Settings) -> Result<String> {
+    let _using = InUse::new();
+    wake(s);
     let port = wait_ready().await?;
     let part = reqwest::multipart::Part::bytes(wav.to_vec()).file_name("audio.wav").mime_str("audio/wav")?;
     let mut form = reqwest::multipart::Form::new()
@@ -319,9 +399,68 @@ fn silence_wav(secs: f32) -> Vec<u8> {
 /// Same as `transcribe` but also reports where the time went.
 pub async fn transcribe_timed(wav: &[u8], s: &Settings) -> Result<(String, SttTiming)> {
     let t0 = Instant::now();
+    let _using = InUse::new();
+    wake(s);
     let _ = wait_ready().await?;
     let ready_wait_ms = t0.elapsed().as_millis();
     let t1 = Instant::now();
     let text = transcribe(wav, s).await?;
     Ok((text, SttTiming { ready_wait_ms, request_ms: t1.elapsed().as_millis(), total_ms: t0.elapsed().as_millis() }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    #[test]
+    fn a_recording_that_arrives_while_the_server_loads_waits_for_it() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let mut got = Vec::new();
+            let mut b = [0u8; 4096];
+            // the whole request: the multipart form ends with "--\r\n"
+            while !got.ends_with(b"--\r\n") {
+                let n = c.read(&mut b).unwrap();
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&b[..n]);
+            }
+            let body = "{\"text\":\"open notepad\"}";
+            write!(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let s = Settings { free_idle_memory: true, ..Settings::default() };
+        *state().lock().unwrap() = State::Starting;
+        let ready = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            *state().lock().unwrap() = State::Ready(port);
+        });
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (text, t) = rt.block_on(transcribe_timed(&silence_wav(0.5), &s)).unwrap();
+        assert_eq!(text, "open notepad");
+        assert!(t.ready_wait_ms >= 200, "{}", t.ready_wait_ms);
+        ready.join().unwrap();
+        server.join().unwrap();
+
+        // not while a recording is being made or transcribed, and not with the setting off
+        idle_tick(&s, true, Duration::ZERO);
+        {
+            let _using = InUse::new();
+            idle_tick(&s, false, Duration::ZERO);
+        }
+        idle_tick(&Settings::default(), false, Duration::ZERO);
+        assert!(matches!(*state().lock().unwrap(), State::Ready(_)));
+        idle_tick(&s, false, Duration::from_secs(600));
+        assert!(matches!(*state().lock().unwrap(), State::Ready(_)));
+        idle_tick(&s, false, Duration::ZERO);
+        assert!(matches!(*state().lock().unwrap(), State::Idle));
+        // a recording while it is stopped starts it again (here a folder with no server, so the start fails)
+        let gone = Settings { whisper_dir: "Z:\\no-such-folder".into(), ..s };
+        let e = rt.block_on(transcribe(&silence_wav(0.1), &gone)).unwrap_err().to_string();
+        assert!(e.contains("not found"), "{e}");
+        *state().lock().unwrap() = State::NotStarted;
+    }
 }

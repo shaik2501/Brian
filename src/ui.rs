@@ -33,10 +33,16 @@ pub fn run(settings: Settings, instance: crate::single::Instance) -> anyhow::Res
         viewport: egui::ViewportBuilder::default().with_title("Brian").with_inner_size([900.0, 760.0]).with_min_inner_size([380.0, 480.0]).with_icon(icon),
         ..Default::default()
     };
-    let r = eframe::run_native(
+    // DX12 on the integrated GPU only, so the drivers of every other backend and GPU stay out of the process.
+    // If that can't start, once more with the default setup, so Brian always opens.
+    let parts = std::rc::Rc::new(std::cell::RefCell::new(Some((settings, instance))));
+    let start = |options: eframe::NativeOptions| {
+        let parts = parts.clone();
+        eframe::run_native(
         "Brian",
         options,
         Box::new(move |cc| {
+            let (settings, instance) = parts.borrow_mut().take().ok_or("the window was already set up")?;
             view::pal::choose(&crate::settings::Settings::load().appearance);
             view::apply_theme(&cc.egui_ctx);
             exclude_from_capture(cc);
@@ -54,10 +60,45 @@ pub fn run(settings: Settings, instance: crate::single::Instance) -> anyhow::Res
             crate::tray::start(test, Box::new(move || ctx3.request_repaint()));
             Ok(Box::new(BrianApp::new(cc, settings)))
         }),
-    );
+        )
+    };
+    let mut r = start(dx12_only(options.clone()));
+    // only when the window never got as far as the app: a later error must not open Brian twice
+    if let Err(e) = &r {
+        if parts.borrow().is_some() {
+            crate::runlog::line(&format!("DX12 did not start ({}); using the default graphics setup", crate::runlog::sanitize(&e.to_string())));
+            r = start(options);
+        }
+    }
     // every way out of the GUI takes the tray icon away
     crate::tray::remove_now();
     r.map_err(|e| anyhow::anyhow!("gui: {e}"))
+}
+
+/// The same options with only a DX12 instance, on the integrated GPU when there is one.
+fn dx12_only(mut options: eframe::NativeOptions) -> eframe::NativeOptions {
+    use eframe::{egui_wgpu::WgpuSetup, wgpu};
+    // test instances only: pretend DX12 has no adapter, to exercise the fallback
+    let test = std::env::var("BRIAN_TEST_INSTANCE").ok().and_then(|s| crate::single::test_suffix(&s)).is_some();
+    let refuse = test && std::env::var_os("BRIAN_TEST_NO_DX12").is_some();
+    if let WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
+        setup.instance_descriptor.backends = wgpu::Backends::DX12;
+        setup.power_preference = wgpu::PowerPreference::LowPower;
+        setup.native_adapter_selector = Some(Arc::new(move |adapters, surface| {
+            let pick = adapters
+                .iter()
+                .filter(|a| !refuse && surface.map_or(true, |s| a.is_surface_supported(s)))
+                // never the software renderer: the default setup does better than that
+                .filter(|a| a.get_info().device_type != wgpu::DeviceType::Cpu)
+                .min_by_key(|a| a.get_info().device_type != wgpu::DeviceType::IntegratedGpu)
+                .cloned()
+                .ok_or_else(|| "no DX12 graphics adapter".to_string())?;
+            let info = pick.get_info();
+            crate::runlog::line(&format!("graphics: {:?} on {}", info.backend, info.name));
+            Ok(pick)
+        }));
+    }
+    options
 }
 
 /// Set by `--ui-tour <folder>` before the window opens.
@@ -284,6 +325,8 @@ struct BrianApp {
     hist: Vec<crate::history::Entry>,
     /// the kind of risk behind the open card ("" = unknown, which counts as irreversible)
     confirm_kind: String,
+    /// true while a command is being recorded (the idle watcher reads it)
+    mic_open: Arc<std::sync::atomic::AtomicBool>,
     /// `--ui-tour <folder>`: visit every page and save an image of each
     tour: Option<Tour>,
     hist_at: Option<Instant>,
@@ -332,6 +375,10 @@ impl BrianApp {
         let (answer_tx, answer_rx) = std::sync::mpsc::channel();
         let (corr_tx, corr_rx) = std::sync::mpsc::channel();
         let tts = if voice_on { Some(Tts::start(kokoro, 4)) } else { None };
+        let recording = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if TOUR_DIR.get().is_none() {
+            crate::stt::watch_idle(shared.clone(), recording.clone());
+        }
         let mut app = Self {
             settings: shared,
             edit,
@@ -421,6 +468,7 @@ impl BrianApp {
             window_hidden: false,
             quitting: false,
             restore: None,
+            mic_open: recording,
         };
         if let Some(t) = &app.tts {
             // load the voice engine now so the first sentence is quick
@@ -561,8 +609,11 @@ impl BrianApp {
             return;
         }
         let dev = self.settings.read().unwrap().mic_device.clone();
+        // a Whisper server stopped to free memory starts loading now, while the user speaks
+        crate::stt::wake(&self.settings.read().unwrap().clone());
         match Recorder::start(&dev) {
             Ok(r) => {
+                self.mic_open.store(true, std::sync::atomic::Ordering::SeqCst);
                 self.recorder = Some(r);
                 self.vad_cursor = 0;
                 self.vad = if vad_applies(self.hands_free, self.settings.read().unwrap().vad_end_ms) { crate::vad::EndDetector::new().ok() } else { None };
@@ -597,6 +648,7 @@ impl BrianApp {
         self.vad = None;
         self.hands_free = false;
         let Some(r) = self.recorder.take() else { return };
+        self.mic_open.store(false, std::sync::atomic::Ordering::SeqCst);
         if matches!(self.item.as_ref().map(|i| &i.content), Some(Content::Text { kind: BoxKind::Listening, .. })) {
             self.item = None;
         }
@@ -805,6 +857,7 @@ impl BrianApp {
         self.correction_mode = false;
         if let Some(r) = self.recorder.take() {
             let _ = r.stop();
+            self.mic_open.store(false, std::sync::atomic::Ordering::SeqCst);
             if matches!(self.item.as_ref().map(|i| &i.content), Some(Content::Text { kind: BoxKind::Listening, .. })) {
                 self.item = None;
             }
@@ -2132,6 +2185,13 @@ impl eframe::App for BrianApp {
 
         self.drain_events(now);
         let busy = self.agent.is_busy();
+        if busy && !self.busy {
+            // a job started: have the voice loaded before the first reply
+            let s = self.settings.read().unwrap();
+            if let Some(t) = self.tts.as_ref().filter(|_| s.voice_on) {
+                t.warm(lang_of(&s.voice_name));
+            }
+        }
         if busy != self.busy {
             self.busy = busy;
             if let Some(h) = self.hotkeys.as_mut() {
