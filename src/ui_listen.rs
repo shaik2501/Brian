@@ -177,6 +177,8 @@ impl BrianApp {
             Act::Drop => {}
             Act::Yes => self.show_text(BoxKind::Say, "Yes?"),
             Act::End => self.end_listening("I stopped listening."),
+            // with nothing running there is nothing to stop, and "stop" is never sent as a command
+            Act::Stop if !busy => {}
             Act::Stop => {
                 crate::runlog::line("listening: stop");
                 self.next_command = None;
