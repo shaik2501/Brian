@@ -41,10 +41,10 @@ fn idle<'a>() -> Situation<'a> {
 #[test]
 fn a_command_needs_the_name_first() {
     let cmd = |t: &str| Act::Command(t.into());
-    for (t, rest) in [("Brian, open Notepad.", "open Notepad."), ("Hey Brian open Notepad", "open Notepad"), ("Okay, Brian, what time is it?", "what time is it?"), ("Bryan open gmail", "open gmail"), ("Brain, open gmail", "open gmail"), ("Ryan open gmail", "open gmail"), ("Brand, search for cats", "search for cats"), ("Ban please close the tab", "please close the tab")] {
+    for (t, rest) in [("Brian, open Notepad.", "open Notepad."), ("Hey Brian open Notepad", "open Notepad"), ("Okay, Brian, what time is it?", "what time is it?"), ("Bryan open gmail", "open gmail"), ("Brain, open gmail", "open gmail"), ("Brain, what time is it?", "what time is it?"), ("Ryan open gmail", "open gmail"), ("Brand, search for cats", "search for cats"), ("Ban please close the tab", "please close the tab")] {
         assert_eq!(gate(t, &idle()), cmd(rest), "{t}");
     }
-    for t in ["open Notepad", "I told Brian to open Notepad", "Brain surgery is hard.", "Brain cells need sleep", "Brand new shoes for the party", "Ryan is opening a shop next week", "Ryan said he would call", "Ban the use of plastic bags", "Brand loyalty takes years", "Ryan, how are you?", "allow it", "deny", "", "..."] {
+    for t in ["open Notepad", "I told Brian to open Notepad", "Brain surgery is hard.", "Brain cells need sleep", "Brain, heart and lungs all work together", "Brand new shoes for the party", "Ryan is opening a shop next week", "Ryan said he would call", "Ban the use of plastic bags", "Brand loyalty takes years", "Ryan, how are you?", "allow it", "deny", "", "..."] {
         assert_eq!(gate(t, &idle()), Act::Drop, "{t}");
     }
 }
@@ -78,7 +78,7 @@ fn while_a_job_runs_only_the_name_gets_through() {
 
 #[test]
 fn listening_ends_when_told_with_the_name() {
-    for t in ["Brian, end listening.", "Brian stop listening", "Hey Brian, stop listening please"] {
+    for t in ["Brian, and listening", "Brian, end listening.", "Brian stop listening", "Hey Brian, stop listening please"] {
         assert_eq!(gate(t, &idle()), Act::End, "{t}");
         assert_eq!(gate(t, &Situation { busy: true, ..idle() }), Act::End, "{t}");
     }
@@ -221,4 +221,44 @@ fn off_at_start_and_only_local_speech_recognition() {
     assert!(crate::stt::local_available(&s).unwrap_err().contains("on this computer"));
     let s = crate::settings::Settings { stt: "whisper".into(), whisper_dir: "Z:\\no-such-folder".into(), ..Default::default() };
     assert!(crate::stt::local_available(&s).unwrap_err().contains("isn't installed"));
+}
+
+/// By hand: `BRIAN_TRACK=a.wav;b.wav cargo test --release tracks -- --ignored --nocapture`. Cuts each track with the
+/// real detector, transcribes with the real local Whisper and prints what the gate would do when nothing is going on.
+#[test]
+#[ignore]
+fn tracks() {
+    let s = Settings { stt: "whisper".into(), ..Default::default() };
+    crate::stt::start(&s);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let hear = |samples: Vec<f32>| crate::audio::Recorder::finish(samples).ok().map(|w| rt.block_on(crate::stt::transcribe(&w, &s)).unwrap());
+    // noise and near-silence must not be heard as the name
+    let mut x = 7u32;
+    let noise: Vec<f32> = (0..RATE * 4).map(|_| {
+        x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        ((x >> 16) as f32 / 32768.0 - 1.0) * 0.05
+    }).collect();
+    println!("silence heard as {:?}", hear(vec![0.0; RATE * 4]));
+    for level in [0.01, 0.1, 0.5, 2.0, 6.0, 10.0] {
+        for secs in [1, 4, 8] {
+            let part: Vec<f32> = noise.iter().cycle().take(RATE * secs).map(|v| v * level).collect();
+            println!("noise x{level} {secs}s heard as {:?}", hear(part));
+        }
+    }
+    for p in std::env::var("BRIAN_TRACK").unwrap().split(';') {
+        println!("== {p}");
+        let mut vad = crate::vad::Vad::load().unwrap();
+        let mut seg = Segmenter::new(s.vad_end_ms);
+        let mut at = 0usize;
+        for chunk in read_wav_16k(std::path::Path::new(p)).unwrap().chunks_exact(crate::vad::CHUNK) {
+            let prob = vad.prob(chunk).unwrap();
+            at += crate::vad::CHUNK;
+            if let Some(u) = seg.feed(chunk, prob) {
+                vad.reset();
+                let start = (at - u.len()) as f32 / RATE as f32;
+                let text = hear(u).unwrap_or_default();
+                println!("{start:7.1}  {:?}  {text}", gate(&text, &Situation::default()));
+            }
+        }
+    }
 }

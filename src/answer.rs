@@ -23,6 +23,8 @@ pub enum Heard {
     Weak,
 }
 
+const REQUEST_STARTS: [&str; 22] = ["what", "what's", "how", "who", "when", "where", "why", "can", "could", "would", "will", "please", "is", "are", "do", "does", "tell", "give", "add", "remind", "count", "pick"];
+
 /// Verbs that make what follows a clear command.
 const COMMANDS: [&str; 34] = [
     "open", "close", "play", "pause", "resume", "search", "find", "show", "type", "click", "scroll", "go", "switch", "turn", "set", "launch", "minimize", "maximize", "copy", "paste", "create", "make", "take", "check", "read", "send", "write", "mute", "unmute", "save", "move", "select", "stop", "end",
@@ -79,8 +81,9 @@ pub fn heard_name(text: &str) -> (Heard, String) {
     let tail = &w[i + 1..];
     let heard = match name.as_str() {
         "brian" | "bryan" | "brayan" | "briana" | "brien" => Heard::Strong,
-        // "Brain surgery is hard" is not for Brian: "Brain" needs a pause after it or a command or an answer
-        "brain" if tail.is_empty() || paused || clear_command(tail) || matches!(tail[0].as_str(), "allow" | "deny" | "yes" | "no") => Heard::Strong,
+        // "Brain surgery is hard" and "Brain, heart and lungs" are not for Brian: "Brain" needs a command or an answer
+        // after it, or a pause and then the start of a request
+        "brain" if tail.is_empty() || clear_command(tail) || matches!(tail[0].as_str(), "allow" | "deny" | "yes" | "no") || (paused && REQUEST_STARTS.contains(&tail[0].as_str())) => Heard::Strong,
         "brand" | "ryan" | "ban" if clear_command(tail) || tail.first().is_some_and(|x| x == "deny") => Heard::Weak,
         _ => Heard::No,
     };

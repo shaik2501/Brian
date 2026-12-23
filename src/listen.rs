@@ -130,7 +130,8 @@ pub fn matching_choice<'a>(text: &str, choices: &'a [String]) -> Option<&'a str>
 fn ends_listening(rest: &str) -> bool {
     let mut w = answer::words(rest);
     w.retain(|x| x != "please" && x != "now");
-    matches!(w.join(" ").as_str(), "end listening" | "stop listening" | "end the listening" | "stop the listening")
+    // "and listening" is how Whisper often writes "end listening"
+    matches!(w.join(" ").as_str(), "and listening" | "end listening" | "stop listening" | "end the listening" | "stop the listening")
 }
 
 pub fn gate(text: &str, s: &Situation) -> Act {
