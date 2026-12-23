@@ -55,8 +55,10 @@ impl Renderer {
             raw.time = Some(10.0 + pass as f64 * 0.5);
             let vp = raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
             vp.native_pixels_per_point = Some(ppp);
-            let out = self.ctx.run_ui(raw, |ui| ui_fn(ui));
+            let mut out = self.ctx.run_ui(raw, |ui| ui_fn(ui));
             self.apply(out.textures_delta.set.iter().flat_map(|(id, v)| v.iter().map(move |d| (*id, d.clone()))).collect());
+            // taken: egui asserts (debug builds) that no update is dropped unhandled
+            out.textures_delta.clear();
             last = Some(out);
         }
         let out = last.unwrap();
