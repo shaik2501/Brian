@@ -7,6 +7,11 @@
 const http = require('http'), fs = require('fs');
 const [script, port, logf] = process.argv.slice(2);
 const steps = JSON.parse(fs.readFileSync(script, 'utf8')).steps;
+// strict scripts ({"strict":true}): only questions and done are allowed, every step's "need" texts must be in the
+// request, and anything unexpected writes <log>.stop. A step may set "delay" (ms) before its reply.
+const strict = JSON.parse(fs.readFileSync(script, 'utf8')).strict;
+if (strict) for (const s of steps) for (const c of s.calls) if (c.name !== 'ask_user' && c.name !== 'done' && !(c.name === 'focus_window' && process.env.STRICT_FOCUS === '1')) throw new Error('strict script may not call ' + c.name);
+const stop = (why) => { fs.appendFileSync(logf, '  STOP ' + why + '\n'); fs.writeFileSync(logf + '.stop', why); };
 let n = 0;
 const log = (s) => fs.appendFileSync(logf, s + '\n');
 log('--- server start, ' + steps.length + ' scripted steps');
@@ -46,13 +51,17 @@ http.createServer((req, res) => {
     const text = lastUserText(body), list = parseList(text);
     n++;
     log('=== request ' + n + ' (' + req.url.split('?')[0].split('/').pop() + ') elements:');
-    for (const e of list) log('   [' + e.id + '] ' + e.type + ' "' + e.name + '" @' + e.x + ',' + e.y);
+    if (!strict) for (const e of list) log('   [' + e.id + '] ' + e.type + ' "' + e.name + '" @' + e.x + ',' + e.y);
     for (const l of text.split('\n')) if (/PROBLEM|rejected|not pressed|not typed|NOT pressed|Brian saw no change|no effect/i.test(l)) log('   >> ' + l.slice(0, 300));
     const st = steps[n - 1] || { calls: [{ name: 'done', summary: 'script ended' }] };
+    if (strict && !steps[n - 1]) stop('request ' + n + ' was not expected');
+    const all = (body.contents || []).flatMap(c => (c.parts || []).map(p => p.text || (p.functionResponse ? JSON.stringify(p.functionResponse) : p.functionCall ? JSON.stringify(p.functionCall) : ''))).join('\n').replace(/\\"/g, '"');
+    for (const want of st.need || []) { const ok = all.toLowerCase().includes(String(want).toLowerCase()); log('  need ' + (ok ? 'ok   ' : 'MISSING ') + JSON.stringify(want)); if (!ok) stop('request ' + n + ' misses ' + want); }
     const calls = st.calls.map(c => resolve(c, list));
-    log('  -> ' + calls.map(c => c.name + ' ' + JSON.stringify(c.args)).join(' | '));
+    log('  -> ' + calls.map(c => c.name + ' ' + (strict && c.name === 'focus_window' ? '{title withheld}' : JSON.stringify(c.args))).join(' | '));
     const parts = calls.map(c => ({ functionCall: { name: c.name, args: c.args } }));
     const reply = { candidates: [{ content: { role: 'model', parts }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1, totalTokenCount: 2 } };
+    setTimeout(() => {
     if (/stream/i.test(req.url)) {
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       res.end('data: ' + JSON.stringify(reply) + '\n\n');
@@ -60,5 +69,6 @@ http.createServer((req, res) => {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify(reply));
     }
+    }, st.delay || 0);
   });
 }).listen(+port, '127.0.0.1', () => log('listening on ' + port));

@@ -29,10 +29,11 @@ pub fn run(settings: Settings, instance: crate::single::Instance) -> anyhow::Res
         }
         egui::IconData { rgba, width: 128, height: 128 }
     };
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title("Brian").with_inner_size([900.0, 760.0]).with_min_inner_size([380.0, 480.0]).with_icon(icon),
-        ..Default::default()
-    };
+    let mut viewport = egui::ViewportBuilder::default().with_title("Brian").with_inner_size([900.0, 760.0]).with_min_inner_size([380.0, 480.0]).with_icon(icon);
+    if let Some((x, y)) = test_window_at() {
+        viewport = viewport.with_position([x, y]).with_active(false);
+    }
+    let options = eframe::NativeOptions { viewport, ..Default::default() };
     // DX12 on the integrated GPU only, so the drivers of every other backend and GPU stay out of the process.
     // If that can't start, once more with the default setup, so Brian always opens.
     let parts = std::rc::Rc::new(std::cell::RefCell::new(Some((settings, instance))));
@@ -57,7 +58,9 @@ pub fn run(settings: Settings, instance: crate::single::Instance) -> anyhow::Res
             });
             let ctx3 = cc.egui_ctx.clone();
             let test = std::env::var("BRIAN_TEST_INSTANCE").ok().and_then(|s| crate::single::test_suffix(&s)).is_some();
-            crate::tray::start(test, Box::new(move || ctx3.request_repaint()));
+            if test_window_at().is_none() {
+                crate::tray::start(test, Box::new(move || ctx3.request_repaint()));
+            }
             Ok(Box::new(BrianApp::new(cc, settings)))
         }),
         )
@@ -73,6 +76,14 @@ pub fn run(settings: Settings, instance: crate::single::Instance) -> anyhow::Res
     // every way out of the GUI takes the tray icon away
     crate::tray::remove_now();
     r.map_err(|e| anyhow::anyhow!("gui: {e}"))
+}
+
+/// Test instances only: `BRIAN_TEST_WINDOW_AT=x,y` opens the window there without taking the focus or a tray icon.
+fn test_window_at() -> Option<(f32, f32)> {
+    std::env::var("BRIAN_TEST_INSTANCE").ok().and_then(|s| crate::single::test_suffix(&s))?;
+    let v = std::env::var("BRIAN_TEST_WINDOW_AT").ok()?;
+    let (x, y) = v.split_once(',')?;
+    Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
 }
 
 /// The same options with only a DX12 instance, on the discrete GPU when there is one.
@@ -547,6 +558,12 @@ impl BrianApp {
             return;
         }
         ctx.request_repaint_after(Duration::from_millis(100));
+        // `type.txt` is a typed command, so a test never has to touch the window (which would give it the focus)
+        let typed = std::env::current_exe().ok().and_then(|p| Some(p.parent()?.join("type.txt"))).filter(|p| p.is_file() && !self.busy && self.recorder.is_none());
+        if let Some(t) = typed.and_then(|p| std::fs::read_to_string(&p).ok().filter(|_| std::fs::remove_file(&p).is_ok())) {
+            self.input = t.trim_start_matches('\u{feff}').trim().to_string();
+            self.submit_text();
+        }
         let Some(path) = std::env::current_exe().ok().and_then(|p| Some(p.parent()?.join("say.wav"))) else { return };
         if self.recorder.is_some() || !path.is_file() {
             return;
@@ -664,6 +681,9 @@ impl BrianApp {
                     .build()
                     .map_err(|e| e.to_string())
                     .and_then(|rt| rt.block_on(crate::stt::transcribe_timed(&wav, &s)).map(|(t, _)| t).map_err(|e| e.to_string()));
+                if let Ok(t) = &r {
+                    crate::runlog::transcript(t, s.log_transcripts);
+                }
                 let _ = tx.send(r);
                 ctx.request_repaint();
             })
@@ -688,6 +708,9 @@ impl BrianApp {
                     .build()
                     .map_err(|e| e.to_string())
                     .and_then(|rt| rt.block_on(crate::stt::transcribe_timed(&wav, &s)).map(|(t, _)| t).map_err(|e| e.to_string()));
+                if let Ok(t) = &r {
+                    crate::runlog::transcript(t, s.log_transcripts);
+                }
                 let _ = tx.send(r);
                 ctx.request_repaint();
             })
