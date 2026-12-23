@@ -276,6 +276,12 @@ struct BrianApp {
     answer_mode: bool,
     /// the talk key was pressed during a task with no question waiting: the recording is a correction
     correction_mode: bool,
+    /// the permission card that was on screen when the talk key went down
+    talk_card: Option<u64>,
+    /// words waiting to be run as the next command, once no job is running
+    next_command: Option<String>,
+    card_hint: bool,
+    test_wav: Option<Vec<u8>>,
     corr_tx: std::sync::mpsc::Sender<Result<String, String>>,
     corr_rx: std::sync::mpsc::Receiver<Result<String, String>>,
     /// what the user is typing as the answer to an open question
@@ -390,6 +396,10 @@ impl BrianApp {
             key_talk: false,
             answer_mode: false,
             correction_mode: false,
+            talk_card: None,
+            next_command: None,
+            card_hint: false,
+            test_wav: None,
             corr_tx,
             corr_rx,
             answer_text: String::new(),
@@ -521,6 +531,7 @@ impl BrianApp {
             return;
         }
         self.answer_mode = self.confirm.is_some();
+        self.talk_card = self.confirm.as_ref().map(|c| c.0);
         // busy with no question waiting: what the user says now is a correction to the running task
         self.correction_mode = self.busy && self.confirm.is_none();
         self.start_recording();
@@ -530,8 +541,28 @@ impl BrianApp {
         self.stop_recording();
     }
 
+    /// Test instances only: `say.wav` next to the program goes through the same path as a real recording.
+    fn test_speech_tick(&mut self, ctx: &egui::Context) {
+        if !std::env::var("BRIAN_TEST_INSTANCE").ok().and_then(|s| crate::single::test_suffix(&s)).is_some() {
+            return;
+        }
+        ctx.request_repaint_after(Duration::from_millis(100));
+        let Some(path) = std::env::current_exe().ok().and_then(|p| Some(p.parent()?.join("say.wav"))) else { return };
+        if self.recorder.is_some() || !path.is_file() {
+            return;
+        }
+        let Ok(wav) = std::fs::read(&path) else { return };
+        if std::fs::remove_file(&path).is_err() {
+            return;
+        }
+        self.test_wav = Some(wav);
+        self.begin_talk();
+        self.end_talk();
+    }
+
     fn start_recording(&mut self) {
-        if self.recorder.is_some() {
+        // a test's wav file stands in for the microphone
+        if self.recorder.is_some() || self.test_wav.is_some() {
             return;
         }
         let dev = self.settings.read().unwrap().mic_device.clone();
@@ -573,22 +604,30 @@ impl BrianApp {
     fn stop_recording(&mut self) {
         self.vad = None;
         self.hands_free = false;
-        let Some(r) = self.recorder.take() else { return };
+        let test = self.test_wav.take();
+        let recorder = self.recorder.take();
+        if test.is_none() && recorder.is_none() {
+            return;
+        }
         self.mic_open.store(false, std::sync::atomic::Ordering::SeqCst);
         if matches!(self.item.as_ref().map(|i| &i.content), Some(Content::Text { kind: BoxKind::Listening, .. })) {
             self.item = None;
         }
         let answering = std::mem::take(&mut self.answer_mode);
         let correcting = std::mem::take(&mut self.correction_mode);
-        let stopped = r.stop();
+        let stopped = match (test, recorder) {
+            (Some(w), _) => Ok(w),
+            (None, Some(r)) => r.stop(),
+            (None, None) => return,
+        };
         match &stopped {
             Ok(w) => crate::runlog::line(&format!("recording {} bytes", w.len())),
             Err(e) => crate::runlog::line(&format!("recording failed: {}", crate::runlog::sanitize(&e.to_string()))),
         }
         match stopped {
             Ok(wav) if answering => self.spawn_answer(wav),
-            Ok(wav) if correcting && self.busy => self.spawn_correction(wav),
-            Ok(_) if correcting => {}
+            // the job may have ended while the user spoke: the transcript is still used (see corrections_tick)
+            Ok(wav) if correcting && (self.busy || self.settings.read().unwrap().stt == "whisper") => self.spawn_correction(wav),
             Ok(wav) => {
                 self.status = "Sending".into();
                 self.new_task();
@@ -708,13 +747,49 @@ impl BrianApp {
         while let Ok(r) = self.corr_rx.try_recv() {
             match r {
                 Ok(text) if text.trim().is_empty() => {}
+                Ok(text) if self.confirm.is_some() => self.handle_spoken_answer(&text),
                 Ok(text) if self.busy => {
                     self.show_text(BoxKind::Heard, &text);
                     self.agent.control(Control::Correct(text));
                 }
-                Ok(_) => {}
+                Ok(text) => self.queue_command(&text),
                 Err(e) => self.log_now(Kind::Error, format!("Failed: {e}")),
             }
+        }
+    }
+
+    /// Speech is never dropped: with no job left to hear it, it is the next command.
+    fn queue_command(&mut self, text: &str) {
+        crate::runlog::line("speech after the job ended: used as the next command");
+        let t = self.next_command.take().map_or_else(|| text.to_string(), |a| format!("{a} {text}"));
+        self.next_command = Some(t);
+    }
+
+    fn next_command_tick(&mut self) {
+        if !self.stopped {
+            for t in self.agent.take_corrections() {
+                if !self.busy {
+                    self.queue_command(&t);
+                }
+            }
+        }
+        if self.busy || self.agent.is_busy() || self.recorder.is_some() {
+            return;
+        }
+        if let Some(t) = self.next_command.take() {
+            self.show_text(BoxKind::Heard, &t);
+            self.new_task();
+            self.agent.run(Command::Text(t));
+        }
+    }
+
+    /// While a card waits, Whisper listens for the answer words.
+    fn card_hint_tick(&mut self) {
+        let waiting = self.confirm.is_some();
+        if waiting != self.card_hint {
+            self.card_hint = waiting;
+            let words: &[&str] = if waiting { &["allow", "deny", "allow once", "yes", "no"] } else { &[] };
+            crate::stt::set_hint(words.iter().map(|w| w.to_string()).collect());
         }
     }
 
@@ -738,16 +813,38 @@ impl BrianApp {
     }
 
     fn handle_spoken_answer(&mut self, text: &str) {
+        if text.trim().is_empty() {
+            return;
+        }
         let Some((id, desc, _)) = self.confirm.clone() else {
-            self.log_now(Kind::Ignored, format!("Heard, not acted on: {text}"));
+            // the card is gone: the words are not lost
+            if self.busy {
+                self.show_text(BoxKind::Heard, text);
+                self.agent.control(Control::Correct(text.to_string()));
+            } else {
+                self.queue_command(text);
+            }
             return;
         };
-        match decide_answer(text, &desc) {
-            VoiceAnswer::Allow => self.answer_permission(id, true, true),
+        let answer = card_answer(text, &desc, self.talk_card == Some(id));
+        let word = match answer {
+            VoiceAnswer::Allow => "allow",
+            VoiceAnswer::Deny => "deny",
+            VoiceAnswer::Retry => "unclear",
+        };
+        crate::runlog::line(&format!("card answer: {word}, {} words", text.split_whitespace().count()));
+        match answer {
+            VoiceAnswer::Allow => {
+                self.answer_permission(id, true, true);
+                if crate::answer::says_always(text) {
+                    self.say(LineKind::Permission, "Okay, just this once. Always allowing is done in the Brian window.");
+                }
+            }
             VoiceAnswer::Deny => self.answer_permission(id, false, true),
             VoiceAnswer::Retry => {
                 self.log_now(Kind::Ignored, format!("Heard, not acted on: {text}"));
-                self.perm_note = Some("I didn't catch that. Allow or deny?".into());
+                self.perm_note = Some(format!("I heard \"{}\". Say allow or deny.", text.trim()));
+                self.agent.control(Control::Rearm);
             }
         }
     }
@@ -1896,6 +1993,15 @@ pub fn decide_answer(text: &str, desc: &str) -> VoiceAnswer {
     }
 }
 
+/// Speech for a waiting card. If the key went down before this card appeared the user had not seen it,
+/// so only a clear deny counts.
+pub fn card_answer(text: &str, desc: &str, saw_card: bool) -> VoiceAnswer {
+    match decide_answer(text, desc) {
+        VoiceAnswer::Allow if !saw_card => VoiceAnswer::Retry,
+        a => a,
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum CloseOutcome {
     Deny(u64),
@@ -2077,6 +2183,9 @@ impl eframe::App for BrianApp {
         self.answers_tick();
         self.question_tick();
         self.corrections_tick();
+        self.card_hint_tick();
+        self.next_command_tick();
+        self.test_speech_tick(ctx);
         self.overlay.set_reduce_motion(self.reduce_motion);
         self.bubble_tick(ctx);
         self.box_tick(ctx);
@@ -2088,7 +2197,7 @@ impl eframe::App for BrianApp {
         self.remote_tick();
         self.vad_tick();
 
-        if self.busy || self.recorder.is_some() || self.level > 0.0 || self.item.is_some() || self.confirm.is_some() || matches!(self.pick, Pick::Capturing(_)) {
+        if self.busy || self.recorder.is_some() || self.level > 0.0 || self.item.is_some() || self.confirm.is_some() || self.next_command.is_some() || matches!(self.pick, Pick::Capturing(_)) {
             ctx.request_repaint_after(Duration::from_millis(16));
         } else if self.hotkeys.is_some() {
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -2694,4 +2803,16 @@ fn preview_pages(dir: &str, outputs: &mut Vec<String>) -> anyhow::Result<()> {
     }
     pal::set_light(true);
     Ok(())
+}
+
+#[cfg(test)]
+mod card_tests {
+    use super::*;
+
+    #[test]
+    fn a_card_the_user_had_not_seen_can_only_be_denied() {
+        assert_eq!(card_answer("allow", "Delete a file?", true), VoiceAnswer::Allow);
+        assert_eq!(card_answer("allow", "Delete a file?", false), VoiceAnswer::Retry);
+        assert_eq!(card_answer("deny", "Delete a file?", false), VoiceAnswer::Deny);
+    }
 }

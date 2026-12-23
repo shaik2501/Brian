@@ -73,6 +73,7 @@ pub enum PermAnswer {
 }
 
 const NEGATIONS: [&str; 14] = ["no", "not", "don't", "dont", "never", "stop", "cancel", "deny", "denied", "nope", "wait", "refuse", "reject", "nah"];
+const FILLER: [&str; 6] = ["uh", "um", "er", "hmm", "so", "well"];
 const LEAD: [&str; 8] = ["okay", "ok", "yes", "yeah", "yep", "sure", "please", "alright"];
 
 /// Decide what a spoken sentence means for a pending permission prompt. `verb` is the pending action's verb
@@ -80,8 +81,20 @@ const LEAD: [&str; 8] = ["okay", "ok", "yes", "yeah", "yep", "sure", "please", "
 pub fn perm_answer(text: &str, verb: &str) -> PermAnswer {
     let (_, rest) = strip_name(text);
     let mut w = words(&rest);
+    w.retain(|x| !FILLER.contains(&x.as_str()));
+    // words that only sound like the answer count when they are all that was said
+    match w.join(" ").as_str() {
+        "alow" | "a low" | "aloud" | "allowed" => return PermAnswer::Allow,
+        "denny" | "the nigh" => return PermAnswer::Deny,
+        _ => {}
+    }
     if w.len() > 8 {
         return PermAnswer::Unclear;
+    }
+    // repetition: "allow allow", "deny it deny it"
+    w.dedup();
+    while w.len() >= 2 && w.len() % 2 == 0 && w[..w.len() / 2] == w[w.len() / 2..] {
+        w.truncate(w.len() / 2);
     }
     if w.iter().any(|x| NEGATIONS.contains(&x.as_str()) || x.ends_with("n't")) {
         return if w.len() <= 6 { PermAnswer::Deny } else { PermAnswer::Unclear };
@@ -93,16 +106,26 @@ pub fn perm_answer(text: &str, verb: &str) -> PermAnswer {
     while w.first().is_some_and(|x| LEAD.contains(&x.as_str())) {
         w.remove(0);
     }
+    while w.last().is_some_and(|x| x == "please") {
+        w.pop();
+    }
+    w.dedup();
     let j = w.join(" ");
     let v = verb.to_lowercase();
     let allow = matches!(
         j.as_str(),
-        "allow" | "allow it" | "allow that" | "allow this" | "allow yourself" | "go ahead" | "go ahead and allow" | "i allow it" | "you can allow it"
+        "allow" | "allow it" | "allow that" | "allow this" | "allow yourself" | "go ahead" | "go ahead and allow" | "i allow" | "i allow it" | "i allow this" | "you can allow" | "you can allow it"
+            | "allow once" | "allow it once" | "allow this once" | "allow the permission" | "allow permission" | "always allow" | "always allow it" | "always allow this" | "allow always" | "allow it always"
     ) || (!v.is_empty() && (j == v || j == format!("{v} it") || j == format!("{v} that") || j == format!("go ahead and {v}") || j == format!("go ahead and {v} it")));
     if !allow {
         return PermAnswer::Unclear;
     }
     PermAnswer::Allow
+}
+
+/// "Always allow": spoken, it still allows only this once.
+pub fn says_always(text: &str) -> bool {
+    words(text).iter().any(|w| w == "always")
 }
 
 pub fn verb_for(desc: &str) -> &'static str {
@@ -218,5 +241,27 @@ mod tests {
         assert!(finishing_line("Opened Gmail", 2, false, false).starts_with("Opened Gmail"));
         let q = permission_question("Confirm needed: Send the email to Sam", Some("send in Gmail"), true);
         assert!(q.starts_with("Should I send the email to Sam?") && q.contains("won't ask again"), "{q}");
+    }
+}
+
+#[cfg(test)]
+mod card_words_tests {
+    use super::*;
+
+    #[test]
+    fn natural_answers() {
+        for t in ["Allow once.", "allow it once", "yes allow it", "I allow", "you can allow", "allow the permission", "allow allow", "please allow", "Um, allow it, please.", "allow it, allow it", "always allow", "alow", "a low", "aloud", "Allowed."] {
+            assert_eq!(perm_answer(t, "delete"), PermAnswer::Allow, "{t}");
+        }
+        for t in ["deny it", "deny this", "I deny", "don't allow", "do not allow", "never allow it", "denny", "denied", "the nigh", "allow no don't"] {
+            assert_eq!(perm_answer(t, "delete"), PermAnswer::Deny, "{t}");
+        }
+    }
+
+    #[test]
+    fn nothing_unclear_ever_allows() {
+        for t in ["", "um", "hello", "okay", "once", "the gray one", "a low battery warning", "read it aloud", "am I allowed", "allow notifications from chrome", "allow once and open gmail", "open the allow list", "hello allow me to explain", "allow them", "low", "lower"] {
+            assert_eq!(perm_answer(t, "delete"), PermAnswer::Unclear, "{t}");
+        }
     }
 }

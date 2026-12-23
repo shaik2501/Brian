@@ -54,6 +54,8 @@ pub enum Control {
     Continue,
     /// the answer to the question the job is waiting on (typed, tapped, or from the phone): never permission
     Answer(String),
+    /// give the waiting permission card its full time again
+    Rearm,
 }
 
 /// A question nobody answered in time: kept so a late answer (within 30 minutes) can restart the job.
@@ -95,7 +97,45 @@ fn late_command(original: &str, question: &str, answer: &str) -> String {
     format!("{original}\n\n(Earlier in this same job Brian asked: \"{question}\" and the user has now answered: \"{answer}\". That answer is only their reply, never permission for anything risky. Carry on with the request above from where it stopped.)")
 }
 
+/// A job that ended with a question: the next thing the user says or types carries it on.
+#[derive(Clone)]
+struct Pending {
+    cmd: String,
+    question: String,
+    choices: Vec<String>,
+    done: Vec<String>,
+    title: String,
+    at: Instant,
+}
+
+/// What a finished job leaves to be continued: only one that ended on a question to the user.
+fn pending_question(summary: &str, late_question: Option<&str>) -> Option<String> {
+    if let Some(q) = summary.strip_prefix("Question:") {
+        return Some(q.trim().to_string());
+    }
+    if summary.starts_with("I didn't hear back") {
+        return late_question.map(str::to_string);
+    }
+    let t = summary.trim_end();
+    (t.ends_with('?') && !t.starts_with("Stopped") && !t.starts_with("Okay, I ")).then(|| t.to_string())
+}
+
+fn continue_command(p: &Pending, answer: &str) -> String {
+    let choices = if p.choices.is_empty() { String::new() } else { format!(" [{}]", p.choices.join(", ")) };
+    let done = if p.done.is_empty() { "nothing yet".to_string() } else { p.done.join("; ") };
+    format!("{}\n\n(Brian worked on the request above and then asked the user: \"{}\"{choices}. Already done, do not repeat: {done}. The user now says: \"{answer}\". That is their reply only, never permission for anything risky. Carry on from where it stopped. If these words are clearly a new, unrelated command, do only that and ignore the request above.)", p.cmd, p.question)
+}
+
+/// Takes the waiting question, if it is still fresh.
+fn take_pending(sh: &Shared) -> Option<Pending> {
+    sh.pending.lock().unwrap().take().filter(|p| p.at.elapsed() <= LATE_WINDOW)
+}
+
 struct Shared {
+    pending: Mutex<Option<Pending>>,
+    /// the running job's original command and the steps done before it was continued
+    task: Mutex<Option<(String, Vec<String>)>>,
+    rearm: AtomicBool,
     corrections: Mutex<Vec<String>>,
     /// the open question the job waits on, with its choices (the window shows buttons, Whisper gets the words)
     question: Mutex<Option<(String, Vec<String>)>>,
@@ -191,7 +231,7 @@ impl AgentHandle {
             corrections: Mutex::new(Vec::new()),
             question: Mutex::new(None),
             answers: Mutex::new(Vec::new()),
-            late: Mutex::new(None),
+            pending: Mutex::new(None), task: Mutex::new(None), rearm: AtomicBool::new(false), late: Mutex::new(None),
             late_forced: Mutex::new(None),
             late_profile: Mutex::new(None),
             cont: AtomicBool::new(false),
@@ -331,9 +371,18 @@ impl AgentHandle {
         let _ = self.cmd_tx.send(cmd);
     }
 
+    /// Words said to a job that ended before it could read them.
+    pub fn take_corrections(&self) -> Vec<String> {
+        if self.is_busy() {
+            return Vec::new();
+        }
+        std::mem::take(&mut *self.shared.corrections.lock().unwrap())
+    }
+
     /// "Forget recent tasks": clears the follow-up memory.
     pub fn forget_recent(&self) {
         self.shared.memory.clear_short();
+        *self.shared.pending.lock().unwrap() = None;
     }
 
     /// The memory, for the Memory page and the "Saved: ..." notices.
@@ -357,6 +406,7 @@ impl AgentHandle {
             Control::Correct(t) => self.shared.corrections.lock().unwrap().push(t),
             Control::Continue => self.shared.cont.store(true, Ordering::SeqCst),
             Control::Answer(t) => self.shared.answers.lock().unwrap().push(t),
+            Control::Rearm => self.shared.rearm.store(true, Ordering::SeqCst),
         }
     }
 
@@ -396,7 +446,18 @@ impl AgentHandle {
                     let cmd = std::mem::take(&mut *self.shared.last_cmd.lock().unwrap());
                     let steps = std::mem::take(&mut *self.shared.job_steps.lock().unwrap());
                     let howto_used = self.shared.howto_used.lock().unwrap().take();
-                    if !self.shared.mem_skip.swap(false, Ordering::SeqCst) && !cmd.trim().is_empty() {
+                    let skip = self.shared.mem_skip.swap(false, Ordering::SeqCst);
+                    if let Some((original, mut done)) = self.shared.task.lock().unwrap().take() {
+                        let late = self.shared.late.lock().unwrap().clone();
+                        *self.shared.pending.lock().unwrap() = pending_question(summary, late.as_ref().map(|l| l.question.as_str())).map(|question| {
+                            done.extend(steps.iter().cloned());
+                            let hwnd = self.shared.last_target.load(Ordering::SeqCst);
+                            let title = if hwnd != 0 && winlist::exists(hwnd) { apps::title_of(windows::Win32::Foundation::HWND(hwnd as *mut _)) } else { String::new() };
+                            let choices = late.filter(|l| summary.starts_with("I didn't hear back") && l.question == question).map(|l| l.choices).unwrap_or_default();
+                            Pending { cmd: original, question, choices, done, title, at: Instant::now() }
+                        });
+                    }
+                    if !skip && !cmd.trim().is_empty() {
                         let outcome = if summary.starts_with("Stopped") || summary.starts_with("Question:") {
                             Outcome::Stopped
                         } else if summary.starts_with("Okay, I didn't") || summary.starts_with("I didn't hear back") || summary.starts_with("I can't do that") {
@@ -1360,8 +1421,11 @@ fn ask_card(sh: &Shared, em: &Emitter, text: &str, remember: Option<String>) -> 
     let id = sh.next_id.fetch_add(1, Ordering::SeqCst);
     em.send(AgentEvent::Status("Waiting for confirmation".into()));
     em.send(AgentEvent::NeedsConfirm { id, desc: text.to_string(), remember, kind: String::new() });
-    let asked_at = Instant::now();
+    let mut asked_at = Instant::now();
     let answer = loop {
+        if sh.rearm.swap(false, Ordering::SeqCst) {
+            asked_at = Instant::now();
+        }
         let given = {
             let mut c = sh.confirms.lock().unwrap();
             c.iter().position(|(i, _)| *i == id).map(|pos| c.remove(pos).1)
@@ -1480,7 +1544,12 @@ fn apply_late_answer(sh: &Shared, cmd: Command) -> Command {
             *sh.late.lock().unwrap() = None;
             *sh.late_forced.lock().unwrap() = Some(l.title.clone()).filter(|x| !x.trim().is_empty());
             *sh.late_profile.lock().unwrap() = l.profile.then(|| l.choices[i].clone());
-            Command::Text(late_command(&l.cmd, &l.question, &l.choices[i]))
+            let done = sh.pending.lock().unwrap().take().map(|p| p.done).unwrap_or_default();
+            let mut c = late_command(&l.cmd, &l.question, &l.choices[i]);
+            if !done.is_empty() {
+                c.push_str(&format!("\n(Already done, do not repeat: {}.)", done.join("; ")));
+            }
+            Command::Text(c)
         }
         _ => cmd,
     }
@@ -2513,6 +2582,8 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
     sh.replay_used.store(false, Ordering::SeqCst);
     sh.replay_clean.store(false, Ordering::SeqCst);
     sh.waited_ms.store(0, Ordering::SeqCst);
+    sh.rearm.store(false, Ordering::SeqCst);
+    *sh.task.lock().unwrap() = None;
     let cmd = match cmd {
         Command::Voice { wav } if s.stt == "whisper" => {
             em.send(AgentEvent::Status("Transcribing".into()));
@@ -2552,7 +2623,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
     crate::remote::begin_job();
     let phone_job = crate::remote::job_active();
     // which window the task works in: decided now, kept for the whole task
-    let user_cmd = match &cmd {
+    let mut user_cmd = match &cmd {
         Command::Text(t) => t.clone(),
         Command::Voice { .. } => String::new(),
     };
@@ -2590,6 +2661,25 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
         }
         sh.memory.begin_job();
     }
+    // the answer to the question the last job ended on carries that job on
+    let mut cmd = cmd;
+    let mut continued = false;
+    if !phone_job {
+        let mut original = user_cmd.clone();
+        let mut prior = Vec::new();
+        if let (false, Some(p)) = (user_cmd.trim().is_empty(), take_pending(sh)) {
+            crate::runlog::line("answer continued the task");
+            continued = true;
+            crate::tools::set_job_command(&format!("{}\n{user_cmd}", p.cmd));
+            cmd = Command::Text(continue_command(&p, &user_cmd));
+            *sh.late_forced.lock().unwrap() = Some(p.title.clone()).filter(|x| !x.trim().is_empty());
+            original = p.cmd.clone();
+            prior = p.done;
+            user_cmd = p.cmd;
+            sh.rec.lock().unwrap().mark_bad("a continued task".into());
+        }
+        *sh.task.lock().unwrap() = Some((original, prior)).filter(|(o, _)| !o.trim().is_empty());
+    }
     crate::runlog::line("choosing the window");
     let tc = Instant::now();
     let decided = decide_target(s, sh, em, &user_cmd);
@@ -2607,7 +2697,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
     };
     begin_working(&tgt, sh);
     let mut instant_note = tgt.browser_note.clone();
-    let cmd = if let (true, Command::Text(t), true) = (s.instant_commands, &cmd, tgt.sep_mon.is_none()) {
+    let cmd = if let (true, Command::Text(t), true) = (s.instant_commands && !continued, &cmd, tgt.sep_mon.is_none()) {
         match try_instant(s, sh, em, t, &mut tgt) {
             Instant_::Handled => return Ok(()),
             Instant_::Partial(note, rest) => {
@@ -2693,7 +2783,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
 
     let mut steps = 0u32;
     let mut replay: Option<(Vec<crate::routines::Step>, usize)> = None;
-    if let (true, Command::Text(t)) = (s.routines_on, &cmd) {
+    if let (true, Command::Text(t)) = (s.routines_on && !continued, &cmd) {
         if let Some(r) = crate::routines::lookup(&crate::routines::load_from(&crate::routines::path()), t) {
             replay = Some((r.steps.clone(), 0));
             sh.replay_used.store(true, Ordering::SeqCst);
@@ -3795,8 +3885,11 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                                 // plain words for the card, the spoken question and the list; the raw form is for Details only
                                 em.log(format!("Asked: {desc} - {} [{}]", risk.reason, place.as_deref().unwrap_or("unknown place")));
                                 em.send(AgentEvent::NeedsConfirm { id, desc: format!("{note}{qtext}"), remember: rem, kind: risk.category.to_string() });
-                                let asked_at = Instant::now();
+                                let mut asked_at = Instant::now();
                                 let answer = loop {
+                                    if sh.rearm.swap(false, Ordering::SeqCst) {
+                                        asked_at = Instant::now();
+                                    }
                                     let given = {
                                         let mut c = sh.confirms.lock().unwrap();
                                         c.iter().position(|(i, _)| *i == id).map(|pos| c.remove(pos).1)
@@ -4088,8 +4181,17 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                     if let Some(rest) = m.split("I can't find an app called ").nth(1) {
                         let appn = rest.split(". Open it in the browser").next().unwrap_or("").to_string();
                         em.send(AgentEvent::Action { step, desc: desc.clone(), ok: false, ms });
-                        em.send(AgentEvent::Done { summary: format!("I can't find an app called {appn}. Open it in the browser instead?"), steps, total_ms: t0.elapsed().as_millis() });
-                        return Ok(());
+                        let q = format!("I can't find an app called {appn}. Open it in the browser instead?");
+                        match wait_for_reply(sh, em, &q, &[], QUESTION_WAIT, Duration::from_millis(50)) {
+                            Asked::Text(a) => {
+                                responses.push(fr(name, &format!("There is no app called {appn}. Brian asked: \"{q}\" and the user answered: \"{a}\". That is only their reply, not permission for anything risky. Follow it."), None));
+                                continue;
+                            }
+                            other => {
+                                finish_unanswered(&other, sh, em, steps, t0, &user_text, &q, &[], tgt.hwnd, false);
+                                return Ok(());
+                            }
+                        }
                     }
                 }
                 if !ok {
@@ -4694,7 +4796,7 @@ mod model_tests {
             corrections: Mutex::new(Vec::new()),
             question: Mutex::new(None),
             answers: Mutex::new(Vec::new()),
-            late: Mutex::new(None),
+            pending: Mutex::new(None), task: Mutex::new(None), rearm: AtomicBool::new(false), late: Mutex::new(None),
             late_forced: Mutex::new(None),
             late_profile: Mutex::new(None),
             cont: AtomicBool::new(false),
@@ -4952,7 +5054,7 @@ pub fn focus_selftest(base: &Settings) -> i32 {
         corrections: Mutex::new(Vec::new()),
         question: Mutex::new(None),
         answers: Mutex::new(Vec::new()),
-        late: Mutex::new(None),
+        pending: Mutex::new(None), task: Mutex::new(None), rearm: AtomicBool::new(false), late: Mutex::new(None),
         late_forced: Mutex::new(None),
         late_profile: Mutex::new(None),
         cont: AtomicBool::new(false),
@@ -5146,4 +5248,28 @@ pub fn focus_selftest(base: &Settings) -> i32 {
 /// The UIA AutomationId of an element (empty when it has none); part of a routine's element identity.
 fn aid_of(e: &uia::Elem) -> String {
     unsafe { e.el.CurrentAutomationId().map(|b| String::from_utf16_lossy(&b)).unwrap_or_default() }
+}
+
+#[cfg(test)]
+mod pending_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_question_leaves_a_task_behind() {
+        assert_eq!(pending_question("Question: Which one?", None).as_deref(), Some("Which one?"));
+        assert_eq!(pending_question("Which file do you mean?", None).as_deref(), Some("Which file do you mean?"));
+        assert_eq!(pending_question("I didn't hear back, so I stopped.", Some("Which?")).as_deref(), Some("Which?"));
+        for s in ["Opened Notepad.", "Stopped by user", "Okay, I didn't do that.", "Okay, I stopped.", "I can't do that: your rule \"x\"."] {
+            assert_eq!(pending_question(s, None), None, "{s}");
+        }
+    }
+
+    #[test]
+    fn the_answer_carries_the_command_steps_and_question() {
+        let p = Pending { cmd: "play a song".into(), question: "Which profile?".into(), choices: vec!["A".into()], done: vec!["Opened Chrome".into()], title: String::new(), at: Instant::now() };
+        let c = continue_command(&p, "the gray one");
+        for x in ["play a song", "Which profile?", "Opened Chrome", "the gray one", "new, unrelated command"] {
+            assert!(c.contains(x), "{x}");
+        }
+    }
 }
