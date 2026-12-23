@@ -353,6 +353,7 @@ impl AgentHandle {
                     let _ = started;
                     crate::watch::set_job(false);
                     crate::screenmap::look_ahead();
+                    focus_covered(0);
                     focus_tick(sh.last_target.load(Ordering::SeqCst), false, &|m| em.log(m));
                     crate::screenlock::set(None);
                     apps::set_work_window(0);
@@ -1230,6 +1231,8 @@ struct TargetCtx {
     any_on: bool,
     /// the user already said yes to covering their window
     cover_ok: bool,
+    /// the windows that yes was about: they are not asked about again in this job
+    cover_agreed: Vec<isize>,
     /// a forced window (test hook): never moved by the late placement
     no_late: bool,
     /// added to the model's request after the user said yes to opening a missing app in the browser
@@ -1334,8 +1337,10 @@ struct FocusState {
     home: isize,
     checked: Option<Instant>,
     last_logged: u8,
+    /// the user's window they agreed to have covered in this job: it is not brought back over the work
+    covered: isize,
 }
-static FOCUS: Mutex<FocusState> = Mutex::new(FocusState { home: 0, checked: None, last_logged: 0 });
+static FOCUS: Mutex<FocusState> = Mutex::new(FocusState { home: 0, checked: None, last_logged: 0, covered: 0 });
 /// An action is running: the late-activation watcher stays out of its way.
 static ACTING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -1388,8 +1393,16 @@ struct FocusGuard(Arc<AtomicBool>);
 impl FocusGuard {
     /// `tail`: how long it keeps watching after the action returned (an app may activate itself late).
     fn start(what: Taken, tail: Duration) -> Option<Self> {
-        let home = FOCUS.lock().unwrap_or_else(|e| e.into_inner()).home;
-        if home == 0 || matches!(what, Taken::Working(w) if w == home || w == 0) || crate::screenlock::dry_run() {
+        let (home, covered) = {
+            let f = FOCUS.lock().unwrap_or_else(|e| e.into_inner());
+            (f.home, f.covered)
+        };
+        // one screen under an agreed window: a launched window must stay in front, so nothing is watched
+        let buried = match &what {
+            Taken::Working(w) => keeps_behind(covered, home, *w),
+            Taken::NewWindow(_) => covered == home && home != 0 && screen::monitors().is_ok_and(|m| m.len() == 1),
+        };
+        if home == 0 || buried || matches!(what, Taken::Working(w) if w == home || w == 0) || crate::screenlock::dry_run() {
             return None;
         }
         let done = Arc::new(AtomicBool::new(false));
@@ -1406,7 +1419,7 @@ impl FocusGuard {
                 let claimed = userinput::last_claim().is_some_and(|t| t >= began);
                 if took_focus(&what, home, fg, claimed) && !apps::exe_of(apps::fg()).eq_ignore_ascii_case("brian.exe") {
                     let seen = Instant::now();
-                    if winlist::restore_focus(home) {
+                    if give_back(home, fg) {
                         // (up to one 10 ms poll before it was seen)
                         crate::runlog::line(&format!("focus away {} ms (the window took it; given back)", seen.elapsed().as_millis() + 10));
                     }
@@ -1463,6 +1476,22 @@ fn focus_begin(home: isize) {
     f.home = home;
     f.checked = Some(Instant::now());
     f.last_logged = 0;
+    f.covered = 0;
+}
+
+/// The user said yes to covering `window` (0: the job is over, everything goes back as usual).
+fn focus_covered(window: isize) {
+    FOCUS.lock().unwrap_or_else(|e| e.into_inner()).covered = window;
+}
+
+fn keeps_behind(covered: isize, home: isize, working: isize) -> bool {
+    covered != 0 && working != 0 && crate::target::holds_back(covered, home, winlist::rect_of(home), winlist::rect_of(working))
+}
+
+/// Give the focus back during a job, unless that would bury the working window under one the user agreed to cover.
+fn give_back(home: isize, working: isize) -> bool {
+    let covered = FOCUS.lock().unwrap_or_else(|e| e.into_inner()).covered;
+    !keeps_behind(covered, home, working) && winlist::restore_focus(home)
 }
 
 fn focus_set_home(home: isize) {
@@ -1490,6 +1519,9 @@ fn focus_tick(working: isize, from_watch: bool, log: &dyn Fn(&str)) {
     let fg_ok = fg != 0 && apps::foreground_center().is_some();
     match crate::target::focus_decision(f.home, working, fg, winlist::exists(f.home), claimed, user_moved, fg_ok) {
         crate::target::FocusMove::Return(h) => {
+            if keeps_behind(f.covered, h, working) {
+                return;
+            }
             // checked once more right before the focus changes (ACTING is only counted in under this same lock)
             if from_watch && acting() {
                 return;
@@ -1557,6 +1589,7 @@ fn decide_target(s: &Settings, sh: &Shared, em: &Emitter, cmd: &str, screen_word
         // the normal question card; yes continues this same task, no ends it
         match ask_yes_no(sh, em, &q) {
             Some(true) => {
+                focus_covered(plan.user_win.unwrap_or(0));
                 inp.cover_ok = true;
                 plan = target::plan_target(&scene, &inp);
             }
@@ -1590,6 +1623,7 @@ fn decide_target(s: &Settings, sh: &Shared, em: &Emitter, cmd: &str, screen_word
         other_on: true,
         any_on: s.where_brian_works != "other",
         cover_ok: inp.cover_ok,
+        cover_agreed: inp.cover_ok.then_some(plan.user_win).flatten().into_iter().collect(),
         browser_note,
         no_late: inp.forced.is_some(),
         ..Default::default()
@@ -1889,6 +1923,8 @@ fn take_window(tgt: &mut TargetCtx, sh: &Shared, em: &Emitter, nf: isize, mut sc
                     match ask_yes_no(sh, em, &q) {
                         Some(true) => {
                             tgt.cover_ok = true;
+                            tgt.cover_agreed.push(u);
+                            focus_covered(u);
                             continue;
                         }
                         Some(false) => {
@@ -1914,7 +1950,7 @@ fn take_window(tgt: &mut TargetCtx, sh: &Shared, em: &Emitter, nf: isize, mut sc
     if let Some(m) = tgt.sep_mon {
         if let Some(u) = tgt.user_win {
             if let Some(fix) = target::focus_fix(u, winlist::root(apps::fg().0 as isize)) {
-                winlist::restore_focus(fix);
+                give_back(fix, nf);
             }
         }
         *sh.cur_mon.lock().unwrap() = Some(m);
@@ -1998,7 +2034,7 @@ fn guarded_inner(sh: &Shared, em: &Emitter, action: &Action, frame: &screen::Fra
         };
         if field_keys && !refocus_edit() {
             // hand the focus back at once; nothing was sent
-            let _ = winlist::restore_focus(prev);
+            let _ = give_back(prev, tgt.hwnd);
             anyhow::bail!("not typed: no text field has the focus. Click the field first, then type.");
         }
         // the window may have lost the front again while the field was refocused: bring it back once, check the field again
@@ -2006,7 +2042,7 @@ fn guarded_inner(sh: &Shared, em: &Emitter, action: &Action, frame: &screen::Fra
         if now != tgt.hwnd {
             em.log(&format!("front window changed to {:#x} ({}) while the field was refocused; working window {:#x}; trying again", now, apps::exe_of(apps::fg()), tgt.hwnd));
             if !(apps::activate_quiet(hw) && (!field_keys || refocus_edit()) && winlist::root(apps::fg().0 as isize) == tgt.hwnd) {
-                let _ = winlist::restore_focus(prev);
+                let _ = give_back(prev, tgt.hwnd);
                 anyhow::bail!("the working window could not keep the focus, so nothing was typed or pressed");
             }
         }
@@ -2571,6 +2607,11 @@ impl keyflow::Desktop for RealDesk<'_> {
         let was = winlist::root(apps::fg().0 as isize);
         if id == self.tgt.hwnd && was != id {
             self.away = Some(Instant::now());
+        }
+        // the user's window stays behind the work it was agreed to cover
+        if id != self.tgt.hwnd && keeps_behind(FOCUS.lock().unwrap_or_else(|e| e.into_inner()).covered, id, self.tgt.hwnd) {
+            self.away = None;
+            return true;
         }
         if !bring_working_forward(self.em, id) {
             return false;
@@ -3331,7 +3372,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
     userinput::set_keys(userinput::vk_of_hotkey(&s.push_to_talk), userinput::vk_of_hotkey(&s.stop_key));
     let orig_s = s;
     let mut cloud_asked = false;
-    let mut cover_asked = false;
+    let mut cover_asked: Vec<isize> = Vec::new();
     let home_title = apps::foreground_info().0;
     for step in 1..=s.max_steps {
         if stopped(sh) {
@@ -3355,7 +3396,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
             }
             // fully hidden behind the user's window or a film: the screenshot would show that window, not the work
             // a window that only flashes up on top is no reason to ask: look again over half a second
-            let mut hidden = Some(tgt.hwnd) != tgt.user_win && !cover_asked && crate::target::hidden_behind_protected(&sc, tgt.hwnd);
+            let mut hidden = Some(tgt.hwnd) != tgt.user_win && crate::target::hidden_behind_protected(&sc, tgt.hwnd);
             if hidden {
                 for _ in 0..5 {
                     std::thread::sleep(Duration::from_millis(100));
@@ -3366,13 +3407,30 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                     }
                 }
             }
-            if hidden {
+            let now_sc = winlist::scene();
+            let over = now_sc.find(tgt.hwnd).and_then(|w| now_sc.top_at(((w.rect.0 + w.rect.2) / 2, (w.rect.1 + w.rect.3) / 2))).map_or(0, |t| t.id);
+            let ask = hidden && !cover_asked.contains(&over) && crate::target::cover_needs_question(&now_sc, over, &tgt.cover_agreed);
+            if hidden && !ask {
+                // the user already said yes to this one: raise the work, without asking again
+                winlist::raise(tgt.hwnd);
+                std::thread::sleep(Duration::from_millis(150));
+                if crate::target::hidden_behind_protected(&winlist::scene(), tgt.hwnd) {
+                    apps::activate_quiet(windows::Win32::Foundation::HWND(tgt.hwnd as *mut _));
+                }
+            } else if ask {
                 let top_app = winlist::scene().top_app_over(tgt.hwnd).unwrap_or_default();
                 em.log(&format!("Hidden behind a window of {top_app} that must not be covered"));
-                cover_asked = true;
+                cover_asked.push(over);
                 em.log("The working window is hidden behind a window that must not be covered; asking first");
                 match ask_yes_no(sh, em, crate::target::COVER_QUESTION) {
-                    Some(true) => winlist::raise(tgt.hwnd),
+                    Some(true) => {
+                        tgt.cover_ok = true;
+                        tgt.cover_agreed.push(over);
+                        if Some(over) == tgt.user_win {
+                            focus_covered(over);
+                        }
+                        winlist::raise(tgt.hwnd);
+                    }
                     _ => {
                         denied_done(em, steps, t0, "Okay, I left your window alone and didn't do it.");
                         return Ok(());

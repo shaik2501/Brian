@@ -115,6 +115,11 @@ fn launch(s: &Settings) -> Result<u16> {
         .output()
         .map(|o| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
         .unwrap_or_default();
+    look_for_card();
+    let here = CARD_HERE.load(Ordering::SeqCst);
+    HERE_AT_LAUNCH.store(here, Ordering::SeqCst);
+    ON_CPU.store(false, Ordering::SeqCst);
+    let threads = if here && CARD_KNOWN.load(Ordering::SeqCst) { 4 } else { cpu_threads(std::thread::available_parallelism().map_or(4, |n| n.get())) };
     let port = free_port()?;
     let mut cmd = Command::new(&exe);
     cmd.current_dir(exe.parent().unwrap_or(&dir))
@@ -122,7 +127,7 @@ fn launch(s: &Settings) -> Result<u16> {
         .arg("--host").arg("127.0.0.1")
         .arg("--port").arg(port.to_string())
         .arg("-l").arg(if s.whisper_language.trim().is_empty() { "en" } else { s.whisper_language.trim() })
-        .arg("-t").arg("4");
+        .arg("-t").arg(threads.to_string());
     // flash attention: explicit enable flag only exists in builds where it is off by default
     if help.contains("--flash-attn") && !help.contains("--no-flash-attn") {
         cmd.arg("-fa");
@@ -130,7 +135,26 @@ fn launch(s: &Settings) -> Result<u16> {
     if help.contains("--prompt") {
         cmd.arg("--prompt").arg(PROMPT);
     }
-    let child = cmd.creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+    let mut child = cmd.creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?;
+    if let Some(err) = child.stderr.take() {
+        std::thread::Builder::new()
+            .name("whisper-output".into())
+            .spawn(move || {
+                use std::io::BufRead;
+                let mut r = std::io::BufReader::new(err);
+                let mut line = Vec::new();
+                while matches!(r.read_until(b'\n', &mut line), Ok(n) if n > 0) {
+                    if let Some(cpu) = gpu_line(&String::from_utf8_lossy(&line)) {
+                        ON_CPU.store(cpu, Ordering::SeqCst);
+                        if cpu {
+                            crate::runlog::line("whisper is running without the graphics card");
+                        }
+                    }
+                    line.clear();
+                }
+            })
+            .ok();
+    }
     assign_to_kill_job(&child);
     *child_slot().lock().unwrap() = Some(child);
     Ok(port)
@@ -227,11 +251,16 @@ fn idle_tick(s: &Settings, recording: bool, limit: Duration) {
 /// Stop the server after a long time without a voice command, when the setting asks for it.
 pub fn watch_idle(settings: Arc<RwLock<Settings>>, recording: Arc<AtomicBool>) {
     let limit = crate::idle::limit(crate::idle::WHISPER_IDLE, "BRIAN_TEST_WHISPER_IDLE_SECS");
+    let mut tick = 0u32;
     std::thread::Builder::new()
         .name("whisper-idle".into())
         .spawn(move || loop {
             std::thread::sleep(Duration::from_secs(1));
             let s = settings.read().unwrap().clone();
+            tick += 1;
+            if s.stt == "whisper" && tick % 5 == 0 {
+                card_tick(&s, recording.load(Ordering::SeqCst));
+            }
             idle_tick(&s, recording.load(Ordering::SeqCst), limit);
         })
         .ok();
@@ -309,6 +338,123 @@ async fn wait_ready() -> Result<u16> {
     }
 }
 
+// ---------------------------------------------------------------- with and without the graphics card
+
+pub const SLOW_NOTE: &str = "Your NVIDIA graphics card is off, so understanding speech is slow. Plug in the charger or turn the card on in Armoury Crate.";
+
+/// An NVIDIA card belongs to this computer / is there right now (cheap device-list reads that do not wake it).
+static CARD_KNOWN: AtomicBool = AtomicBool::new(false);
+static CARD_HERE: AtomicBool = AtomicBool::new(true);
+/// The running server said it found no graphics card; and whether the card was there when it was started.
+static ON_CPU: AtomicBool = AtomicBool::new(false);
+static HERE_AT_LAUNCH: AtomicBool = AtomicBool::new(true);
+/// A job is running: the server is not restarted under it.
+static JOB_BUSY: AtomicBool = AtomicBool::new(false);
+
+pub fn set_job(busy: bool) {
+    JOB_BUSY.store(busy, Ordering::SeqCst);
+}
+
+fn nvidia_listed(present_only: bool) -> bool {
+    use windows::core::w;
+    use windows::Win32::Devices::DeviceAndDriverInstallation::*;
+    let class = w!("{4d36e968-e325-11ce-bfc1-08002be10318}"); // display adapters
+    let flags = CM_GETIDLIST_FILTER_CLASS | if present_only { CM_GETIDLIST_FILTER_PRESENT } else { 0 };
+    let mut len = 0u32;
+    unsafe {
+        if CM_Get_Device_ID_List_SizeW(&mut len, class, flags) != CR_SUCCESS || len == 0 {
+            return false;
+        }
+        let mut buf = vec![0u16; len as usize];
+        if CM_Get_Device_ID_ListW(class, &mut buf, flags) != CR_SUCCESS {
+            return false;
+        }
+        String::from_utf16_lossy(&buf).to_uppercase().contains("VEN_10DE")
+    }
+}
+
+fn look_for_card() {
+    let here = nvidia_listed(true);
+    CARD_HERE.store(here, Ordering::SeqCst);
+    CARD_KNOWN.store(here || nvidia_listed(false), Ordering::SeqCst);
+}
+
+fn slow(known: bool, here: bool, on_cpu: bool) -> bool {
+    known && (!here || on_cpu)
+}
+
+/// The line to show while speech is being understood without the graphics card.
+pub fn slow_note(s: &Settings) -> Option<&'static str> {
+    (s.stt == "whisper" && slow(CARD_KNOWN.load(Ordering::SeqCst), CARD_HERE.load(Ordering::SeqCst), ON_CPU.load(Ordering::SeqCst))).then_some(SLOW_NOTE)
+}
+
+/// Restart when the card came or went since the server started, and nothing is being said, heard or done.
+fn restart_due(ready: bool, here: bool, here_at_launch: bool, occupied: bool) -> bool {
+    ready && here != here_at_launch && !occupied
+}
+
+fn card_tick(s: &Settings, recording: bool) {
+    let was = CARD_HERE.load(Ordering::SeqCst);
+    look_for_card();
+    let here = CARD_HERE.load(Ordering::SeqCst);
+    if was != here {
+        crate::runlog::line(if here { "graphics card is back" } else { "graphics card is gone" });
+    }
+    {
+        let mut st = state().lock().unwrap();
+        let occupied = recording || JOB_BUSY.load(Ordering::SeqCst) || IN_USE.load(Ordering::SeqCst) > 0;
+        if !restart_due(matches!(*st, State::Ready(_)), here, HERE_AT_LAUNCH.load(Ordering::SeqCst), occupied) {
+            return;
+        }
+        if let Some(mut c) = child_slot().lock().unwrap().take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        *st = State::NotStarted;
+    }
+    crate::runlog::line("whisper starting again for the graphics card change");
+    start(s);
+}
+
+/// What the server writes about the graphics card as it loads; its output is read to the end so it never blocks.
+fn gpu_line(line: &str) -> Option<bool> {
+    if line.contains("no GPU found") {
+        Some(true)
+    } else if line.contains("whisper_backend_init_gpu: using") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Without the card: every logical processor (16 beat 8 by a quarter on this laptop), and only as much of the model's 30 s window as the recording needs.
+fn cpu_threads(logical: usize) -> usize {
+    logical.clamp(4, 16)
+}
+
+/// Encoder frames (50 a second) for a recording of this length, never below the floor measured as safe.
+fn audio_ctx(wav_len: usize) -> u32 {
+    let secs = wav_len.saturating_sub(44) as f32 / 32_000.0;
+    (((secs + 1.0) * 50.0) as u32 + 1).clamp(AUDIO_CTX_MIN, 1500)
+}
+const AUDIO_CTX_MIN: u32 = 768;
+
+/// Whisper's known failure on long or noisy sound: the same words over and over.
+pub fn is_repetition_loop(text: &str) -> bool {
+    let words: Vec<String> = text.to_lowercase().split_whitespace().map(|w| w.chars().filter(|c| c.is_alphanumeric()).collect::<String>()).filter(|w| !w.is_empty()).collect();
+    (1..=8).any(|p| {
+        // a single word needs six in a row, a phrase four; either way most of the text
+        let need = if p == 1 { 6 } else { 4 };
+        let (mut run, mut best) = (0, 0);
+        for i in p..words.len() {
+            run = if words[i] == words[i - p] { run + 1 } else { 0 };
+            best = best.max(run);
+        }
+        let covered = best + p;
+        best > 0 && covered >= need * p && covered * 2 >= words.len()
+    })
+}
+
 /// (peak, rms) of a 16-bit mono PCM WAV (44-byte header assumed from our own writer).
 fn wav_levels(wav: &[u8]) -> (f32, f32) {
     let data = wav.get(44..).unwrap_or(&[]);
@@ -356,6 +502,12 @@ fn prompt_now() -> String {
 }
 
 pub async fn transcribe(wav: &[u8], s: &Settings) -> Result<String> {
+    let text = heard(wav, s).await?;
+    Ok(if is_repetition_loop(&text) { String::new() } else { text })
+}
+
+/// As `transcribe`, but a repetition loop comes back as it is, so listening can say it did not catch that.
+pub async fn heard(wav: &[u8], s: &Settings) -> Result<String> {
     let _using = InUse::new();
     wake(s);
     let port = wait_ready().await?;
@@ -369,6 +521,10 @@ pub async fn transcribe(wav: &[u8], s: &Settings) -> Result<String> {
     // the choices of an open question help Whisper tell "Ivy" from "Ivan"
     if !HINT.lock().unwrap().is_empty() {
         form = form.text("prompt", prompt_now());
+    }
+    if ON_CPU.load(Ordering::SeqCst) || (CARD_KNOWN.load(Ordering::SeqCst) && !CARD_HERE.load(Ordering::SeqCst)) {
+        // greedy, and a shorter window: the two that matter on the processor
+        form = form.text("audio_ctx", audio_ctx(wav.len()).to_string()).text("beam_size", "1").text("best_of", "1");
     }
     let resp = http().post(format!("http://127.0.0.1:{port}/inference")).multipart(form).send().await.map_err(|e| anyhow!("whisper request failed: {}", e.without_url()))?;
     let status = resp.status();
@@ -440,6 +596,37 @@ pub async fn transcribe_timed(wav: &[u8], s: &Settings) -> Result<(String, SttTi
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+
+    #[test]
+    fn repeated_words_are_recognised_as_a_loop() {
+        let open = "open ".repeat(130);
+        for t in [open.as_str(), "Open, open, open, open, open, open.", "the gray one, the gray one, the gray one, the gray one", "Brian, open my shopping list. Brian, open my shopping list. Brian, open my shopping list. Brian, open my shopping list."] {
+            assert!(is_repetition_loop(t), "{t}");
+        }
+        for t in ["Yes.", "Yes, yes.", "no no no", "Brian, open my shopping list", "open the file and then open the folder and open the link", "scroll down, scroll down, scroll down", "I said go, go, go, go, go, go and they did not move at all until the whistle blew across the whole field"] {
+            assert!(!is_repetition_loop(t), "{t}");
+        }
+    }
+
+    #[test]
+    fn without_the_card_it_says_so_and_restarts_when_it_is_back() {
+        assert!(slow(true, false, false));
+        assert!(slow(true, true, true));
+        assert!(!slow(true, true, false));
+        assert!(!slow(false, false, true), "a computer with no NVIDIA card is not told to turn one on");
+        assert!(restart_due(true, true, false, false), "the card came back");
+        assert!(restart_due(true, false, true, false), "the card went");
+        assert!(!restart_due(true, true, false, true), "not during a job or a recording");
+        assert!(!restart_due(true, true, true, false));
+        assert!(!restart_due(false, true, false, false));
+        assert_eq!(gpu_line("whisper_backend_init_gpu: no GPU found"), Some(true));
+        assert_eq!(gpu_line("whisper_backend_init_gpu: using CUDA0 backend"), Some(false));
+        assert_eq!(gpu_line("system_info: n_threads = 4"), None);
+        assert_eq!((cpu_threads(16), cpu_threads(32), cpu_threads(2)), (16, 16, 4));
+        assert_eq!(audio_ctx(44 + 32_000), AUDIO_CTX_MIN);
+        assert_eq!(audio_ctx(44 + 32_000 * 20), 1051);
+        assert_eq!(audio_ctx(44 + 32_000 * 60), 1500);
+    }
 
     #[test]
     fn a_recording_that_arrives_while_the_server_loads_waits_for_it() {

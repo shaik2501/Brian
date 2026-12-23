@@ -307,6 +307,8 @@ pub fn locked() -> bool {
 
 pub enum Msg {
     Heard { text: String, started: Instant, playing: bool },
+    /// the sound could not be made into words (a repetition loop)
+    Unclear,
     /// listening cannot go on; the words to show
     Failed(&'static str),
 }
@@ -381,6 +383,13 @@ impl Input {
     }
 }
 
+/// Transcribing is slower than talking (no graphics card): only the sentence in hand and the newest one wait.
+fn keep_newest<T>(waiting: &mut VecDeque<T>) -> usize {
+    let extra = waiting.len().saturating_sub(2);
+    waiting.drain(..extra);
+    extra
+}
+
 /// Start listening. `muted` is true while the talk key records: that speech is the key's, not ours.
 pub fn start(s: Settings, source: Source, muted: Arc<AtomicBool>, wake: Box<dyn Fn() + Send>) -> Result<Listener, String> {
     let mut vad = crate::vad::Vad::load().map_err(|_| VAD_FAILED.to_string())?;
@@ -397,16 +406,30 @@ pub fn start(s: Settings, source: Source, muted: Arc<AtomicBool>, wake: Box<dyn 
         .name("brian-listen-stt".into())
         .spawn(move || {
             let mut failures = 0;
-            for u in urx {
+            let mut waiting = VecDeque::new();
+            loop {
+                if waiting.is_empty() {
+                    let Ok(u) = urx.recv() else { break };
+                    waiting.push_back(u);
+                }
+                waiting.extend(urx.try_iter());
+                if keep_newest(&mut waiting) > 0 {
+                    crate::runlog::line("listening: behind; an older sentence was skipped");
+                }
+                let Some(u) = waiting.pop_front() else { continue };
                 if stop2.load(Ordering::SeqCst) {
                     break;
                 }
                 // a runtime for each utterance, as the talk key does: a kept connection goes stale in a pause
-                let heard = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(anyhow::Error::from).and_then(|rt| rt.block_on(crate::stt::transcribe(&u.wav, &s2)));
+                let heard = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(anyhow::Error::from).and_then(|rt| rt.block_on(crate::stt::heard(&u.wav, &s2)));
                 match heard {
                     Ok(text) => {
                         failures = 0;
-                        if !text.is_empty() {
+                        if crate::stt::is_repetition_loop(&text) {
+                            crate::runlog::line("listening: a repetition loop was dropped");
+                            let _ = tx2.send(Msg::Unclear);
+                            wake();
+                        } else if !text.is_empty() {
                             let _ = tx2.send(Msg::Heard { text, started: u.started, playing: u.playing });
                             wake();
                         }
@@ -501,3 +524,13 @@ pub fn start(s: Settings, source: Source, muted: Arc<AtomicBool>, wake: Box<dyn 
 #[cfg(test)]
 #[path = "listen_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod backlog_tests {
+    #[test]
+    fn a_backlog_of_sentences_cannot_build_up() {
+        let mut q: std::collections::VecDeque<u32> = (1..=5).collect();
+        assert_eq!(super::keep_newest(&mut q), 3);
+        assert_eq!(q.into_iter().collect::<Vec<_>>(), [4, 5]);
+    }
+}

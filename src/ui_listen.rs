@@ -139,6 +139,7 @@ impl BrianApp {
         }
         match l.listener.rx.try_recv() {
             Ok(listen::Msg::Heard { text, started, playing }) => self.heard(text, started, playing),
+            Ok(listen::Msg::Unclear) => self.show_text(BoxKind::Error, "I didn't catch that."),
             Ok(listen::Msg::Failed(why)) => self.end_listening(why),
             Err(_) => {}
         }
