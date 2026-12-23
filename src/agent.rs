@@ -1997,7 +1997,10 @@ fn covered_by_other(hwnd: isize, r: (i32, i32, i32, i32)) -> Option<String> {
 fn take_screenshot(args: &Value, dir: &std::path::Path, frame: &screen::Frame, elems: &[uia::Elem], tgt: &TargetCtx) -> anyhow::Result<(crate::snapshot::Saved, String)> {
     use crate::snapshot;
     let screens: Vec<snapshot::Rect> = screen::monitors()?.iter().map(|m| (m.x, m.y, m.x + m.w as i32, m.y + m.h as i32)).filter(|r| crate::screenlock::allows_point((r.0 + r.2) / 2, (r.1 + r.3) / 2)).collect();
-    let hwnd = if tgt.hwnd != 0 { tgt.hwnd } else { winlist::root(apps::effective_fg().0 as isize) };
+    // test mode: Brian's own window and nothing else
+    let own = snapshot::test_self_only().then(|| snapshot::TEST_WINDOW.load(Ordering::SeqCst));
+    anyhow::ensure!(own != Some(0), "test mode: the test window is not known");
+    let hwnd = own.unwrap_or_else(|| if tgt.hwnd != 0 { tgt.hwnd } else { winlist::root(apps::effective_fg().0 as isize) });
     let hw = windows::Win32::Foundation::HWND(hwnd as *mut _);
     let shot = (frame.screen_x, frame.screen_y, frame.screen_w, frame.screen_h);
     let what = args["what"].as_str().unwrap_or("screen").to_lowercase();
@@ -2038,6 +2041,7 @@ fn take_screenshot(args: &Value, dir: &std::path::Path, frame: &screen::Frame, e
         }
         other => anyhow::bail!("unknown kind of screenshot '{other}': use element, window, screen or region"),
     };
+    let (want, own_window) = if own.is_some() { (snapshot::intersect(want, visible_rect(hwnd)), true) } else { (want, own_window) };
     // what is visible: the part on a screen, and for something in a window the part inside that window
     let inside = if own_window { snapshot::intersect(want, visible_rect(hwnd)) } else { want };
     let (rect, cut) = snapshot::on_screen(inside, &screens).ok_or_else(|| anyhow::anyhow!("it is not visible on the screen: scroll to it first"))?;

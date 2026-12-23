@@ -234,6 +234,10 @@ fn exclude_from_capture(cc: &eframe::CreationContext<'_>) {
     if let Ok(h) = cc.window_handle() {
         if let RawWindowHandle::Win32(w) = h.as_raw() {
             let hwnd = HWND(w.hwnd.get() as *mut _);
+            if crate::snapshot::test_self_only() {
+                crate::snapshot::TEST_WINDOW.store(hwnd.0 as isize, std::sync::atomic::Ordering::SeqCst);
+                return;
+            }
             unsafe {
                 let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
             }

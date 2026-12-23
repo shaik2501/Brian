@@ -41,13 +41,26 @@ pub fn take_card() -> Option<Saved> {
     CARD.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
+/// Tests only (BRIAN_TEST_INSTANCE with BRIAN_TEST_SHOOT_SELF): the main window stays capturable and save_screenshot
+/// takes nothing but it, so a test in the running app never pictures the user's windows.
+pub fn test_self_only() -> bool {
+    std::env::var("BRIAN_TEST_INSTANCE").ok().and_then(|s| crate::single::test_suffix(&s)).is_some() && std::env::var_os("BRIAN_TEST_SHOOT_SELF").is_some()
+}
+
+/// The main window's handle, kept for that test mode only.
+pub static TEST_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// What a card button starts: Some(arguments) for Explorer ("Show in folder"), None to open the file itself.
+fn folder_args(path: &Path, in_folder: bool) -> Option<String> {
+    in_folder.then(|| format!("/select,{}", path.display()))
+}
+
 /// "Open" or "Show in folder" on the card.
 pub fn open_last(in_folder: bool) {
     let Some(p) = LAST.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return };
-    let r = if in_folder {
-        std::process::Command::new("explorer.exe").arg(format!("/select,{}", p.display())).spawn().map(|_| ()).map_err(anyhow::Error::from)
-    } else {
-        crate::apps::shell_open(&p.to_string_lossy())
+    let r = match folder_args(&p, in_folder) {
+        Some(a) => std::process::Command::new("explorer.exe").arg(a).spawn().map(|_| ()).map_err(anyhow::Error::from),
+        None => crate::apps::shell_open(&p.to_string_lossy()),
     };
     if let Err(e) = r {
         crate::runlog::line(&format!("screenshot card: could not open ({e})"));
@@ -270,6 +283,13 @@ mod tests {
         let d = std::env::temp_dir().join(format!("brian-shot-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         d
+    }
+
+    #[test]
+    fn show_in_folder_selects_the_file_and_open_opens_it() {
+        let p = Path::new("C:\\shots\\Brian 1.png");
+        assert_eq!(folder_args(p, true).as_deref(), Some("/select,C:\\shots\\Brian 1.png"));
+        assert_eq!(folder_args(p, false), None);
     }
 
     #[test]

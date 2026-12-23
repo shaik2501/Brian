@@ -457,6 +457,15 @@ pub enum Hit {
     Deny,
 }
 
+/// The screenshot card's buttons sit where "Allow" and "Deny" are.
+fn saved_event(h: Hit) -> Option<SpeechEvent> {
+    match h {
+        Hit::Allow => Some(SpeechEvent::OpenSaved),
+        Hit::Deny => Some(SpeechEvent::ShowSaved),
+        Hit::Close => None,
+    }
+}
+
 /// Pixel size of the window for a layout at scale `u` (box plus the pointer on one side).
 pub fn window_px(l: &BoxLayout, u: f32) -> (i32, i32) {
     (((l.w + POINTER) * u).ceil() as i32, (l.h * u).ceil() as i32)
@@ -923,8 +932,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let (x, y) = client(lp);
                 let id = sh.live.lock().unwrap().as_ref().and_then(|l| l.3);
                 match hit_at(x, y) {
-                    Some(Hit::Allow) if matches!(*sh.content.lock().unwrap(), Some(Content::Saved(_))) => sh.events.lock().unwrap().push(SpeechEvent::OpenSaved),
-                    Some(Hit::Deny) if matches!(*sh.content.lock().unwrap(), Some(Content::Saved(_))) => sh.events.lock().unwrap().push(SpeechEvent::ShowSaved),
+                    Some(h @ (Hit::Allow | Hit::Deny)) if matches!(*sh.content.lock().unwrap(), Some(Content::Saved(_))) => sh.events.lock().unwrap().extend(saved_event(h)),
                     Some(Hit::Close) => sh.events.lock().unwrap().push(SpeechEvent::Close),
                     Some(Hit::Allow) => {
                         if let Some(i) = id {
@@ -1227,6 +1235,8 @@ mod saved_card_tests {
         assert!(l.runs.iter().any(|r| r.text.ends_with(".png")));
         let (open, label) = l.allow.clone().unwrap();
         assert_eq!((label.as_str(), l.deny_label), ("Open", "Show in folder"));
+        assert!(matches!(saved_event(Hit::Allow), Some(SpeechEvent::OpenSaved)));
+        assert!(matches!(saved_event(Hit::Deny), Some(SpeechEvent::ShowSaved)));
         let (pr, _) = l.preview.clone().unwrap();
         assert!(pr.1 + pr.3 <= open.1 && open.1 + open.3 <= l.h && pr.0 + pr.2 <= l.w);
     }
