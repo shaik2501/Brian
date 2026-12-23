@@ -96,6 +96,8 @@ pub enum Action {
     Files { args: Value },
     /// exact text from a screen region (0-1000 coordinates); the whole screen when no region is given
     OpenItem { path: String, settings: String },
+    /// save a picture of an element, window, screen or region (see snapshot.rs)
+    SaveScreenshot { args: Value },
     ReadText { x1: Option<i64>, y1: Option<i64>, x2: Option<i64>, y2: Option<i64> },
     PageRead,
     PageClick { role: String, name: String },
@@ -133,6 +135,7 @@ impl Action {
             Action::PageRead => "read the web page".to_string(),
             Action::PageClick { name, .. } => format!("click \"{name}\" on the page"),
             Action::PageWait { text, .. } => format!("wait for \"{text}\" on the page"),
+            Action::SaveScreenshot { args } => format!("save_screenshot {}", args["what"].as_str().unwrap_or("screen")),
             Action::OpenItem { path, settings } => format!("open {}", if settings.is_empty() { path.as_str() } else { settings.as_str() }),
             Action::Files { args } => format!("files {} {}", args["op"].as_str().unwrap_or(""), args["dest"].as_str().or(args["folder"].as_str()).or(args["path"].as_str()).unwrap_or("")),
         }
@@ -194,6 +197,7 @@ pub fn parse_call(name: &str, a: &Value) -> Result<Action, String> {
         },
         "ask_user" => Action::AskUser { question: s(&a["question"]), choices: a["choices"].as_array().map(|v| v.iter().map(s).filter(|c| !c.trim().is_empty()).take(12).collect()).unwrap_or_default() },
         "files" => Action::Files { args: a.clone() },
+        "save_screenshot" => Action::SaveScreenshot { args: a.clone() },
         "open_item" => Action::OpenItem { path: s(&a["path"]), settings: s(&a["settings"]) },
         "page_read" => Action::PageRead,
         "page_click" => Action::PageClick { role: s(&a["role"]), name: s(&a["name"]) },
@@ -312,6 +316,8 @@ pub fn base_declarations() -> Value {
          "parameters": xy(vec![("text", p("STRING", "text to type")), ("replace", p("BOOLEAN", "true: replace the whole content of the focused text field (instant); default false appends by typing")), ("submit", p("BOOLEAN", "true: press Enter in the same field right after typing (search boxes: one step, no click on a search button)"))], vec!["text"])},
         {"name": "press_keys", "description": "Press a key or shortcut, e.g. \"enter\", \"ctrl+l\", \"win\", \"alt+tab\", \"ctrl+shift+t\", \"f5\".",
          "parameters": xy(vec![("keys", p("STRING", "keys joined by +"))], vec!["keys"])},
+        {"name": "save_screenshot", "description": "Save a screenshot for the user: Brian takes it itself, saves a PNG in the Screenshots folder, checks it and shows it. Use it for every screenshot request; never the Windows snipping keys, the Snipping Tool or a drag. After it succeeds, call done.",
+         "parameters": xy(vec![("what", p("STRING", "element (a picture or thing on the page), window, screen or region")), ("id", p("INTEGER", "element number from the Elements list")), ("name", p("STRING", "what the picture or element is called, e.g. ship")), ("x1", x()), ("y1", y()), ("x2", x()), ("y2", y()), ("folder", p("STRING", "only a folder the user named")), ("copy", p("BOOLEAN", "true only if the user asked to copy it"))], vec!["what"])},
         {"name": "switch_monitor", "description": "Look at another monitor (1-based index as listed in the Screen line) when the app you need is on a different monitor.",
          "parameters": xy(vec![("index", p("INTEGER", "monitor number, 1-based"))], vec!["index"])},
         {"name": "click_element", "description": "Click an element from the numbered Elements list of the current step (preferred over coordinates when the target is listed). Ids are only valid for the current step.",

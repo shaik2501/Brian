@@ -128,6 +128,45 @@ pub fn capture(sel: Sel, max_width: u32, quality: u8) -> Result<(Frame, u128)> {
     ))
 }
 
+/// The pixels of `r` out of a grab whose top left is at `origin` (screens left of or above the primary are negative).
+fn crop_rgba(origin: (i32, i32), w: u32, h: u32, rgba: &[u8], r: (i32, i32, i32, i32)) -> Option<RgbaImage> {
+    let (l, t) = ((r.0 - origin.0).clamp(0, w as i32) as usize, (r.1 - origin.1).clamp(0, h as i32) as usize);
+    let (rr, b) = ((r.2 - origin.0).clamp(0, w as i32) as usize, (r.3 - origin.1).clamp(0, h as i32) as usize);
+    if rr <= l || b <= t {
+        return None;
+    }
+    let mut out = Vec::with_capacity((rr - l) * (b - t) * 4);
+    for y in t..b {
+        out.extend_from_slice(&rgba[(y * w as usize + l) * 4..(y * w as usize + rr) * 4]);
+    }
+    RgbaImage::from_raw((rr - l) as u32, (b - t) as u32, out)
+}
+
+/// A full-resolution picture of a rectangle of the desktop (left, top, right, bottom in physical pixels).
+pub fn region(r: (i32, i32, i32, i32)) -> Result<RgbaImage> {
+    let mons = monitors()?;
+    // one screen is grabbed when the rectangle lies on it, else the whole desktop
+    let sel = mons.iter().position(|m| r.0 >= m.x && r.1 >= m.y && r.2 <= m.x + m.w as i32 && r.3 <= m.y + m.h as i32).map_or(Sel::All, Sel::Index);
+    let g = grab(sel)?;
+    crop_rgba((g.x, g.y), g.w, g.h, &g.rgba, r).ok_or_else(|| anyhow!("that area is not on a screen"))
+}
+
+#[cfg(test)]
+mod region_tests {
+    use super::*;
+
+    #[test]
+    fn a_region_of_a_screen_with_negative_coordinates() {
+        let (w, h) = (8u32, 4u32);
+        let rgba: Vec<u8> = (0..w * h).flat_map(|i| [(i % w) as u8, (i / w) as u8, 0, 255]).collect();
+        let img = crop_rgba((-8, -4), w, h, &rgba, (-6, -3, -3, -1)).unwrap();
+        assert_eq!(img.dimensions(), (3, 2));
+        assert_eq!(img.get_pixel(0, 0).0, [2, 1, 0, 255]);
+        assert_eq!(img.get_pixel(2, 1).0, [4, 2, 0, 255]);
+        assert!(crop_rgba((-8, -4), w, h, &rgba, (10, 10, 20, 20)).is_none());
+    }
+}
+
 pub const THUMB_W: usize = 64;
 pub const THUMB_H: usize = 36;
 

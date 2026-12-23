@@ -66,12 +66,17 @@ pub struct PermContent {
 pub enum Content {
     Text { kind: BoxKind, text: String },
     Perm(PermContent),
+    /// "Screenshot saved", with a small preview and two buttons
+    Saved(crate::snapshot::Saved),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SpeechEvent {
     Allow(u64),
     Deny(u64),
+    /// the buttons of the screenshot card
+    OpenSaved,
+    ShowSaved,
     Close,
 }
 
@@ -158,6 +163,9 @@ pub struct BoxLayout {
     pub allow: Option<(R4, String)>,
     pub deny: Option<R4>,
     pub perm: bool,
+    pub deny_label: &'static str,
+    /// a small picture and where it goes
+    pub preview: Option<(R4, std::sync::Arc<crate::snapshot::Preview>)>,
     /// The permission text did not fit even at the largest allowed height and had to be ellipsized.
     pub cut: bool,
 }
@@ -249,7 +257,7 @@ pub fn layout_text(m: &dyn Measure, kind: BoxKind, text: &str) -> BoxLayout {
         .enumerate()
         .map(|(i, l)| Run { text: l, x: PAD, y: PAD - 2.0 + i as f32 * LINE_H, size: TEXT_SIZE, color: col })
         .collect();
-    BoxLayout { w, h, runs, close: (w - 22.0, 6.0, 16.0, 16.0), allow: None, deny: None, perm: false, cut: false }
+    BoxLayout { w, h, runs, close: (w - 22.0, 6.0, 16.0, 16.0), allow: None, deny: None, perm: false, deny_label: "Deny", preview: None, cut: false }
 }
 
 /// Layout for a permission card. It grows to hold the whole question (recipient, amount, site) up to
@@ -317,7 +325,34 @@ pub fn layout_perm(m: &dyn Measure, p: &PermContent, max_h: f32) -> BoxLayout {
         allow: Some(((PAD, y, bw, BTN_H), label.to_string())),
         deny: Some((PAD + bw + 8.0, y, bw, BTN_H)),
         perm: true,
+        deny_label: "Deny",
+        preview: None,
         cut,
+    }
+}
+
+/// The screenshot card: title, preview, file name, "Open" and "Show in folder".
+pub fn layout_saved(m: &dyn Measure, s: &crate::snapshot::Saved) -> BoxLayout {
+    let area = MAX_W - 2.0 * PAD;
+    let (pw, ph) = (s.preview.w as f32, s.preview.h as f32);
+    let mut runs = vec![Run { text: "Screenshot saved".into(), x: PAD, y: PAD - 1.0, size: TEXT_SIZE, color: rgb(pal::TEXT) }];
+    let top = PAD + LINE_H + 4.0;
+    let mut y = top + ph + 6.0;
+    let name = if m.width(&s.name, SMALL_SIZE) > area { ellipsize(m, &s.name, SMALL_SIZE, area) } else { s.name.clone() };
+    runs.push(Run { text: name, x: PAD, y, size: SMALL_SIZE, color: rgb(pal::MUTED) });
+    y += SMALL_LINE_H + 8.0;
+    let bw = (area - 8.0) / 2.0;
+    BoxLayout {
+        w: MAX_W,
+        h: y + BTN_H + PAD,
+        runs,
+        close: (MAX_W - 22.0, 6.0, 16.0, 16.0),
+        allow: Some(((PAD, y, bw, BTN_H), "Open".to_string())),
+        deny: Some((PAD + bw + 8.0, y, bw, BTN_H)),
+        deny_label: "Show in folder",
+        preview: Some(((PAD, top, pw, ph), s.preview.clone())),
+        perm: false,
+        cut: false,
     }
 }
 
@@ -325,6 +360,7 @@ pub fn layout(m: &dyn Measure, c: &Content, max_h: f32) -> BoxLayout {
     match c {
         Content::Text { kind, text } => layout_text(m, *kind, text),
         Content::Perm(p) => layout_perm(m, p, max_h),
+        Content::Saved(s) => layout_saved(m, s),
     }
 }
 
@@ -472,6 +508,17 @@ pub fn render_box(font: &ab_glyph::FontVec, l: &BoxLayout, u: f32, side: Side, t
     for r in &l.runs {
         blend_glyph_run(&mut pm, font, &r.text, x0 + r.x * u, r.y * u, r.size * u, r.color, 1.0);
     }
+    if let Some(((px, py, pw, ph), img)) = &l.preview {
+        if let Some(mut small) = Pixmap::new(img.w.max(1), img.h.max(1)) {
+            // the preview is opaque, so RGBA is already premultiplied
+            for (d, s) in small.data_mut().chunks_exact_mut(4).zip(img.rgba.chunks_exact(4)) {
+                d.copy_from_slice(&[s[0], s[1], s[2], 255]);
+            }
+            let tf = Transform::from_translate(x0 + px * u, py * u).pre_concat(Transform::from_scale(pw * u / img.w.max(1) as f32, ph * u / img.h.max(1) as f32));
+            pm.draw_pixmap(0, 0, small.as_ref(), &PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() }, tf, None);
+            pm.stroke_path(&rounded_rect(x0 + px * u, py * u, pw * u, ph * u, 2.0 * u), &paint(rgb(pal::BORDER), 1.0), &Stroke { width: u, ..Default::default() }, Transform::identity(), None);
+        }
+    }
     // close button: a small x
     {
         let (cx, cy, cw, ch) = l.close;
@@ -506,7 +553,7 @@ pub fn render_box(font: &ab_glyph::FontVec, l: &BoxLayout, u: f32, side: Side, t
         button(&mut pm, *r, label, true, hover == Some(Hit::Allow));
     }
     if let Some(r) = l.deny {
-        button(&mut pm, r, "Deny", false, hover == Some(Hit::Deny));
+        button(&mut pm, r, l.deny_label, false, hover == Some(Hit::Deny));
     }
     pm
 }
@@ -876,6 +923,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let (x, y) = client(lp);
                 let id = sh.live.lock().unwrap().as_ref().and_then(|l| l.3);
                 match hit_at(x, y) {
+                    Some(Hit::Allow) if matches!(*sh.content.lock().unwrap(), Some(Content::Saved(_))) => sh.events.lock().unwrap().push(SpeechEvent::OpenSaved),
+                    Some(Hit::Deny) if matches!(*sh.content.lock().unwrap(), Some(Content::Saved(_))) => sh.events.lock().unwrap().push(SpeechEvent::ShowSaved),
                     Some(Hit::Close) => sh.events.lock().unwrap().push(SpeechEvent::Close),
                     Some(Hit::Allow) => {
                         if let Some(i) = id {
@@ -1155,5 +1204,30 @@ mod tests {
         assert_eq!(hit(d.0 + 5.0, d.1 + 5.0), Some(Hit::Deny));
         assert_eq!(hit(l.close.0 + 8.0, l.close.1 + 8.0), Some(Hit::Close));
         assert_eq!(hit(30.0, 30.0), None);
+    }
+}
+
+#[cfg(test)]
+mod saved_card_tests {
+    use super::*;
+
+    struct Mono;
+    impl Measure for Mono {
+        fn width(&self, s: &str, size: f32) -> f32 {
+            s.chars().count() as f32 * size * 0.5
+        }
+    }
+
+    #[test]
+    fn the_screenshot_card_holds_the_preview_the_name_and_two_buttons() {
+        let preview = std::sync::Arc::new(crate::snapshot::Preview { w: 260, h: 140, rgba: vec![200; 260 * 140 * 4] });
+        let s = crate::snapshot::Saved { path: "x.png".into(), name: "Brian 2026-12-23 14-05-12.png".into(), w: 1000, h: 500, preview };
+        let l = layout(&Mono, &Content::Saved(s), 600.0);
+        assert_eq!(l.runs[0].text, "Screenshot saved");
+        assert!(l.runs.iter().any(|r| r.text.ends_with(".png")));
+        let (open, label) = l.allow.clone().unwrap();
+        assert_eq!((label.as_str(), l.deny_label), ("Open", "Show in folder"));
+        let (pr, _) = l.preview.clone().unwrap();
+        assert!(pr.1 + pr.3 <= open.1 && open.1 + open.3 <= l.h && pr.0 + pr.2 <= l.w);
     }
 }

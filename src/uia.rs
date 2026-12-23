@@ -542,6 +542,35 @@ pub fn collect_in(hwnd: HWND, mon: (i32, i32, u32, u32), max: usize, budget: std
     }
 }
 
+/// The pictures of a window, also ones scrolled out of view. Empty when the window does not answer within 2 s.
+pub fn images(hwnd: HWND) -> Vec<Elem> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let h = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let run = || -> Result<Vec<Elem>> {
+            let a = auto()?;
+            let mut out = Vec::new();
+            unsafe {
+                let root = a.ElementFromHandle(HWND(h as *mut _))?;
+                let cond = a.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(50006))?;
+                let arr = root.FindAll(TreeScope_Descendants, &cond)?;
+                for i in 0..arr.Length()?.min(200) {
+                    let e = arr.GetElement(i)?;
+                    let r = e.CurrentBoundingRectangle()?;
+                    if r.right - r.left < 32 || r.bottom - r.top < 32 {
+                        continue;
+                    }
+                    let (cx, cy) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+                    out.push(Elem { id: out.len() + 1, ctype: "Image", name: name_of(&e), cx, cy, rect: (r.left, r.top, r.right, r.bottom), el: e, dialog: false, synthetic: false });
+                }
+            }
+            Ok(out)
+        };
+        let _ = tx.send(SendBox(run().unwrap_or_default()));
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(2)).map(|b| b.0).unwrap_or_default()
+}
+
 /// The options of the dropdown Brian opened last, read while it was open.
 struct DropDown {
     name: String,

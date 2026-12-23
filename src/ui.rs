@@ -545,6 +545,14 @@ impl BrianApp {
         self.item = Some(BoxItem { content: Content::Text { kind, text: text.to_string() }, life });
     }
 
+    /// A screenshot saved by the job that just ended: its card takes the text's place.
+    fn show_saved_card(&mut self) {
+        if let Some(s) = crate::snapshot::take_card().filter(|_| self.confirm.is_none()) {
+            let life = Some(Life::new(200, false));
+            self.item = Some(BoxItem { content: Content::Saved(s), life });
+        }
+    }
+
     // ---- talking ----
 
     /// The talk key went down (or the bubble was double-clicked). Idle: record a command. A permission
@@ -1032,6 +1040,8 @@ impl BrianApp {
             match ev {
                 SpeechEvent::Allow(id) => self.answer_permission(id, true, false),
                 SpeechEvent::Deny(id) => self.answer_permission(id, false, false),
+                SpeechEvent::OpenSaved => crate::snapshot::open_last(false),
+                SpeechEvent::ShowSaved => crate::snapshot::open_last(true),
                 SpeechEvent::Close => match close_outcome(self.confirm.as_ref().map(|c| c.0)) {
                     CloseOutcome::Deny(id) => {
                         self.log_now(Kind::Info, "Denied: the question was closed without an answer".into());
@@ -1639,6 +1649,7 @@ impl BrianApp {
                     let denied = self.denied && (low.contains("denied") || low.contains("declin") || low.contains("didn't") || low.contains("did not"));
                     let line = crate::answer::finishing_line(&summary, steps, stopped, denied);
                     self.say(if summary.trim_end().ends_with('?') { LineKind::Question } else { LineKind::Done }, &line);
+                    self.show_saved_card();
                 }
                 AgentEvent::Notice(t) => {
                     self.show_text(BoxKind::Progress, &t);
@@ -2534,6 +2545,7 @@ pub fn bubble_demo() -> anyhow::Result<()> {
                             println!("  Deny clicked (question {id})");
                             next = true;
                         }
+                        SpeechEvent::OpenSaved | SpeechEvent::ShowSaved => {}
                         SpeechEvent::Close => {
                             println!("  close clicked");
                             speech.set(None);

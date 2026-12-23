@@ -560,6 +560,7 @@ impl AgentHandle {
 const SYSTEM: &str = "You are Brian, an agent controlling a real Windows PC through tools. You see a screenshot of the primary monitor each step, plus a 'Foreground:' line with the active window title and exe. \
 ALWAYS act by calling functions; never just describe or promise an action in text. \
 Coordinates are integers x,y in 0-1000 normalized to the screenshot (0,0 = top-left, 1000,1000 = bottom-right). Use precise coordinates read from the screenshot; never guess the position of things you cannot see. \
+SCREENSHOTS: for any screenshot request (the screen, a window, a photo or part of a page) call save_screenshot, then done. Never use the Windows snipping keys (win+shift+s, print screen), the Snipping Tool or a drag for it. \
 OPENING THINGS: prefer open_url(url) for websites, launch_app(name) for programs and focus_window(title_contains) for windows that are already open, over the Win key and typing. After open_url or launch_app, do nothing else in that reply: wait to see the result in the next screenshot. \
 MONITORS: the screenshot shows ONE monitor (see the Screen line); it normally follows the foreground window. Brian may work on any screen: an app that is already open is used where it is, and a newly opened app goes to a screen with room. If the window or app you need is on another monitor, call switch_monitor(index) and look at the next screenshot. Never cover or move the window the user is using, never cover a full-screen video or app, and never take the keyboard focus: if a step cannot be done without that, say so and ask. \
 SEARCHING: to type a query and search, call type_text once with submit=true (no separate click on a search button). For a search on a known site, do not open its home page first: open its search URL directly with open_url (e.g. https://www.youtube.com/results?search_query=lofi+hip+hop+music or https://www.google.com/search?q=...) instead of clicking through the site: one step instead of five. On YouTube results, click the video THUMBNAIL (the most reliable way to open a video). Never click ads or results marked Sponsored/Ad unless asked; pick the first organic result. Do not use wait unless a page is visibly loading. \
@@ -1974,6 +1975,115 @@ fn landing_hwnd(tgt: &TargetCtx) -> isize {
     if tgt.hwnd != 0 { tgt.hwnd } else { perms::landing(None).map(|l| l.hwnd).unwrap_or(0) }
 }
 
+/// The window's visible rectangle, without the invisible resize borders.
+fn visible_rect(hwnd: isize) -> (i32, i32, i32, i32) {
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+    let mut r = windows::Win32::Foundation::RECT::default();
+    let ok = unsafe { DwmGetWindowAttribute(windows::Win32::Foundation::HWND(hwnd as *mut _), DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut _ as *mut _, std::mem::size_of_val(&r) as u32) }.is_ok();
+    if ok { (r.left, r.top, r.right, r.bottom) } else { winlist::rect_of(hwnd) }
+}
+
+/// Is another app's window on top of any of five points of `r`? (Brian's own windows are left out of captures.)
+fn covered_by_other(hwnd: isize, r: (i32, i32, i32, i32)) -> Option<String> {
+    let (w, h) = (r.2 - r.0, r.3 - r.1);
+    [(2, 2), (8, 8), (2, 8), (8, 2), (5, 5)].iter().find_map(|(i, j)| {
+        let top = apps::root_at_point(r.0 + w * i / 10, r.1 + h * j / 10);
+        let exe = apps::exe_of(windows::Win32::Foundation::HWND(top as *mut _));
+        (top != 0 && top != hwnd && !exe.eq_ignore_ascii_case("brian.exe")).then_some(exe)
+    })
+}
+
+/// Take, save and check the screenshot the model asked for. Ok: the file, and a remark ("only part of it fits").
+fn take_screenshot(args: &Value, dir: &std::path::Path, frame: &screen::Frame, elems: &[uia::Elem], tgt: &TargetCtx) -> anyhow::Result<(crate::snapshot::Saved, String)> {
+    use crate::snapshot;
+    let screens: Vec<snapshot::Rect> = screen::monitors()?.iter().map(|m| (m.x, m.y, m.x + m.w as i32, m.y + m.h as i32)).filter(|r| crate::screenlock::allows_point((r.0 + r.2) / 2, (r.1 + r.3) / 2)).collect();
+    let hwnd = if tgt.hwnd != 0 { tgt.hwnd } else { winlist::root(apps::effective_fg().0 as isize) };
+    let hw = windows::Win32::Foundation::HWND(hwnd as *mut _);
+    let shot = (frame.screen_x, frame.screen_y, frame.screen_w, frame.screen_h);
+    let what = args["what"].as_str().unwrap_or("screen").to_lowercase();
+    let n = |k: &str| args[k].as_i64().or_else(|| args[k].as_f64().map(|f| f.round() as i64));
+    let boxed = match (n("x1"), n("y1"), n("x2"), n("y2")) {
+        (Some(a), Some(b), Some(c), Some(d)) => Some(snapshot::box_px([a, b, c, d], shot)),
+        _ => None,
+    };
+    let (want, own_window) = match what.as_str() {
+        "screen" => ((shot.0, shot.1, shot.0 + shot.2 as i32, shot.1 + shot.3 as i32), false),
+        "window" => (visible_rect(hwnd), true),
+        "region" | "element" => {
+            let listed = n("id").and_then(|id| elems.iter().find(|e| e.id as i64 == id));
+            if let (None, Some(b)) = (listed, boxed) {
+                let images: Vec<snapshot::Rect> = uia::images(hw).iter().map(|e| e.rect).collect();
+                (snapshot::snap(b, &images), false)
+            } else {
+                let mut found = Vec::new();
+                let el = match listed {
+                    Some(e) => &e.el,
+                    None => {
+                        found = uia::images(hw);
+                        let mut items: Vec<(String, snapshot::Rect, bool)> = found.iter().map(|e| (e.name.clone(), e.rect, true)).collect();
+                        items.extend(elems.iter().map(|e| (e.name.clone(), e.rect, false)));
+                        let i = snapshot::pick_named(args["name"].as_str().unwrap_or(""), &items).ok_or_else(|| anyhow::anyhow!("nothing on the page is called that: give the element id or a box"))?;
+                        if i < found.len() { &found[i].el } else { &elems[i - found.len()].el }
+                    }
+                };
+                let mut r = uia::element_rect(el).ok_or_else(|| anyhow::anyhow!("that element is gone"))?;
+                let view = visible_rect(hwnd);
+                if snapshot::intersect(r, view) != r && uia::scroll_into_view(el) {
+                    std::thread::sleep(Duration::from_millis(250));
+                    r = uia::element_rect(el).unwrap_or(r);
+                }
+                drop(found);
+                (r, true)
+            }
+        }
+        other => anyhow::bail!("unknown kind of screenshot '{other}': use element, window, screen or region"),
+    };
+    // what is visible: the part on a screen, and for something in a window the part inside that window
+    let inside = if own_window { snapshot::intersect(want, visible_rect(hwnd)) } else { want };
+    let (rect, cut) = snapshot::on_screen(inside, &screens).ok_or_else(|| anyhow::anyhow!("it is not visible on the screen: scroll to it first"))?;
+    if own_window {
+        if covered_by_other(hwnd, rect).is_some() {
+            winlist::raise(hwnd);
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        if let Some(app) = covered_by_other(hwnd, rect) {
+            anyhow::bail!("another window ({app}) lies on top of it, and Brian did not take the focus to move it");
+        }
+    }
+    let img = screen::region(rect)?;
+    let saved = snapshot::save_checked(dir, &snapshot::now_stamp(), &img)?;
+    let mut note = String::new();
+    if cut || inside != want {
+        note.push_str("; only the part that fits on the screen was taken");
+    }
+    if args["copy"].as_bool().unwrap_or(false) {
+        match snapshot::copy_to_clipboard(&img) {
+            Ok(()) => note.push_str("; also copied to the clipboard"),
+            Err(e) => note.push_str(&format!("; it was not copied: {e}")),
+        }
+    }
+    Ok((saved, note))
+}
+
+/// "Take a screenshot" with nothing else: the screen under the user's cursor, at once.
+fn screen_under_cursor(dir: &std::path::Path) -> anyhow::Result<crate::snapshot::Saved> {
+    let mut p = windows::Win32::Foundation::POINT::default();
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut p) }?;
+    let mons = screen::monitors()?;
+    let m = &mons[screen::monitor_at(&mons, p.x, p.y).unwrap_or_else(|| screen::primary_index(&mons))];
+    let img = screen::region((m.x, m.y, m.x + m.w as i32, m.y + m.h as i32))?;
+    crate::snapshot::save_checked(dir, &crate::snapshot::now_stamp(), &img)
+}
+
+/// What an action makes is not on the screen (a file, the clipboard), so an unchanged screen says nothing.
+fn result_is_off_screen(a: &Action) -> bool {
+    match a {
+        Action::SaveScreenshot { .. } => true,
+        Action::PressKeys { keys } => matches!(keys.to_lowercase().replace(' ', "").as_str(), "ctrl+c" | "ctrl+x" | "ctrl+insert"),
+        _ => false,
+    }
+}
+
 /// Set by a click that selected a text field; any other screen action clears it.
 static FIELD_FRESH: AtomicBool = AtomicBool::new(false);
 
@@ -2926,6 +3036,19 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
         }
         sh.memory.begin_job();
     }
+    if crate::snapshot::plain_request(&user_cmd) {
+        sh.mem_skip.store(true, Ordering::SeqCst);
+        let summary = match crate::snapshot::default_dir().and_then(|d| screen_under_cursor(&d)) {
+            Ok(saved) => {
+                crate::snapshot::announce(&saved);
+                em.send(AgentEvent::Action { step: 1, desc: format!("{}{}", plain::PLAIN_MARK, saved.line()), ok: true, ms: t0.elapsed().as_millis() });
+                saved.line()
+            }
+            Err(e) => format!("The screenshot was not saved: {e}."),
+        };
+        em.send(AgentEvent::Done { summary, steps: 1, total_ms: t0.elapsed().as_millis() });
+        return Ok(());
+    }
     // the answer to the question the last job ended on carries that job on
     let mut cmd = cmd;
     let mut continued = false;
@@ -3730,6 +3853,40 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                         responses.push(fr(name, &text, None));
                         if !ok {
                             step_problem = true;
+                        }
+                        continue;
+                    }
+                    Action::PressKeys { keys: what } | Action::LaunchApp { name: what } if crate::snapshot::is_snipping(what) && !sess.user_text.to_lowercase().contains("snipping") => {
+                        responses.push(fr(name, crate::snapshot::SNIPPING_REFUSAL, None));
+                        continue;
+                    }
+                    Action::SaveScreenshot { args: shot } => {
+                        let started = Instant::now();
+                        let folder = shot["folder"].as_str().unwrap_or("").trim().to_string();
+                        let dir = if folder.is_empty() {
+                            crate::snapshot::default_dir()
+                        } else {
+                            crate::files::Roots::system(&s.file_roots).check(&folder).map_err(|e| anyhow::anyhow!(e))
+                        };
+                        if let Ok(d) = &dir {
+                            if !folder.is_empty() && !rule_gate(sh, em, &[crate::rules::Act::Files { paths: vec![d.clone()] }], "save a screenshot", step, steps, t0) {
+                                return Ok(());
+                            }
+                        }
+                        match dir.and_then(|d| take_screenshot(shot, &d, &frame, &elems, &tgt)) {
+                            Ok((saved, note)) => {
+                                crate::snapshot::announce(&saved);
+                                em.send(AgentEvent::Action { step, desc: format!("{}{}{note}", plain::PLAIN_MARK, saved.line()), ok: true, ms: started.elapsed().as_millis() });
+                                step_changed = true;
+                                step_actions += 1;
+                                total_actions += 1;
+                                responses.push(fr(name, &format!("{}{note}. The file was opened again and checked. Nothing changes on the screen: call done now.", saved.line()), None));
+                            }
+                            Err(e) => {
+                                em.send(AgentEvent::Action { step, desc: format!("{}The screenshot was not saved: {e}", plain::PLAIN_MARK), ok: false, ms: started.elapsed().as_millis() });
+                                step_problem = true;
+                                responses.push(fr(name, &format!("not saved: {e}. Tell the user plainly if you cannot fix it"), None));
+                            }
                         }
                         continue;
                     }
@@ -4584,7 +4741,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                     hist.push(k);
                 }
                 // a page or app that was just opened may show later, or on a screen the picture does not cover
-                if ok && (changed || matches!(action, Action::OpenUrl { .. } | Action::LaunchApp { .. })) {
+                if ok && (changed || result_is_off_screen(&action) || matches!(action, Action::OpenUrl { .. } | Action::LaunchApp { .. })) {
                     step_changed = true;
                 }
                 // UIA reported the control's new state (toggle, selection): that is an effect, whatever the picture shows
@@ -5624,5 +5781,24 @@ mod fewer_steps_tests {
         assert_eq!(a.describe(), "type \"lofi\" and press Enter");
         let b = tools::parse_call("type_text", &json!({"text": "lofi"})).unwrap();
         assert!(!keyflow::is_enter_like(&b));
+    }
+}
+
+#[cfg(test)]
+mod screenshot_tests {
+    use super::*;
+
+    #[test]
+    fn a_saved_file_is_not_no_change() {
+        let call = |n: &str, a: Value| tools::parse_call(n, &a).unwrap();
+        assert!(result_is_off_screen(&call("save_screenshot", json!({"what": "screen"}))));
+        assert!(result_is_off_screen(&call("press_keys", json!({"keys": "Ctrl+C"}))));
+        assert!(!result_is_off_screen(&call("press_keys", json!({"keys": "enter"}))));
+    }
+
+    #[test]
+    fn the_prompt_and_the_tool_say_never_to_snip() {
+        assert!(SYSTEM.contains("call save_screenshot") && SYSTEM.contains("Never use the Windows snipping keys"));
+        assert!(tools::parse_call("save_screenshot", &json!({"what": "element", "name": "ship"})).is_ok());
     }
 }

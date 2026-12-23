@@ -49,6 +49,7 @@ mod target;
 mod tray;
 mod winlist;
 mod playing;
+mod snapshot;
 mod statecheck;
 mod choice;
 mod clickguard;
