@@ -271,3 +271,18 @@ fn tracks() {
         }
     }
 }
+
+/// While the talk key records, the listening thread clears what it has and feeds nothing: the words cannot arrive twice.
+#[test]
+fn the_talk_key_never_makes_a_second_command() {
+    let mut s = Segmenter::new(500);
+    assert!(run(&mut s, &[(10, 0.9)]).is_empty());
+    assert!(s.in_speech());
+    s.clear(); // the key goes down
+    assert!(!s.in_speech());
+    assert!(run(&mut s, &[(60, 0.0)]).is_empty(), "nothing of the half-heard sentence comes out");
+    let thread = include_str!("listen.rs");
+    let at = thread.find("if muted.load(").unwrap();
+    assert!(thread[at..at + 120].contains("seg.clear()") && thread[at..at + 160].contains("continue"));
+    assert!(include_str!("ui_listen.rs").contains("self.listen_muted.store(self.recorder.is_some() || self.key_talk || self.tap.pending()"));
+}
