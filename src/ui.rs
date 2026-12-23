@@ -788,7 +788,8 @@ impl BrianApp {
         let waiting = self.confirm.is_some();
         if waiting != self.card_hint {
             self.card_hint = waiting;
-            let words: &[&str] = if waiting { &["allow", "deny", "allow once", "yes", "no"] } else { &[] };
+            // this exact text makes Whisper hear a bare "allow", and still hear "hello" as hello
+            let words: &[&str] = if waiting { &["Say allow or deny. Allow", "allow it", "allow once", "deny", "yes", "no."] } else { &[] };
             crate::stt::set_hint(words.iter().map(|w| w.to_string()).collect());
         }
     }
@@ -843,7 +844,7 @@ impl BrianApp {
             VoiceAnswer::Deny => self.answer_permission(id, false, true),
             VoiceAnswer::Retry => {
                 self.log_now(Kind::Ignored, format!("Heard, not acted on: {text}"));
-                self.perm_note = Some(format!("I heard \"{}\". Say allow or deny.", text.trim()));
+                self.perm_note = Some(format!("I heard \"{}\". Say \"yes, allow it\" or \"deny\".", text.trim()));
                 self.agent.control(Control::Rearm);
             }
         }
@@ -2027,7 +2028,7 @@ pub fn busy_hint(stop_key: &str) -> String {
 
 /// "Hold F9 and say allow or deny", with the real key.
 pub fn perm_hint(key: &str) -> String {
-    format!("Hold {key} and say allow or deny")
+    format!("Hold {key} and say yes, allow it or deny")
 }
 
 fn retry_line(_key: &str) -> String {
@@ -2563,8 +2564,8 @@ mod answer_tests {
 
     #[test]
     fn hints_follow_the_chosen_key() {
-        assert_eq!(perm_hint("F9"), "Hold F9 and say allow or deny");
-        assert_eq!(perm_hint("Ctrl+Shift+F8"), "Hold Ctrl+Shift+F8 and say allow or deny");
+        assert_eq!(perm_hint("F9"), "Hold F9 and say yes, allow it or deny");
+        assert_eq!(perm_hint("Ctrl+Shift+F8"), "Hold Ctrl+Shift+F8 and say yes, allow it or deny");
         assert_eq!(view::talk_prompt("Numpad 5"), "Hold Numpad 5 and speak");
         assert_eq!(retry_line("F9"), "I didn't catch that. Allow or deny?");
     }

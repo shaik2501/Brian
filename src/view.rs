@@ -1673,7 +1673,7 @@ fn talk_line(ui: &mut Ui, v: &MainView) {
                 if v.recording {
                     ui.label(RichText::new("Listening. Release to send").size(16.0).strong());
                 } else if v.waiting_answer {
-                    ui.label(RichText::new(format!("Hold {} and say allow or deny", v.ptt)).size(16.0).strong());
+                    ui.label(RichText::new(format!("Hold {} and say yes, allow it or deny", v.ptt)).size(16.0).strong());
                 } else {
                     ui.label(RichText::new(talk_prompt(v.ptt)).size(16.0).strong());
                 }
