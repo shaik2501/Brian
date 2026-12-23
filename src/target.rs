@@ -1681,6 +1681,52 @@ pub fn find_launched(before: &Scene, after: &Scene, user: Option<isize>, fg_now:
     None
 }
 
+/// How long a window that was asked for may take to appear.
+pub const APPEAR_MS: u128 = 4000;
+
+/// After a launch, open or focus: which window to go on in. When a new window was asked for, only one that was not
+/// there before. A window that was already open is taken only where the job may work.
+pub fn pick_opened(before: &Scene, after: &Scene, user: Option<isize>, fg_now: isize, hint: &str, new_only: bool, allowed: &dyn Fn(&Win) -> bool) -> Option<isize> {
+    let h = hint.trim().to_lowercase();
+    let mut only = after.clone();
+    only.wins.retain(|w| before.find(w.id).is_none() || (!new_only && allowed(w)));
+    if new_only {
+        // of the app asked for: another program's window appearing meanwhile is not it
+        let app = if h.contains("chrome") { "chrome" } else { "" };
+        only.wins.retain(|w| app.is_empty() || w.app() == app);
+    }
+    find_launched(before, &only, user, fg_now, hint)
+}
+
+/// Poll until the window is there, at most `APPEAR_MS`. `now` is milliseconds since the start.
+pub fn wait_opened(before: &Scene, user: Option<isize>, hint: &str, new_only: bool, allowed: &dyn Fn(&Win) -> bool, snap: &mut dyn FnMut() -> (Scene, isize), now: &mut dyn FnMut() -> u128, pause: &mut dyn FnMut() -> bool) -> Option<(isize, Scene)> {
+    loop {
+        let (sc, fg) = snap();
+        if let Some(id) = pick_opened(before, &sc, user, fg, hint, new_only, allowed) {
+            return Some((id, sc));
+        }
+        if now() > APPEAR_MS || !pause() {
+            return None;
+        }
+    }
+}
+
+/// The scene as the planner sees it when a named profile needs its own new window: no open Chrome window is a
+/// candidate (the user's focused one stays, as theirs).
+pub fn without_chrome(scene: &Scene) -> Scene {
+    let mut s = scene.clone();
+    s.wins.retain(|w| w.app() != "chrome" || Some(w.id) == scene.focus);
+    s
+}
+
+/// The move a window needs when the job's screen (or half of it) was decided before it appeared.
+pub fn planned_move(scene: &Scene, w: &Win, mon: usize, span: Option<(i32, i32)>) -> Option<Op> {
+    if let Some((l, r)) = span {
+        return Some(Op::MoveToRect { id: w.id, left: l, right: r, area: scene.area(mon) });
+    }
+    (scene.monitor_of(w) != Some(mon)).then(|| Op::MoveToArea { id: w.id, area: scene.area(mon), src_scale: scene.monitor_of(w).map_or(100, |c| scene.scale(c)), dst_scale: scene.scale(mon), keep_maximized: w.maximized })
+}
+
 /// The working window closed by itself (a profile picker, a splash screen): the window of the same app that took
 /// its place. It must be new since `before`, or have come to the front after it; the one in front wins.
 pub fn successor(before: &Scene, after: &Scene, app: &str, user: Option<isize>, fg_now: isize) -> Option<isize> {
@@ -2380,5 +2426,235 @@ mod agreed_cover_tests {
             let film = scene(mons, wins(), &["claude"]);
             assert!(cover_needs_question(&film, 1, &[1]), "it started playing sound");
         }
+    }
+}
+
+/// From the command to the window Brian works in, over simulated window lists with late windows.
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+    use crate::profiles::{self, Named, Profile};
+    use crate::screenlock;
+
+    const MAIN: Rect = (0, 0, 1920, 1080);
+    const SECOND: Rect = (-2560, 0, 0, 1440);
+    const USER: isize = 1;
+
+    fn win(id: isize, exe: &str, title: &str, rect: Rect, maximized: bool, z: usize) -> Win {
+        Win { id, title: title.into(), exe: format!("C:\\Apps\\{exe}.exe"), rect, brian: false, overlay: false, shell: false, minimized: false, maximized, z, last_used: 100 - z as u64 }
+    }
+    fn inside(m: Rect) -> Rect {
+        (m.0 + 100, m.1 + 80, m.0 + 1300, m.1 + 880)
+    }
+    fn apply(sc: &mut Scene, op: &Op) {
+        if let Op::Restore(id) = op {
+            let back = inside(sc.mons[0]);
+            let w = sc.wins.iter_mut().find(|w| w.id == *id).unwrap();
+            w.minimized = false;
+            w.rect = back;
+        }
+        let (id, rect) = match op {
+            Op::MoveToArea { id, area, .. } => (*id, inside(*area)),
+            Op::MoveToRect { id, left, right, area } => (*id, (*left, area.1, *right, area.3)),
+            _ => return,
+        };
+        sc.wins.iter_mut().find(|w| w.id == id).unwrap().rect = rect;
+    }
+    fn moved(op: &Op) -> Option<isize> {
+        match op {
+            Op::MoveToArea { id, .. } | Op::MoveToRect { id, .. } | Op::Restore(id) | Op::Raise(id) => Some(*id),
+            _ => None,
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Chrome {
+        Closed,
+        OnTarget,
+        Elsewhere,
+        Both,
+        Minimised,
+    }
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum UserWin {
+        Normal,
+        Maximised,
+        Full,
+    }
+
+    #[test]
+    fn every_way_of_getting_a_chrome_window_ends_on_the_right_one() {
+        let robin = |dir: &str, name: &str, c: (u8, u8, u8)| Profile { dir: dir.into(), name: name.into(), color: Some(c), photo: false };
+        let one = vec![robin("Profile 36", "robin", (0x1f, 0x20, 0x20))];
+        let several = vec![robin("Profile 20", "Robin", (0x31, 0x19, 0x16)), one[0].clone()];
+        let mut bad = Vec::new();
+        let mut cases = 0;
+        for screens in [1usize, 2] {
+            for named in ["", "on the main screen, ", "on the second screen, "] {
+                for chrome in [Chrome::Closed, Chrome::OnTarget, Chrome::Elsewhere, Chrome::Both, Chrome::Minimised] {
+                    for profile in [None, Some(&one), Some(&several)] {
+                        for user in [UserWin::Normal, UserWin::Maximised, UserWin::Full] {
+                            for delay in [Some(0u128), Some(500), Some(2000), Some(3900), None] {
+                                for wrong in [false, true] {
+                                    cases += 1;
+                                    if let Err(e) = run(screens, named, chrome, profile.map(|v| v.as_slice()), user, delay, wrong) {
+                                        bad.push(format!("{screens} screen(s), '{named}', chrome {chrome:?}, profiles {:?}, user {user:?}, after {delay:?}, wrong screen {wrong}: {e}", profile.map(|p| p.len())));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{} of {cases} failed, first:\n{}", bad.len(), bad.iter().take(12).cloned().collect::<Vec<_>>().join("\n"));
+    }
+
+    fn run(screens: usize, named: &str, chrome: Chrome, profile: Option<&[Profile]>, user: UserWin, delay: Option<u128>, wrong: bool) -> Result<(), String> {
+        let mons: Vec<Rect> = if screens == 2 { vec![MAIN, SECOND] } else { vec![MAIN] };
+        let target = if screens == 2 && named.contains("second") { 1 } else { 0 };
+        let other = if screens == 2 { 1 - target } else { 0 };
+        let user_rect = match user {
+            UserWin::Normal => (200, 100, 1400, 900),
+            UserWin::Maximised => (-8, -8, 1928, 1088),
+            UserWin::Full => MAIN,
+        };
+        let mut wins = vec![win(USER, "claude", "Claude", user_rect, user == UserWin::Maximised, 0)];
+        let old = |id, m: usize, z| win(id, "chrome", "New Tab - Google Chrome", inside(mons[m]), false, z);
+        match chrome {
+            Chrome::Closed => {}
+            Chrome::OnTarget => wins.push(old(10, target, 1)),
+            Chrome::Elsewhere => wins.push(old(11, other, 1)),
+            Chrome::Both => wins.extend([old(10, target, 1), old(11, other, 2)]),
+            Chrome::Minimised => wins.push(Win { minimized: true, rect: (-32000, -32000, -31840, -31972), ..old(12, target, 1) }),
+        }
+        let before = Scene { work: mons.clone(), scales: vec![100; mons.len()], mons: mons.clone(), cursor: (600, 500), focus: Some(USER), installed: vec![], playing: vec![], hosted: vec![], wins };
+        let cmd = format!("{named}open Chrome{}", if profile.is_some() { ", choose the gray robin profile" } else { "" });
+        let with_profile = match profile {
+            Some(all) => match profiles::named(&cmd, all) {
+                Named::One(p) if p.dir == "Profile 36" => true,
+                other => return Err(format!("wrong profile choice {other:?}")),
+            },
+            None => false,
+        };
+        let lock = screenlock::named(&cmd).and_then(|n| screenlock::resolve(n, &mons, before.monitor_at(before.cursor)));
+        let allowed = |w: &Win| lock.map_or(true, |l| screenlock::window_on(mons[l.index], w.rect));
+        let seen = if with_profile { without_chrome(&before) } else { before.clone() };
+        let mut inp = PlanIn { cmd: cmd.clone(), other_screen: true, any_screen: true, ..Default::default() };
+        let make = |inp: &PlanIn| match lock {
+            Some(l) => plan_locked(&seen, inp, l.index, l.name),
+            None => plan_target(&seen, inp),
+        };
+        let mut plan = make(&inp);
+        let mut asked = 0;
+        if plan.cover.is_some() {
+            asked += 1;
+            inp.cover_ok = true;
+            plan = make(&inp);
+        }
+        if let Some(q) = plan.ask.clone() {
+            return Err(format!("asked instead of doing it: {q}"));
+        }
+        if with_profile {
+            plan.chosen = None;
+            plan.ops.clear();
+        }
+        if plan.ops.iter().filter_map(moved).any(|id| id == USER) {
+            return Err("the plan moves the user's window".into());
+        }
+        let mut now_sc = before.clone();
+        for op in &plan.ops {
+            apply(&mut now_sc, op);
+        }
+        // the launch, as the agent does it: a named profile and a screen without Chrome ask for a new window
+        let here = now_sc.wins.iter().any(|w| w.app() == "chrome" && allowed(w));
+        let anywhere = now_sc.wins.iter().any(|w| w.app() == "chrome");
+        let new_only = with_profile || (lock.is_some() && !here && anywhere);
+        let opens = new_only || !anywhere;
+        let at = if opens { delay } else { Some(0) };
+        let opened_on = if wrong { other } else { target };
+        let clock = std::cell::Cell::new(0u128);
+        let snap_scene = now_sc.clone();
+        let found = wait_opened(
+            &now_sc,
+            plan.user_win,
+            "chrome",
+            new_only,
+            &allowed,
+            &mut || {
+                let mut s = snap_scene.clone();
+                let mut fg = USER;
+                if opens && at.is_some_and(|d| clock.get() >= d) {
+                    s.wins.push(win(20, "chrome", "about:blank - Google Chrome", inside(s.mons[opened_on]), false, 0));
+                    fg = 20;
+                } else if !opens {
+                    // an open one is brought forward
+                    if let Some(w) = s.wins.iter().find(|w| w.app() == "chrome" && allowed(w)) {
+                        fg = w.id;
+                    }
+                }
+                (s, fg)
+            },
+            &mut || clock.get(),
+            &mut || {
+                clock.set(clock.get() + 150);
+                true
+            },
+        );
+        let Some((id, mut after)) = found else {
+            return if opens && delay.is_none() { Ok(()) } else { Err("no window was taken".into()) };
+        };
+        if opens && delay.is_none() {
+            return Err(format!("window {id} was taken although none appeared"));
+        }
+        if new_only && id != 20 {
+            return Err(format!("old window {id} taken instead of the new one"));
+        }
+        if id == USER {
+            return Err("the user's window was taken".into());
+        }
+        let w = after.find(id).cloned().unwrap();
+        let mut ops = Vec::new();
+        if let Some(m) = plan.sep_mon {
+            ops.extend(planned_move(&after, &w, m, plan.sep_span));
+        } else if let Some(u) = plan.user_win {
+            let mon = lock.map(|l| l.index).or_else(|| named_screen_index(&cmd, &after));
+            let mut lp = late_place_mode(&after, id, u, true, true, mon, inp.cover_ok);
+            if lp.cover.is_some() {
+                asked += 1;
+                lp = late_place_mode(&after, id, u, true, true, mon, true);
+            }
+            ops = lp.ops;
+        }
+        if ops.iter().filter_map(moved).any(|x| x != id) {
+            return Err(format!("a window other than the working one is moved: {ops:?}"));
+        }
+        for op in &ops {
+            apply(&mut after, op);
+        }
+        if asked > 1 {
+            return Err(format!("asked {asked} times"));
+        }
+        let end = after.find(id).unwrap();
+        if let Some(l) = lock {
+            if after.monitor_of(end) != Some(l.index) {
+                return Err(format!("ends on monitor {:?}, not {}", after.monitor_of(end), l.index));
+            }
+        }
+        if after.find(USER).unwrap().rect != user_rect {
+            return Err("the user's window moved".into());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_picker_that_closes_is_replaced_by_the_window_that_takes_its_place() {
+        let base = |wins: Vec<Win>| Scene { work: vec![MAIN, SECOND], scales: vec![100, 100], mons: vec![MAIN, SECOND], cursor: (600, 500), focus: Some(USER), installed: vec![], playing: vec![], hosted: vec![], wins };
+        let user = win(USER, "claude", "Claude", (-8, -8, 1928, 1088), true, 1);
+        let picker = base(vec![user.clone(), win(20, "chrome", "Google Chrome", inside(SECOND), false, 0)]);
+        let replaced = base(vec![user, win(21, "chrome", "New Tab - Google Chrome", inside(MAIN), false, 0)]);
+        assert_eq!(successor(&picker, &replaced, "chrome", Some(USER), 21), Some(21));
+        let w = replaced.find(21).unwrap();
+        assert!(matches!(planned_move(&replaced, w, 1, None), Some(Op::MoveToArea { id: 21, .. })));
     }
 }

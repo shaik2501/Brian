@@ -330,6 +330,7 @@ impl AgentHandle {
                     with_second_press(|g| g.clear());
                     uia::forget_dropdown();
                     focus_begin(if home_is_brian { 0 } else { home });
+                    crate::profiles::set_job(None);
                     crate::screenlock::set(None);
                     sh.fixed_mon.store(false, Ordering::SeqCst);
                     sh.confirms.lock().unwrap().clear();
@@ -351,9 +352,14 @@ impl AgentHandle {
                         Ok(Ok(())) => {}
                     }
                     let _ = started;
+                    let covered = FOCUS.lock().unwrap_or_else(|e| e.into_inner()).covered;
+                    if covered != 0 && winlist::exists(covered) {
+                        winlist::raise(covered);
+                    }
                     crate::watch::set_job(false);
                     crate::screenmap::look_ahead();
                     focus_covered(0);
+                    crate::profiles::set_job(None);
                     focus_tick(sh.last_target.load(Ordering::SeqCst), false, &|m| em.log(m));
                     crate::screenlock::set(None);
                     apps::set_work_window(0);
@@ -719,15 +725,23 @@ fn settled(changed_share: f32, still: bool, window_changed: bool, waited_ms: u64
     }
 }
 
+fn same_screen(sel: screen::Sel, watched: crate::watch::Rect) -> bool {
+    let screen::Sel::Index(i) = sel else { return false };
+    screen::monitors().ok().and_then(|m| m.get(i).map(|m| (m.x, m.y, m.x + m.w as i32, m.y + m.h as i32))) == Some(watched)
+}
+
 /// Adaptive settle: returns (elapsed ms, last thumbnail). Stops when the screen (or foreground window)
 /// changed and two consecutive thumbnails match, or nothing changed for `quiet_ms`, or `cap_ms` passes.
 fn settle(sh: &Shared, sel: screen::Sel, base: Option<Vec<u8>>, fg0: isize, quiet_ms: u64, cap_ms: u64) -> (u128, Option<Vec<u8>>) {
     let t0 = Instant::now();
-    if let (Some(mon), Some(mark)) = (crate::watch::watching(), crate::watch::marked()) {
+    // only when the screen being waited for is the one watched (a new window may have gone to the other one)
+    let watched = crate::watch::watching().filter(|w| same_screen(sel, *w));
+    if let (Some(mon), Some(mark)) = (watched, crate::watch::marked()) {
         let area = (mon.2 - mon.0).max(0) as u64 * (mon.3 - mon.1).max(0) as u64;
         while !stopped(sh) {
             std::thread::sleep(Duration::from_millis(20));
-            let Some((share, still, long_still)) = crate::watch::with_log(|l| (l.changed_share(mark, area), l.still(Instant::now(), WATCH_QUIET), l.still(Instant::now(), BLANK_QUIET))) else { break };
+            // a duplication that started again lost the count: decide as without the watcher
+            let Some(Some((share, still, long_still))) = crate::watch::with_log(|l| l.since(mark).map(|_| (l.changed_share(mark, area), l.still(Instant::now(), WATCH_QUIET), l.still(Instant::now(), BLANK_QUIET)))) else { break };
             // most of the screen changed and is now nearly one colour: the old page is gone, the new one not drawn
             let blank = still && !long_still && share > 0.25 && screen::thumb(sel).is_ok_and(|t| nearly_blank(&t));
             match settled(share, still && !blank, foreground() != fg0, t0.elapsed().as_millis() as u64, quiet_ms, cap_ms) {
@@ -1202,6 +1216,12 @@ fn execute(a: &Action, f: &screen::Frame, s: &Settings, direct: Option<&uia::Ele
         Action::OpenUrl { url, .. } if crate::screenlock::get().is_some() && !front_browser_allowed() => return open_url_apart(url),
         Action::OpenUrl { url, new_tab } if *new_tab != Some(true) && existing_open(url).is_some() => return Ok(existing_open(url).unwrap_or_default()),
         Action::OpenUrl { url, new_tab } => return apps::open_url(url, *new_tab).map(|r| format!("{r}. The page may still be loading; Brian settles automatically, so do not call wait.")),
+        Action::LaunchApp { name } if crate::profiles::job().is_some() && name.to_lowercase().contains("chrome") => {
+            return Ok("Chrome is already open in the working window, in the profile asked for. Do not call launch_app again.".into());
+        }
+        Action::FocusWindow { title } if crate::profiles::job().is_some() && { let t = title.to_lowercase(); t.contains("chrome") || winlist::scene().wins.iter().any(|w| w.app() == "chrome" && w.title.to_lowercase().contains(&t)) } => {
+            anyhow::bail!("not focused: only the working window is in the Chrome profile the user named; carry on in it");
+        }
         Action::LaunchApp { name } => {
             // already open (a desktop app, a Store app or a web app in its own Edge/Chrome window): use that window
             let all = winlist::scene().wins;
@@ -1599,9 +1619,51 @@ fn app_label(exe: &str) -> String {
 }
 
 /// Decide which window the task works in. Returns the context, or a question to ask the user instead.
+/// The profile folder the command asks for; the one question when the words fit several.
+fn named_profile(sh: &Shared, em: &Emitter, cmd: &str) -> Result<Option<String>, String> {
+    use crate::profiles::{self, Named};
+    match profiles::named(cmd, &profiles::installed()) {
+        Named::None => Ok(None),
+        Named::One(p) => Ok(Some(p.dir)),
+        Named::Several(among) => {
+            let labels = profiles::labels(&among);
+            let picked = match wait_for_reply(sh, em, "Which Chrome profile should I use?", &labels, QUESTION_WAIT, Duration::from_millis(50)) {
+                Asked::Chosen(i) => among.get(i).cloned(),
+                Asked::Text(t) => profiles::answered(&t, &among),
+                _ => None,
+            };
+            picked.map(|p| Some(p.dir)).ok_or_else(|| format!("{NO_ANSWER}I didn't open Chrome, because I don't know which profile you meant."))
+        }
+    }
+}
+
+/// Open the named profile's window and make it the working window. False: it did not appear.
+fn open_profile(tgt: &mut TargetCtx, sh: &Shared, em: &Emitter, dir: &str) -> Option<String> {
+    let pre = winlist::scene();
+    let before: Vec<isize> = pre.wins.iter().map(|w| w.id).collect();
+    *PRE_SCENE.lock().unwrap() = Some(pre);
+    let _guard = FocusGuard::start(Taken::NewWindow(before.into_iter().collect()), Duration::from_millis(1500));
+    if !winlist::open_profile_window(dir) {
+        return Some("I couldn't start Chrome for that profile.".into());
+    }
+    if let Some(msg) = adopt_new_window(tgt, sh, em, "chrome") {
+        return Some(msg.strip_prefix(NO_ANSWER).unwrap_or(&msg).to_string());
+    }
+    (tgt.hwnd == 0).then(|| "I couldn't open a Chrome window for that profile.".into())
+}
+
 fn decide_target(s: &Settings, sh: &Shared, em: &Emitter, cmd: &str, screen_words: &str) -> Result<TargetCtx, String> {
     use crate::target::{self, PlanIn};
-    let scene = winlist::scene();
+    let mut scene = winlist::scene();
+    // a Chrome profile named in the command: its window is opened by Brian, so no open Chrome window is used
+    let profile = match named_profile(sh, em, cmd) {
+        Ok(p) => p,
+        Err(stop) => return Err(stop),
+    };
+    if profile.is_some() {
+        scene = target::without_chrome(&scene);
+    }
+    crate::profiles::set_job(profile);
     let prev = Some(sh.last_target.load(Ordering::SeqCst)).filter(|p| *p != 0 && winlist::exists(*p));
     let mut inp = PlanIn { cmd: cmd.to_string(), prev, forced: std::env::var("BRIAN_TARGET_WINDOW").ok().or_else(|| sh.late_forced.lock().unwrap().take()), other_screen: true, any_screen: s.where_brian_works != "other", cover_ok: false, lookup: Some(apps::app_known) };
     // a screen named in the command holds for the whole job (words Brian added after a question do not count)
@@ -1644,6 +1706,12 @@ fn decide_target(s: &Settings, sh: &Shared, em: &Emitter, cmd: &str, screen_word
     }
     if let Some(q) = plan.ask.clone() {
         return Err(q);
+    }
+    if crate::profiles::job().is_some() {
+        // the window to work in is the one about to be opened
+        plan.chosen = None;
+        plan.ops.clear();
+        plan.desktop = false;
     }
     let mut c = TargetCtx {
         mons: scene.mons.clone(),
@@ -1916,21 +1984,27 @@ fn adopt_new_window(tgt: &mut TargetCtx, sh: &Shared, em: &Emitter, hint: &str) 
     use crate::target;
     let pre = PRE_SCENE.lock().unwrap().take().unwrap_or_default();
     // the window may appear late, and a Store app's top-level window is hosted by another exe: poll for it
+    let new_only = winlist::NEW_ASKED.swap(false, Ordering::SeqCst);
     let t0 = Instant::now();
-    let (nf, scene) = loop {
-        let fg = winlist::root(apps::fg().0 as isize);
-        let sc = winlist::scene();
-        if let Some(id) = target::find_launched(&pre, &sc, tgt.user_win, fg, hint) {
-            break (id, sc);
+    let found = target::wait_opened(
+        &pre,
+        tgt.user_win,
+        hint,
+        new_only,
+        &|w| crate::screenlock::allows_window(w.id),
+        &mut || (winlist::scene(), winlist::root(apps::fg().0 as isize)),
+        &mut || t0.elapsed().as_millis(),
+        &mut || {
+            std::thread::sleep(Duration::from_millis(150));
+            !stopped(sh)
+        },
+    );
+    let Some((nf, scene)) = found else {
+        if new_only {
+            crate::runlog::line("the new window did not appear in time");
         }
-        if t0.elapsed() > Duration::from_millis(4000) || stopped(sh) {
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(150));
-    };
-    if pre.find(nf).is_some() && !crate::screenlock::allows_window(nf) {
         return None;
-    }
+    };
     take_window(tgt, sh, em, nf, scene)
 }
 
@@ -1938,13 +2012,15 @@ fn adopt_new_window(tgt: &mut TargetCtx, sh: &Shared, em: &Emitter, hint: &str) 
 fn take_window(tgt: &mut TargetCtx, sh: &Shared, em: &Emitter, nf: isize, mut scene: crate::target::Scene) -> Option<String> {
     use crate::target;
     let w = scene.find(nf).cloned()?;
+    // another window is the working one from here on: nothing kept about the one before may be used
+    crate::screenmap::clear();
     if let Some(m) = tgt.sep_mon {
         // planned before the task: move it there now
-        if let Some((l, r)) = tgt.sep_span {
-            winlist::move_to_rect(nf, l, r, scene.area(m));
-        } else if scene.monitor_of(&w) != Some(m) {
-            winlist::move_to_area(nf, scene.area(m), scene.monitor_of(&w).map_or(100, |c| scene.scale(c)), scene.scale(m), w.maximized);
-            winlist::raise(nf);
+        if let Some(op) = target::planned_move(&scene, &w, m, tgt.sep_span) {
+            winlist::apply(&op);
+            if tgt.sep_span.is_none() {
+                winlist::raise(nf);
+            }
         }
     } else if !tgt.no_late {
         if let Some(u) = tgt.user_win {
@@ -2378,6 +2454,7 @@ fn guarded_execute(sh: &Shared, em: &Emitter, action: &Action, frame: &screen::F
     let act = ActingGuard::new();
     crate::watch::mark();
     if matches!(action, Action::OpenUrl { .. } | Action::LaunchApp { .. } | Action::FocusWindow { .. }) {
+        winlist::NEW_ASKED.store(false, Ordering::SeqCst);
         *PRE_SCENE.lock().unwrap() = Some(winlist::scene());
     }
     if matches!(action, Action::Click { .. } | Action::Drag { .. } | Action::PressKeys { .. } | Action::TypeText { .. } | Action::Scroll { .. } | Action::OpenUrl { .. } | Action::LaunchApp { .. } | Action::FocusWindow { .. }) {
@@ -3000,6 +3077,7 @@ fn try_instant(s: &Settings, sh: &Shared, em: &Emitter, text: &str, tgt: &mut Ta
         _ => None,
     };
     if hint.is_some() {
+        winlist::NEW_ASKED.store(false, Ordering::SeqCst);
         *PRE_SCENE.lock().unwrap() = Some(winlist::scene());
     }
     let since = Instant::now();
@@ -3314,8 +3392,17 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
         }
     };
     begin_working(&tgt, sh);
+    if let Some(dir) = crate::profiles::job() {
+        // no window is planned for it yet
+        tgt.hwnd = 0;
+        if let Some(summary) = open_profile(&mut tgt, sh, em, &dir) {
+            em.send(AgentEvent::Done { summary, steps: 0, total_ms: t0.elapsed().as_millis() });
+            return Ok(());
+        }
+        tgt.browser_note.push_str("\n(Brian has already opened Chrome in the profile the user named; its new window is the working window. Do not open Chrome again and do not choose a profile. Do the rest of the request there.)");
+    }
     let mut instant_note = tgt.browser_note.clone();
-    let cmd = if let (true, Command::Text(t), true) = (s.instant_commands && !continued, &cmd, tgt.sep_mon.is_none()) {
+    let cmd = if let (true, Command::Text(t), true) = (s.instant_commands && !continued, &cmd, tgt.sep_mon.is_none() && crate::profiles::job().is_none()) {
         match try_instant(s, sh, em, t, &mut tgt) {
             Instant_::Handled => return Ok(()),
             Instant_::Partial(note, rest) => {
@@ -3546,7 +3633,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                         while !stopped(sh) {
                             let now = winlist::scene();
                             let fg = winlist::root(apps::fg().0 as isize);
-                            if let Some(id) = crate::target::successor(&before, &now, &work_app, tgt.user_win, fg).filter(|id| crate::screenlock::allows_window(*id)) {
+                            if let Some(id) = crate::target::successor(&before, &now, &work_app, tgt.user_win, fg).filter(|id| crate::screenlock::allows_window(*id) && (crate::profiles::job().is_none() || before.find(*id).is_none())) {
                                 next = Some((id, now));
                                 break;
                             }

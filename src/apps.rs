@@ -287,6 +287,11 @@ fn reg_default(root: HKEY, sub: &str) -> Option<String> {
     if v.is_empty() { None } else { Some(v) }
 }
 
+/// Where Windows says an app's program is.
+pub fn program_path(name: &str) -> Option<String> {
+    app_paths(name)
+}
+
 fn app_paths(name: &str) -> Option<String> {
     let exe = if name.to_lowercase().ends_with(".exe") { name.to_string() } else { format!("{name}.exe") };
     let sub = format!("Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\{exe}");

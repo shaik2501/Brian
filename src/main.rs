@@ -51,6 +51,7 @@ mod guard;
 mod keyflow;
 mod local;
 mod perms;
+mod profiles;
 mod target;
 mod tray;
 mod winlist;

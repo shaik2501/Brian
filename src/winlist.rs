@@ -309,7 +309,22 @@ pub fn browser_new_window(browser_window: isize, url: &str) -> bool {
     let Some(path) = exe_path(browser_window) else { return false };
     let low = path.to_lowercase();
     let flag = if low.ends_with("firefox.exe") { "-new-window" } else { "--new-window" };
-    std::process::Command::new(path).arg(flag).arg(url).spawn().is_ok()
+    let mut c = std::process::Command::new(path);
+    if let Some(dir) = crate::profiles::job().filter(|_| low.ends_with("chrome.exe")) {
+        c.arg(format!("--profile-directory={dir}"));
+    }
+    NEW_ASKED.store(true, std::sync::atomic::Ordering::SeqCst);
+    c.arg(flag).arg(url).spawn().is_ok()
+}
+
+/// A new window was asked for: only a window that was not there before will do.
+pub static NEW_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A blank Chrome window of one profile (Chrome running or not; no picker).
+pub fn open_profile_window(dir: &str) -> bool {
+    let Some(path) = crate::apps::program_path("chrome") else { return false };
+    NEW_ASKED.store(true, std::sync::atomic::Ordering::SeqCst);
+    std::process::Command::new(path.trim_matches('"')).arg(format!("--profile-directory={dir}")).arg("--new-window").arg("about:blank").spawn().is_ok()
 }
 
 pub fn is_browser_exe(exe: &str) -> bool {
