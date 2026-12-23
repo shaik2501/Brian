@@ -33,8 +33,11 @@ pub fn run(settings: Settings, instance: crate::single::Instance) -> anyhow::Res
         egui::IconData { rgba, width: 128, height: 128 }
     };
     let mut viewport = egui::ViewportBuilder::default().with_title("Brian").with_inner_size([900.0, 760.0]).with_min_inner_size([380.0, 480.0]).with_icon(icon);
+    // never "active" to winit: it would activate the window again on every later change (the corner bar, a reveal).
+    // A normal launch asks for the focus once instead (see `launch_focus`).
+    viewport = viewport.with_active(false);
     if let Some((x, y)) = test_window_at() {
-        viewport = viewport.with_position([x, y]).with_active(false);
+        viewport = viewport.with_position([x, y]);
     }
     let options = eframe::NativeOptions { viewport, ..Default::default() };
     // DX12 on the integrated GPU only, so the drivers of every other backend and GPU stay out of the process.
@@ -49,6 +52,7 @@ pub fn run(settings: Settings, instance: crate::single::Instance) -> anyhow::Res
             let (settings, instance) = parts.borrow_mut().take().ok_or("the window was already set up")?;
             view::pal::choose(&crate::settings::Settings::load().appearance);
             view::apply_theme(&cc.egui_ctx);
+            remember_window(cc);
             exclude_from_capture(cc);
             if let Some(rs) = &cc.wgpu_render_state {
                 // A GPU error (for example a surface size problem) is logged, not fatal.
@@ -87,6 +91,83 @@ fn test_window_at() -> Option<(f32, f32)> {
     let v = std::env::var("BRIAN_TEST_WINDOW_AT").ok()?;
     let (x, y) = v.split_once(',')?;
     Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+}
+
+/// Why the main window is shown or changed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Why {
+    Launch,
+    Tray,
+    Bubble,
+    SecondLaunch,
+    Card,
+    Question,
+    JobStart,
+    JobEnd,
+}
+
+/// Whether the main window may take the keyboard focus: only when the user asked to see it.
+fn may_activate(why: Why) -> bool {
+    matches!(why, Why::Launch | Why::Tray | Why::Bubble | Why::SecondLaunch)
+}
+
+/// Whether the corner bar may be put up or taken down now. Not on a minimised window: showing it without the focus
+/// would bring it back up, so the change waits until the user restores it.
+fn corner_change(want: bool, compact: bool, minimized: bool) -> bool {
+    want != compact && !minimized
+}
+
+/// The main window (0 before it exists).
+static MAIN_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+fn remember_window(cc: &eframe::CreationContext<'_>) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    if let Ok(h) = cc.window_handle() {
+        if let RawWindowHandle::Win32(w) = h.as_raw() {
+            MAIN_WINDOW.store(w.hwnd.get(), std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+fn main_window() -> Option<windows::Win32::Foundation::HWND> {
+    let h = MAIN_WINDOW.load(std::sync::atomic::Ordering::SeqCst);
+    (h != 0).then(|| windows::Win32::Foundation::HWND(h as *mut _))
+}
+
+fn window_visible() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+    main_window().is_some_and(|h| unsafe { IsWindowVisible(h).as_bool() })
+}
+
+fn window_minimized() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::IsIconic;
+    main_window().is_some_and(|h| unsafe { IsIconic(h).as_bool() })
+}
+
+/// A minimised or maximised window back to its normal size without the focus. winit would use SW_RESTORE, which takes it.
+fn quiet_restore() {
+    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsZoomed, ShowWindow, SW_SHOWNOACTIVATE};
+    if let Some(h) = main_window() {
+        unsafe {
+            if IsIconic(h).as_bool() || IsZoomed(h).as_bool() {
+                let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+            }
+        }
+    }
+}
+
+/// Above the other windows without the focus. `stay`: it is the corner bar, which is always on top.
+fn quiet_raise(stay: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE};
+    if let Some(h) = main_window() {
+        let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE;
+        unsafe {
+            let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+            if !stay {
+                let _ = SetWindowPos(h, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
+            }
+        }
+    }
 }
 
 /// The same options with only a DX12 instance, on the discrete GPU when there is one.
@@ -320,6 +401,8 @@ struct BrianApp {
     pick_keys: Vec<bool>,
     ctx: egui::Context,
     reveal: bool,
+    /// a normal launch still has to ask for the focus
+    launch_focus: bool,
     perm_unseen: Option<Instant>,
     input: String,
     status: String,
@@ -444,6 +527,7 @@ impl BrianApp {
             pick_keys: vec![false; 256],
             ctx: cc.egui_ctx.clone(),
             reveal: false,
+            launch_focus: may_activate(Why::Launch) && test_window_at().is_none(),
             perm_unseen: None,
             input: String::new(),
             status: "Idle".into(),
@@ -995,7 +1079,7 @@ impl BrianApp {
         self.bubble.set_level(self.level);
         for ev in self.bubble.poll() {
             match ev {
-                BubbleEvent::Click | BubbleEvent::OpenMain => self.show_window(ctx),
+                BubbleEvent::Click | BubbleEvent::OpenMain => self.show_window(ctx, Why::Bubble),
                 BubbleEvent::Quit => self.quit(ctx, "Quit Brian (bubble menu)"),
                 BubbleEvent::DoubleClick => {
                     if self.recorder.is_some() {
@@ -1074,6 +1158,12 @@ impl BrianApp {
         }
         if self.reveal {
             self.reveal = false;
+            // a card or a question: seen, but the keyboard stays where the user has it
+            let away = !window_visible() || window_minimized();
+            quiet_restore();
+            if away {
+                quiet_raise(self.compact);
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         }
@@ -1681,7 +1771,12 @@ impl BrianApp {
 
     fn update_compact(&mut self, ctx: &egui::Context) {
         let want = self.busy && self.settings.read().unwrap().always_on_top_while_running;
-        if want && !self.compact {
+        if !corner_change(want, self.compact, window_minimized()) {
+            return;
+        }
+        if want {
+            // winit would leave a maximised window with SW_RESTORE, which takes the focus
+            quiet_restore();
             self.compact = true;
             let (inner, outer) = ctx.input(|i| {
                 let vp = i.viewport();
@@ -1693,7 +1788,7 @@ impl BrianApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(420.0, 170.0)));
             ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(Pos2::new(mon.x - 420.0 - 12.0, 12.0)));
-        } else if !want && self.compact {
+        } else {
             self.compact = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
             let mon = ctx.input(|i| i.viewport().monitor_size).unwrap_or(Vec2::new(1920.0, 1080.0));
@@ -2136,10 +2231,12 @@ use crate::tray::{close_decision, Close, CloseAction};
 pub static SHOW_REQUEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 impl BrianApp {
-    fn show_window(&mut self, ctx: &egui::Context) {
+    fn show_window(&mut self, ctx: &egui::Context, why: Why) {
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        if may_activate(why) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
         self.window_hidden = false;
     }
 
@@ -2192,7 +2289,7 @@ impl BrianApp {
             match ev {
                 crate::tray::TrayEvent::Open => {
                     crate::runlog::line("opened from tray");
-                    self.show_window(ctx);
+                    self.show_window(ctx, Why::Tray);
                 }
                 crate::tray::TrayEvent::ToggleBubble => self.set_bubble(!self.bubble_on, None),
                 crate::tray::TrayEvent::ToggleListening => self.toggle_listening(),
@@ -2204,7 +2301,7 @@ impl BrianApp {
         }
         if SHOW_REQUEST.swap(false, std::sync::atomic::Ordering::SeqCst) {
             crate::runlog::line("second launch asked this window to show");
-            self.show_window(ctx);
+            self.show_window(ctx, Why::SecondLaunch);
         }
 
     }
@@ -2262,6 +2359,15 @@ impl eframe::App for BrianApp {
                 if matches!(self.item.as_ref().map(|i| &i.content), Some(Content::Text { kind: BoxKind::Progress, .. })) {
                     self.item = None;
                 }
+            }
+        }
+        if self.launch_focus {
+            // once the window is up (eframe shows it after the first frame)
+            if window_visible() {
+                self.launch_focus = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(16));
             }
         }
         self.answers_tick();
@@ -2642,6 +2748,26 @@ mod answer_tests {
         assert!(perm_visible(true, true, true), "bubble shows it");
         assert!(!perm_visible(true, true, false), "bubble not shown and window hidden: must reveal the window");
         assert!(!perm_visible(true, false, false));
+    }
+
+    #[test]
+    fn only_the_user_asking_for_the_window_gives_it_the_focus() {
+        for why in [Why::Launch, Why::Tray, Why::Bubble, Why::SecondLaunch] {
+            assert!(may_activate(why), "{why:?}");
+        }
+        for why in [Why::Card, Why::Question, Why::JobStart, Why::JobEnd] {
+            assert!(!may_activate(why), "{why:?}");
+        }
+    }
+
+    #[test]
+    fn the_corner_bar_waits_for_a_minimised_window() {
+        assert!(corner_change(true, false, false), "job start");
+        assert!(corner_change(false, true, false), "job end");
+        assert!(!corner_change(true, false, true), "not put up while minimised");
+        assert!(!corner_change(false, true, true), "not taken down while minimised");
+        assert!(!corner_change(true, true, false));
+        assert!(!corner_change(false, false, false));
     }
 
     #[test]
