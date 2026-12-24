@@ -1465,10 +1465,23 @@ pub enum TargetVerdict {
     Refuse(String),
 }
 
+/// "Subject field in the compose window" -> "Subject field": where a thing is does not say which thing it is.
+fn without_place(desc: &str) -> &str {
+    let low = desc.to_ascii_lowercase();
+    let last = low.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).last().unwrap_or("");
+    if !matches!(last, "window" | "form" | "dialog" | "popup" | "panel" | "pane") {
+        return desc;
+    }
+    match [" in the ", " of the ", " in a ", " on the "].iter().filter_map(|p| low.find(p)).min() {
+        Some(i) if i > 0 => &desc[..i],
+        _ => desc,
+    }
+}
+
 /// `desc` is the model's description of the target, `under` the name of the element at the point, `listed` the
 /// (id, name) pairs of the element list. Generic descriptions and unnamed elements are never compared.
 pub fn target_check(desc: &str, under: &str, listed: &[(usize, String)]) -> TargetVerdict {
-    let d = words(desc);
+    let d = words(without_place(desc));
     let n = words(under);
     const GENERIC: &[&str] = &["first", "second", "third", "result", "thumbnail", "image", "video", "close", "ok", "x", "here", "it", "this", "that", "other"];
     if d.is_empty() || n.is_empty() || d.iter().all(|w| GENERIC.contains(&w.as_str())) {
