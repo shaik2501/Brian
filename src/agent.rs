@@ -1232,7 +1232,7 @@ fn execute(a: &Action, f: &screen::Frame, s: &Settings, direct: Option<&uia::Ele
                     if *replace {
                         input::press_keys("ctrl+a")?;
                     }
-                    input::type_text(body, s.type_delay_ms)?;
+                    input::type_text(body, uia::typing_pace(s.type_delay_ms))?;
                     readback(body, *replace)?;
                     "ok".to_string()
                 }

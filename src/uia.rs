@@ -362,6 +362,16 @@ pub fn dialog_order(flags: &[bool]) -> Vec<usize> {
 #[cfg(test)]
 mod dialog_tests {
     #[test]
+    fn notepads_text_area_is_a_field_and_a_web_page_is_not() {
+        assert!(document_editor(50030, "RichEditD2DPT"));
+        assert!(document_editor(50030, "RICHEDIT50W"));
+        assert!(!document_editor(50030, "Chrome_RenderWidgetHostHWND"));
+        assert!(!document_editor(50030, ""));
+        assert!(!document_editor(50000, "RichEditD2DPT"));
+        assert_eq!((pace_for(5, true), pace_for(40, true), pace_for(5, false)), (20, 40, 5));
+    }
+
+    #[test]
     fn dialog_elements_come_first_in_page_order() {
         assert_eq!(super::dialog_order(&[false, false, true, false, true]), vec![2, 4, 0, 1, 3]);
         assert_eq!(super::dialog_order(&[false, false]), vec![0, 1]);
@@ -929,11 +939,35 @@ pub fn focused_edit() -> Option<(String, IUIAutomationElement)> {
     unsafe {
         let el = a.GetFocusedElement().ok()?;
         let ct = el.CurrentControlType().ok()?.0;
-        if ct == 50004 || ct == 50003 {
+        if ct == 50004 || ct == 50003 || is_document_editor(&el) {
             return Some((name_of(&el), el));
         }
         None
     }
+}
+
+/// A text area that calls itself a document (Notepad, WordPad): a RichEdit control. A web page is a document too, but
+/// never a RichEdit.
+fn is_document_editor(el: &IUIAutomationElement) -> bool {
+    unsafe {
+        let ct = el.CurrentControlType().map(|c| c.0).unwrap_or(0);
+        let class = el.CurrentClassName().map(|c| c.to_string()).unwrap_or_default();
+        document_editor(ct, &class)
+    }
+}
+
+/// The pause between typed letters. The newest Notepad repeats or drops letters that come faster than it reads them.
+pub fn typing_pace(delay_ms: u64) -> u64 {
+    let slow = auto().ok().and_then(|a| unsafe { a.GetFocusedElement().ok() }).is_some_and(|e| is_document_editor(&e));
+    pace_for(delay_ms, slow)
+}
+
+pub(crate) fn pace_for(delay_ms: u64, document_editor: bool) -> u64 {
+    if document_editor { delay_ms.max(20) } else { delay_ms }
+}
+
+pub(crate) fn document_editor(ctype: i32, class: &str) -> bool {
+    ctype == 50030 && class.to_ascii_lowercase().starts_with("richedit")
 }
 
 /// What the focused field holds and how a date field is built (its segment names in order).
@@ -1272,7 +1306,8 @@ pub fn edit_at_point(x: i32, y: i32) -> (Option<(String, IUIAutomationElement)>,
             }
         }
         let keyed: Vec<(i32, String)> = chain.iter().map(|c| (c.0, c.1.clone())).collect();
-        let Some(i) = crate::clickguard::field_in_chain(&keyed) else { return (None, first) };
+        let doc = || chain.iter().position(|c| is_document_editor(&c.2));
+        let Some(i) = crate::clickguard::field_in_chain(&keyed).or_else(doc) else { return (None, first) };
         let (_, n, el) = chain.swap_remove(i);
         (Some((n, el)), first)
     }
