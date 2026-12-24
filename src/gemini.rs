@@ -43,9 +43,9 @@ mod test_url_tests {
     }
 }
 
-fn client() -> &'static reqwest::Client {
+fn client() -> reqwest::Client {
     static C: OnceLock<reqwest::Client> = OnceLock::new();
-    C.get_or_init(|| {
+    crate::blocking::http_client(&C, || {
         reqwest::Client::builder()
             .timeout(Duration::from_secs(60))
             .pool_idle_timeout(Duration::from_secs(120))

@@ -61,6 +61,10 @@ pub fn reason(result: &str) -> &'static str {
         "silence" => "only silence was heard",
         "no-microphone" => "no microphone was found",
         "not-answering" => "it did not answer",
+        "slow" => "Google was slow",
+        "not-installed" => "Ollama is not installed",
+        "not-started" => "Ollama did not start",
+        "no-model" => "the memory model is missing",
         _ => "the last check failed",
     }
 }
@@ -68,6 +72,8 @@ pub fn reason(result: &str) -> &'static str {
 #[derive(Clone, Debug, PartialEq)]
 pub enum State {
     Working,
+    /// working, with something worth saying about the last check
+    Noted(&'static str),
     NotChecked,
     NotSetUp,
     Attention(&'static str),
@@ -77,6 +83,7 @@ impl State {
     pub fn words(&self) -> String {
         match self {
             State::Working => "Working".into(),
+            State::Noted(n) => format!("Working. At the last check {n}."),
             State::NotChecked => "Not checked yet".into(),
             State::NotSetUp => "Not set up".into(),
             State::Attention(r) => format!("Needs attention: {r}"),
@@ -84,12 +91,17 @@ impl State {
     }
 }
 
+/// A check that passed, with or without a note.
+pub fn passed(result: &str) -> bool {
+    matches!(result, OK | "limit" | "slow")
+}
+
 /// `present` is the cheap look made now (files, a saved key); None when only a real check can tell.
 /// `later` is a step left for later; `finished` is a computer whose setup is done.
 pub fn state(entry: Option<&Entry>, present: Option<bool>, later: bool, finished: bool) -> State {
     match entry {
         Some(e) if present == Some(false) => {
-            if e.result == OK || e.result == "limit" {
+            if passed(&e.result) {
                 State::Attention("what it needs is no longer there")
             } else if later {
                 State::NotSetUp
@@ -98,7 +110,9 @@ pub fn state(entry: Option<&Entry>, present: Option<bool>, later: bool, finished
             }
         }
         Some(e) if e.result == OK => State::Working,
-        Some(e) if e.result == "limit" => State::Working,
+        Some(e) if passed(&e.result) => State::Noted(reason(&e.result)),
+        // optional and never set up: nothing to complain about
+        Some(e) if e.result == "not-set-up" => State::NotSetUp,
         Some(e) => State::Attention(reason(&e.result)),
         None if later => State::NotSetUp,
         None => match present {
@@ -116,6 +130,16 @@ mod tests {
 
     fn entry(r: &str) -> Entry {
         Entry { result: r.into(), at: "24 Dec 2026, 14:05".into() }
+    }
+
+    #[test]
+    fn a_slow_or_limited_check_is_working_with_a_note_and_an_unused_extra_is_not_set_up() {
+        for r in ["limit", "slow"] {
+            let s = state(Some(&entry(r)), Some(true), false, true);
+            assert!(s.words().starts_with("Working. At the last check "), "{}", s.words());
+        }
+        assert_eq!(state(Some(&entry("not-set-up")), None, false, true), State::NotSetUp);
+        assert_eq!(state(Some(&entry("not-started")), None, false, true), State::Attention("Ollama did not start"));
     }
 
     #[test]

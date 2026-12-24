@@ -392,23 +392,40 @@ async fn has_model(name: &str) -> bool {
     v["models"].as_array().into_iter().flatten().any(|m| m["name"].as_str().is_some_and(|n| n == name || n.starts_with(&format!("{name}:"))))
 }
 
+/// The Ollama to start: the configured one, else the normal Windows install. The flag says whether it is the
+/// configured one, which gets our folders.
+pub fn find_ollama(configured: &str, local_app_data: Option<&str>) -> Option<(String, bool)> {
+    let is_file = |p: &str| std::path::Path::new(p).is_file();
+    if is_file(configured) {
+        return Some((configured.to_string(), true));
+    }
+    let normal = format!("{}\\Programs\\Ollama\\ollama.exe", local_app_data?);
+    is_file(&normal).then_some((normal, false))
+}
+
 /// Start Ollama hidden when it is not running (only then does Brian own it, and only then will it stop it).
 async fn ensure_running(exe: &str, models_dir: &str) -> Result<()> {
     if is_up().await {
         return Ok(());
     }
-    if !std::path::Path::new(exe).exists() {
+    let Some((exe, ours)) = find_ollama(exe, std::env::var("LOCALAPPDATA").ok().as_deref()) else {
         return Err(anyhow!("Ollama was not found at {exe}. Install it there, or choose Gemini in Settings."));
-    }
+    };
     {
         use std::os::windows::process::CommandExt;
         let o = opts();
-        let envs = child_env(models_dir, o.fast_server, &o.keep_alive);
-        let home = envs.iter().find(|e| e.0 == "USERPROFILE").map(|e| e.1.clone()).unwrap_or_default();
-        for sub in ["local", "tmp"] {
-            let _ = std::fs::create_dir_all(format!("{home}\\{sub}"));
-        }
-        let child = Proc::new(exe)
+        let envs = if ours {
+            let envs = child_env(models_dir, o.fast_server, &o.keep_alive);
+            let home = envs.iter().find(|e| e.0 == "USERPROFILE").map(|e| e.1.clone()).unwrap_or_default();
+            for sub in ["local", "tmp"] {
+                let _ = std::fs::create_dir_all(format!("{home}\\{sub}"));
+            }
+            envs
+        } else {
+            // the person's own Ollama: leave its folders alone, so it sees their models
+            vec![("OLLAMA_HOST", HOST.to_string()), ("OLLAMA_KEEP_ALIVE", o.keep_alive.clone())]
+        };
+        let child = Proc::new(&exe)
             .arg("serve")
             .envs(envs)
             .creation_flags(0x0800_0000)
@@ -418,6 +435,8 @@ async fn ensure_running(exe: &str, models_dir: &str) -> Result<()> {
             .spawn()
             .map_err(|e| anyhow!("Ollama could not be started: {e}"))?;
         *STARTED.lock().unwrap() = Some(child);
+        // so the idle stop ends it even if nothing is asked of it
+        *LAST_USE.lock().unwrap() = Some(Instant::now());
     }
     for _ in 0..80 {
         if is_up().await {
@@ -532,6 +551,11 @@ async fn warm_load() -> Result<()> {
         READY.store(true, std::sync::atomic::Ordering::SeqCst);
     }
     Ok(())
+}
+
+/// Is an Ollama answering now? (No start.)
+pub async fn running() -> bool {
+    is_up().await
 }
 
 /// Is the named model installed in the Ollama that is running now? (No start, short timeout.)

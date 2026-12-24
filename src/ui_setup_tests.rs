@@ -124,6 +124,7 @@ fn backend(dir: &Path) -> Backend {
         nvidia: || false,
         record_file: Some(dir.join("mic.wav")),
         local_http: true,
+        memory: |_| setup::MemoryCheck::NotInstalled,
         dir: Some(dir.to_path_buf()),
     }
 }

@@ -88,9 +88,9 @@ fn free_port() -> Result<u16> {
     Ok(l.local_addr()?.port())
 }
 
-fn http() -> &'static reqwest::Client {
+fn http() -> reqwest::Client {
     static C: OnceLock<reqwest::Client> = OnceLock::new();
-    C.get_or_init(|| {
+    crate::blocking::http_client(&C, || {
         reqwest::Client::builder()
             .no_proxy()
             .http1_only()

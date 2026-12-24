@@ -307,6 +307,8 @@ pub enum KeyCheck {
     Works,
     /// the key is right, but its allowance is used up for now
     LimitReached,
+    /// the listing proved the key, but the tiny answer did not come in time, twice
+    Slow,
     WrongKey,
     NoInternet,
     NotAllowed,
@@ -318,7 +320,7 @@ pub enum KeyCheck {
 
 impl KeyCheck {
     pub fn passed(self) -> bool {
-        matches!(self, KeyCheck::Works | KeyCheck::LimitReached)
+        matches!(self, KeyCheck::Works | KeyCheck::LimitReached | KeyCheck::Slow)
     }
 
     /// The words shown. They are fixed text: nothing Google sent, and never the key.
@@ -326,6 +328,7 @@ impl KeyCheck {
         match self {
             KeyCheck::Works => "The key works.".into(),
             KeyCheck::LimitReached => "The key is right, but its free limit is used up for now. You can go on and try commands later.".into(),
+            KeyCheck::Slow => "The key is right, but Google was slow just now.".into(),
             KeyCheck::WrongKey => "Google does not accept this key. Copy it again from the key page.".into(),
             KeyCheck::NoInternet => "Google could not be reached. Check your internet connection, then try again.".into(),
             KeyCheck::NotAllowed => "This key may not be used here. Your account or your region does not allow the Gemini API.".into(),
@@ -375,19 +378,64 @@ pub fn check_key(key: &str, model: &str) -> KeyCheck {
             }
             Ok(Ok(_)) => false,
         };
-        match crate::gemini::probe(key, model).await {
-            Ok(()) if !limited => KeyCheck::Works,
-            Ok(()) => KeyCheck::LimitReached,
-            Err((status, detail)) => classify(status, &detail),
+        // one more try when the answer is slow or the servers are busy
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            let got = match crate::gemini::probe(key, model).await {
+                Ok(()) if !limited => KeyCheck::Works,
+                Ok(()) => KeyCheck::LimitReached,
+                Err((status, detail)) => classify(status, &detail),
+            };
+            if !matches!(got, KeyCheck::Timeout | KeyCheck::ServerBusy) {
+                return got;
+            }
+            if tries == 2 {
+                return if limited { KeyCheck::LimitReached } else { KeyCheck::Slow };
+            }
         }
     })
 }
 
-/// Is embeddinggemma answering at the configured address?
-pub fn check_memory_model(s: &Settings) -> Result<(), String> {
+#[derive(Clone, Debug, PartialEq)]
+pub enum MemoryCheck {
+    Ready,
+    NotInstalled,
+    DidNotStart,
+    ModelMissing,
+    NoAnswer,
+}
+
+impl MemoryCheck {
+    pub fn message(&self) -> String {
+        match self {
+            MemoryCheck::Ready => "Better memory is ready.".into(),
+            MemoryCheck::NotInstalled => "Ollama is not installed. It is optional.".into(),
+            MemoryCheck::DidNotStart => "Ollama is installed but did not start. Start it yourself, then check again.".into(),
+            MemoryCheck::ModelMissing => format!("Ollama is running, but the memory model is missing. Run: {PULL_COMMAND}"),
+            MemoryCheck::NoAnswer => "The memory model did not answer. Try again in a moment.".into(),
+        }
+    }
+}
+
+/// Ask for one embedding the way the app does, which starts Ollama when it is not running.
+pub fn check_memory_model(s: &Settings) -> MemoryCheck {
     use crate::memory::Embedder;
-    let e = crate::memory::HttpEmbedder::new(&s.embed_url, crate::memory::Api::Ollama, "embeddinggemma", std::time::Duration::from_secs(60))?;
-    e.embed(&["hello".to_string()]).map(|_| ()).map_err(|_| format!("Nothing with embeddinggemma answers at {}. Start Ollama and pull the model.", s.embed_url))
+    let Some(e) = crate::local::LocalEmbedder::new(s, true) else { return MemoryCheck::NoAnswer };
+    if e.embed(&["hello".to_string()]).is_ok() {
+        return MemoryCheck::Ready;
+    }
+    let (up, has) = crate::blocking::block_on(async { (crate::local::running().await, crate::local::model_installed(&s.embed_model).await) });
+    memory_fault(up, has, crate::local::find_ollama(&s.ollama_exe, std::env::var("LOCALAPPDATA").ok().as_deref()).is_some())
+}
+
+pub fn memory_fault(running: bool, has_model: bool, installed: bool) -> MemoryCheck {
+    match (running, has_model) {
+        (true, false) => MemoryCheck::ModelMissing,
+        (true, true) => MemoryCheck::NoAnswer,
+        _ if installed => MemoryCheck::DidNotStart,
+        _ => MemoryCheck::NotInstalled,
+    }
 }
 
 #[cfg(test)]

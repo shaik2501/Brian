@@ -24,7 +24,7 @@ The steps are:
 2. **Speech.** Brian shows what it will download, from where, how big and into which folder. Nothing starts until you press "Install". Then it checks that speech recognition really answers.
 3. **Microphone.** Say a few words and see what Brian heard.
 4. **Hands-free.** A small voice detector, installed and checked the same way.
-5. **Extras** (optional). Everything for faster file search and Ollama for better memory. Brian links to them and checks them. It does not install them.
+5. **Extras** (optional). Everything for faster file search and Ollama for better memory. Brian links to them and checks them. It does not install them. The memory check starts Ollama if it is not running, as Brian does in use.
 
 Speech, microphone and hands-free have a "Do this later" button. The **Setup** page in the sidebar shows what works and when it was last checked. There you can change the key, the speech model and folder, and the microphone.
 

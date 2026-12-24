@@ -158,3 +158,43 @@ fn live_checks_with_the_installed_whisper_and_voice_detector() {
         eprintln!("live check: Silero loaded and ran one chunk");
     }
 }
+
+#[test]
+fn ollama_is_found_where_it_is_and_each_fault_is_told_apart() {
+    let d = std::env::temp_dir().join(format!("brian-ollama-{}", std::process::id()));
+    let normal = d.join("local").join("Programs").join("Ollama");
+    std::fs::create_dir_all(&normal).unwrap();
+    let (mine, theirs) = (d.join("ollama.exe"), normal.join("ollama.exe"));
+    let local = d.join("local").to_string_lossy().into_owned();
+    let find = |c: &std::path::Path| crate::local::find_ollama(&c.to_string_lossy(), Some(&local));
+    assert_eq!(find(&mine), None);
+    std::fs::write(&theirs, b"x").unwrap();
+    // the normal install, without our folders
+    assert_eq!(find(&mine), Some((theirs.to_string_lossy().into_owned(), false)));
+    std::fs::write(&mine, b"x").unwrap();
+    assert_eq!(find(&mine), Some((mine.to_string_lossy().into_owned(), true)));
+    assert_eq!(crate::local::find_ollama("", None), None);
+    let _ = std::fs::remove_dir_all(&d);
+
+    use MemoryCheck as M;
+    assert_eq!(memory_fault(false, false, false), M::NotInstalled);
+    assert_eq!(memory_fault(false, false, true), M::DidNotStart);
+    assert_eq!(memory_fault(true, false, true), M::ModelMissing);
+    assert_eq!(memory_fault(true, true, true), M::NoAnswer);
+    assert!(M::ModelMissing.message().contains(PULL_COMMAND));
+}
+
+/// Starts the real Ollama as the app does and embeds one word; stops only what it started.
+#[test]
+#[ignore]
+fn real_memory_check() {
+    assert!(crate::net::nothing_listening(11434), "something already listens on 11434; not touching it");
+    let s = Settings::default();
+    crate::local::configure(&s);
+    let t = std::time::Instant::now();
+    let got = check_memory_model(&s);
+    println!("MemoryCheck: {got:?} in {} ms", t.elapsed().as_millis());
+    crate::local::shutdown();
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    println!("stopped: {}", crate::net::nothing_listening(11434));
+}

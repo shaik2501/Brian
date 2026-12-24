@@ -21,6 +21,18 @@ where
     }
 }
 
+/// The HTTP client to use here. A pooled connection is driven by the runtime that opened it, and on a
+/// single-thread runtime (as `block_on` makes) nothing drives it between calls: a request from another runtime that
+/// picks it up hangs until its timeout. So only the multi-thread runtime uses the shared, pooled client.
+pub fn http_client(shared: &'static std::sync::OnceLock<reqwest::Client>, build: fn() -> reqwest::Client) -> reqwest::Client {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    if Handle::try_current().is_ok_and(|h| h.runtime_flavor() == RuntimeFlavor::MultiThread) {
+        shared.get_or_init(build).clone()
+    } else {
+        build()
+    }
+}
+
 /// Like `block_on` but on an existing runtime (the connector runtime).
 pub fn block_on_rt<F>(rt: &tokio::runtime::Runtime, f: F) -> F::Output
 where

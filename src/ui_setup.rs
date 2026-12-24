@@ -24,6 +24,7 @@ pub(super) struct Backend {
     /// a wav that stands in for the microphone
     record_file: Option<PathBuf>,
     local_http: bool,
+    memory: fn(&Settings) -> setup::MemoryCheck,
     /// where the settings and the record are kept; None = beside brian.exe
     dir: Option<PathBuf>,
 }
@@ -41,6 +42,7 @@ impl Default for Backend {
             nvidia: || crate::stt::nvidia_listed(true),
             record_file: test.then(|| std::env::current_exe().ok().and_then(|p| Some(p.parent()?.join("mic.wav")))).flatten(),
             local_http: test,
+            memory: setup::check_memory_model,
             dir: None,
         }
     }
@@ -107,7 +109,7 @@ enum Msg {
     Speech(Result<(String, String), CheckError>),
     Vad(Result<(), String>),
     Mic(Check, &'static str),
-    Memory(Result<(), String>),
+    Memory(setup::MemoryCheck),
     Installed(Step, Result<(), FetchError>),
     Folder(PathBuf),
 }
@@ -600,7 +602,7 @@ fn draw_overview(ui: &mut egui::Ui, s: &SetupUi, info: &Info) -> Vec<Act> {
             ui.label(RichText::new(row.name).strong());
             let words = row.state.words();
             status(ui, &match row.state {
-                State::Working => Check::Passed(words),
+                State::Working | State::Noted(_) => Check::Passed(words),
                 State::Attention(_) => Check::Failed(words, Fix::None),
                 State::NotSetUp | State::NotChecked => Check::Later(words),
             });
@@ -801,8 +803,10 @@ impl SetupUi {
 
     fn check_memory(&mut self, env: &Env) {
         let s = env.settings.read().unwrap().clone();
-        self.memory = Check::Busy("Asking Ollama".into());
-        self.send(env, move || Msg::Memory(setup::check_memory_model(&s)));
+        let busy = if crate::net::nothing_listening(11434) { "Starting Ollama. This can take a minute." } else { "Asking Ollama" };
+        self.memory = Check::Busy(busy.into());
+        let check = self.backend.memory;
+        self.send(env, move || Msg::Memory(check(&s)));
     }
 
     /// First time the screen is shown: in the first run, run the checks, so that a half-done setup carries on where
@@ -897,6 +901,7 @@ impl SetupUi {
                         self.note("key", match k {
                             KeyCheck::Works => record::OK,
                             KeyCheck::LimitReached => "limit",
+                            KeyCheck::Slow => "slow",
                             KeyCheck::WrongKey => "wrong-key",
                             KeyCheck::NoInternet => "no-internet",
                             KeyCheck::NotAllowed => "not-allowed",
@@ -976,10 +981,21 @@ impl SetupUi {
                     }
                 }
                 Msg::Memory(r) => {
-                    self.note("memory", if r.is_ok() { record::OK } else { "not-answering" });
+                    use setup::MemoryCheck as M;
+                    // someone who had it working, or nearly, is told what broke; anyone else just has not set it up
+                    let had = self.record.get("memory").is_some_and(|e| matches!(e.result.as_str(), record::OK | "not-installed" | "no-model"));
+                    self.note("memory", match r {
+                        M::Ready => record::OK,
+                        M::NotInstalled | M::ModelMissing if !had => "not-set-up",
+                        M::NotInstalled => "not-installed",
+                        M::ModelMissing => "no-model",
+                        M::DidNotStart => "not-started",
+                        M::NoAnswer => "not-answering",
+                    });
                     self.memory = match r {
-                        Ok(()) => Check::Passed("Better memory is ready.".into()),
-                        Err(e) => Check::Failed(e, Fix::None),
+                        M::Ready => Check::Passed(r.message()),
+                        M::NotInstalled | M::ModelMissing => Check::Later(r.message()),
+                        _ => Check::Failed(r.message(), Fix::None),
                     }
                 }
                 Msg::Installed(step, r) => {
@@ -1168,7 +1184,9 @@ impl SetupUi {
         let id = self.step.id().or((self.step == Step::Key).then_some("key"))?;
         let later = env.settings.read().unwrap().setup_later.iter().any(|l| l == id);
         match self.record.get(id) {
-            Some(e) if e.result == record::OK || e.result == "limit" => Some(Check::Later(format!("Worked when checked {}", e.at))),
+            Some(e) if e.result == record::OK => Some(Check::Later(format!("Worked when checked {}", e.at))),
+            Some(e) if record::passed(&e.result) => Some(Check::Later(format!("Worked when checked {}, but {}", e.at, record::reason(&e.result)))),
+            Some(e) if e.result == "not-set-up" => Some(Check::Later("Not set up".into())),
             Some(e) => Some(Check::Later(format!("Needed attention when checked {}: {}", e.at, record::reason(&e.result)))),
             None if later => Some(Check::Later("Not set up".into())),
             None => None,

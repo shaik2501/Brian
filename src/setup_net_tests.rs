@@ -59,7 +59,7 @@ fn the_key_check_end_to_end_against_a_pretend_model() {
                 let _ = r.read_exact(&mut body);
                 log.lock().unwrap().push_str(&head);
                 let mode = m.load(Ordering::SeqCst);
-                if mode == 1 {
+                if mode == 1 || (mode == 8 && !head.starts_with("GET")) {
                     std::thread::sleep(std::time::Duration::from_secs(30));
                 }
                 let listing = head.starts_with("GET");
@@ -67,6 +67,9 @@ fn the_key_check_end_to_end_against_a_pretend_model() {
                     400 => (400, r#"{"error":{"message":"API key not valid. Please pass a valid API key.","details":[{"reason":"API_KEY_INVALID"}]}}"#),
                     403 => (403, r#"{"error":{"message":"Permission denied"}}"#),
                     429 => (429, r#"{"error":{"message":"Resource has been exhausted (quota)."}}"#),
+                    7 if listing => (200, r#"{"models":[]}"#),
+                    7 => (503, r#"{"error":{"message":"overloaded"}}"#),
+                    8 if listing => (200, r#"{"models":[]}"#),
                     404 if !listing => (404, r#"{"error":{"message":"model is not found"}}"#),
                     503 => (503, r#"{"error":{"message":"overloaded"}}"#),
                     _ if listing => (200, r#"{"models":[]}"#),
@@ -94,6 +97,13 @@ fn the_key_check_end_to_end_against_a_pretend_model() {
     check(404, KeyCheck::ModelUnavailable);
     check(503, KeyCheck::ServerBusy);
     check(1, KeyCheck::Timeout);
+    // the listing answers and the tiny answer does not: the key is right, and it is tried once more
+    for n in [7, 8] {
+        seen.lock().unwrap().clear();
+        check(n, KeyCheck::Slow);
+        assert_eq!(seen.lock().unwrap().matches("POST ").count(), 2, "one retry");
+    }
+    assert!(KeyCheck::Slow.passed());
     // nothing listens here
     let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     unsafe { std::env::set_var("BRIAN_TEST_MODEL_URL", format!("http://127.0.0.1:{closed}")) };
@@ -302,4 +312,104 @@ fn real_dll_imports() {
         let shipped: Vec<_> = runtime.iter().filter(|n| f.parent().unwrap().join(n.as_str()).is_file()).collect();
         println!("{}\n  imports: {all:?}\n  needs runtime: {runtime:?}; shipped beside it: {shipped:?}", f.display());
     }
+}
+
+/// Why a key check can run out of time: a connection made on one runtime, then `check_key` as the app runs it.
+/// Prints variants and milliseconds only. Uses 3 generate requests.
+#[test]
+#[ignore]
+fn real_key_check_after_another_runtime() {
+    assert!(crate::gemini::test_model_url().is_none(), "unset BRIAN_TEST_INSTANCE and BRIAN_TEST_MODEL_URL");
+    let s = Settings::default();
+    let key = s.resolve_api_key().expect("no key in GEMINI_API_KEY or the deskdive env file");
+    let timed = |what: &str| {
+        let t = std::time::Instant::now();
+        let got = check_key(&key, &s.model);
+        println!("{what}: {got:?} in {} ms", t.elapsed().as_millis());
+    };
+    let list = |rt: &tokio::runtime::Runtime| {
+        let t = std::time::Instant::now();
+        let ok = rt.block_on(crate::gemini::list_models(&key)).is_ok();
+        println!("  (connection opened: {ok}, {} ms)", t.elapsed().as_millis());
+    };
+    // 1: the runtime that made the connection is gone
+    let gone = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    list(&gone);
+    drop(gone);
+    timed("after a dropped runtime");
+    // 2: it is alive and its threads run (as the agent's)
+    let busy = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    list(&busy);
+    timed("beside a live multi-thread runtime");
+    drop(busy);
+    // 3: it is alive but nothing drives it
+    let idle = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    list(&idle);
+    timed("beside an idle single-thread runtime");
+}
+
+/// An idle runtime that holds a pooled connection does not stall a request from another one.
+#[test]
+fn a_connection_held_by_an_idle_runtime_stalls_nothing() {
+    if !in_child("setup::net_tests::a_connection_held_by_an_idle_runtime_stalls_nothing", &[]) {
+        return;
+    }
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+    std::thread::spawn(move || {
+        for c in l.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut w = c.try_clone().unwrap();
+                let mut r = BufReader::new(c);
+                let mut line = String::new();
+                // keep the connection open and answer each request on it
+                while r.read_line(&mut line).unwrap_or(0) > 0 {
+                    if line == "\r\n" {
+                        let body = r#"{"models":[]}"#;
+                        let _ = write!(w, "HTTP/1.1 200 X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                    }
+                    line.clear();
+                }
+            });
+        }
+    });
+    unsafe {
+        std::env::set_var("BRIAN_TEST_INSTANCE", "idle-runtime");
+        std::env::set_var("BRIAN_TEST_MODEL_URL", &url);
+    }
+    let idle = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    idle.block_on(crate::gemini::list_models(MADE_UP_KEY)).unwrap();
+    let limit = std::time::Duration::from_secs(5);
+    let got = crate::blocking::block_on(async { tokio::time::timeout(limit, crate::gemini::list_models(MADE_UP_KEY)).await });
+    assert!(got.is_ok_and(|r| r.is_ok()), "the second runtime got no answer");
+}
+
+/// The listing only (no generate request), across runtimes, against Google.
+#[test]
+#[ignore]
+fn real_listing_across_runtimes() {
+    assert!(crate::gemini::test_model_url().is_none(), "unset BRIAN_TEST_INSTANCE and BRIAN_TEST_MODEL_URL");
+    let key = Settings::default().resolve_api_key().expect("no key in GEMINI_API_KEY or the deskdive env file");
+    let list = |what: &str, rt: Option<&tokio::runtime::Runtime>| {
+        let t = std::time::Instant::now();
+        let ask = async { tokio::time::timeout(std::time::Duration::from_secs(20), crate::gemini::list_models(&key)).await };
+        let got = match rt {
+            Some(rt) => rt.block_on(ask),
+            None => crate::blocking::block_on(ask),
+        };
+        let word = match got {
+            Ok(Ok(_)) => "answered",
+            Ok(Err(_)) => "error",
+            Err(_) => "Timeout",
+        };
+        println!("{what}: {word} in {} ms", t.elapsed().as_millis());
+    };
+    let idle = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    list("first, on runtime A", Some(&idle));
+    list("again on A", Some(&idle));
+    list("then on a runtime of its own, A idle", None);
+    list("and once more on a new one", None);
+    let busy = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    list("on a multi-thread runtime B (as the agent's)", Some(&busy));
+    list("then on a runtime of its own, B alive", None);
 }
