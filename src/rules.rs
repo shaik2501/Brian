@@ -102,6 +102,9 @@ pub struct Rules {
     /// free text Brian tries to follow
     #[serde(default)]
     pub text: Vec<String>,
+    /// those of `text` the user switched off (all are on in a file from before)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub text_off: Vec<String>,
 }
 
 /// Only the Settings page can make this: removing, switching off or editing a rule needs it.
@@ -287,6 +290,33 @@ impl Rules {
         out
     }
 
+    /// "Try a command": what the rules would mean for it, in plain words. Nothing is run. It goes by the words of
+    /// the command, so it says "would" for what it can tell and never that something is allowed.
+    pub fn try_command(&self, command: &str) -> String {
+        if command.trim().is_empty() {
+            return "Type a command to try it.".into();
+        }
+        let (mut stop, mut ask) = (Vec::new(), Vec::new());
+        for r in self.rules.iter().filter(|r| r.enabled) {
+            let one = Rules { rules: vec![r.clone()], ..Default::default() };
+            if !one.explain(command).is_empty() {
+                if r.effect == Effect::Never { stop.push(r.text()) } else { ask.push(r.text()) }
+            }
+        }
+        let mut s = if !stop.is_empty() {
+            format!("Brian would stop, because of your rule: {}.", stop.join("; "))
+        } else if !ask.is_empty() {
+            format!("Brian would ask you first, because of your rule: {}.", ask.join("; "))
+        } else {
+            "None of your always-kept rules seem to apply. Brian's safety checks and permissions still do.".into()
+        };
+        let tried = (0..self.text.len()).filter(|i| self.text_enabled(*i)).count();
+        if tried > 0 {
+            s.push_str(&format!(" Brian also tries to follow your {}, but can't promise.", if tried == 1 { "written rule".to_string() } else { format!("{tried} written rules") }));
+        }
+        s
+    }
+
     // ---- changes. Adding is open to a confirmed voice command; everything else needs the Settings page token.
 
     pub fn add(&mut self, effect: Effect, what: What, target: &str) -> u64 {
@@ -297,8 +327,33 @@ impl Rules {
     pub fn add_text(&mut self, t: &str) {
         let t: String = t.chars().filter(|c| !c.is_control()).take(300).collect();
         if !t.trim().is_empty() {
-            self.text.push(t.trim().to_string());
+            // saying a switched-off rule again switches it back on
+            self.text_off.retain(|x| x != t.trim());
+            if !self.text.iter().any(|x| x == t.trim()) {
+                self.text.push(t.trim().to_string());
+            }
         }
+    }
+    /// Is the text rule at this place in `text` on?
+    pub fn text_enabled(&self, i: usize) -> bool {
+        self.text.get(i).is_some_and(|t| !self.text_off.contains(t))
+    }
+    pub fn set_text_enabled(&mut self, _ui: RuleUi, i: usize, on: bool) {
+        let Some(t) = self.text.get(i).cloned() else { return };
+        self.text_off.retain(|x| *x != t);
+        if !on {
+            self.text_off.push(t);
+        }
+    }
+    /// Change the words of a text rule; it stays on or off as it was.
+    pub fn edit_text(&mut self, _ui: RuleUi, i: usize, new: &str) {
+        let new: String = new.chars().filter(|c| !c.is_control()).take(300).collect::<String>().trim().to_string();
+        let Some(old) = self.text.get(i).cloned() else { return };
+        if new.is_empty() {
+            return;
+        }
+        self.text_off.iter_mut().filter(|x| **x == old).for_each(|x| *x = new.clone());
+        self.text[i] = new;
     }
     pub fn remove(&mut self, _ui: RuleUi, id: u64) {
         self.rules.retain(|r| r.id != id);
@@ -317,7 +372,10 @@ impl Rules {
     }
     pub fn remove_text(&mut self, _ui: RuleUi, i: usize) {
         if i < self.text.len() {
-            self.text.remove(i);
+            let t = self.text.remove(i);
+            if !self.text.contains(&t) {
+                self.text_off.retain(|x| *x != t);
+            }
         }
     }
 
@@ -325,7 +383,8 @@ impl Rules {
     pub fn prompt_block(&self) -> String {
         let mut s = String::new();
         let on: Vec<&Rule> = self.rules.iter().filter(|r| r.enabled).collect();
-        if on.is_empty() && self.text.is_empty() {
+        let words: Vec<&String> = self.text.iter().filter(|t| !self.text_off.contains(t)).collect();
+        if on.is_empty() && words.is_empty() {
             return s;
         }
         s.push_str("\nUSER RULES (set by the user; they rank below safety and above memory; they can only make you stricter and never allow anything safety or permissions block)");
@@ -335,9 +394,9 @@ impl Rules {
                 s.push_str(&format!("\n- {}", r.text()));
             }
         }
-        if !self.text.is_empty() {
+        if !words.is_empty() {
             s.push_str("\nTry to follow:");
-            for t in &self.text {
+            for t in &words {
                 s.push_str(&format!("\n- {}", t.replace(['\n', '\r'], " ")));
             }
         }
@@ -355,18 +414,57 @@ pub fn compose(rules: &str, command_block: &str, memory: &str) -> String {
 
 /// "never open WhatsApp", "always ask before any click in Chrome" ... as a rule. None when the text is not that shape.
 pub fn parse(text: &str) -> Option<(Effect, What, String)> {
-    let mut t = text.trim().trim_end_matches('.').to_lowercase();
+    clear(shape(text)?)
+}
+
+/// A target that carries a condition, a second thing or a pronoun is not a rule that code can keep: such words stay a
+/// text rule.
+fn clear((effect, what, target): (Effect, What, String)) -> Option<(Effect, What, String)> {
+    let mut t = target.trim().to_string();
+    let padded = format!(" {t} ");
+    let unsure = [",", ";", "?", " unless ", " but ", " when ", " without ", " except ", " if ", " and ", " or ", " then ", " after ", " before ", " until ", " while ", " because ", " again ", " yet ", " now ", " today ", " tonight ", " for me ", " so "];
+    if what != What::Files && unsure.iter().any(|w| padded.contains(w)) {
+        return None;
+    }
+    if matches!(t.as_str(), "it" | "that" | "this" | "them" | "those" | "these" | "one") || t.ends_with('?') || (what != What::Files && t.split_whitespace().count() > 5) {
+        return None;
+    }
+    if matches!(what, What::Open | What::Type | What::Click | What::Send | What::Pay) {
+        if let Some(x) = t.strip_prefix("the ") {
+            t = x.to_string();
+        }
+        if let Some(x) = t.strip_suffix(" app").filter(|x| *x != "any") {
+            t = x.to_string();
+        }
+    }
+    Some((effect, what, t))
+}
+
+fn shape(text: &str) -> Option<(Effect, What, String)> {
+    let mut t = text.trim().trim_end_matches(['.', '!']).trim_end().to_lowercase().replace('\u{2019}', "'");
     for p in ["add a rule:", "add a rule", "add rule:", "new rule:", "rule:"] {
         if let Some(r) = t.strip_prefix(p) {
             t = r.trim().trim_start_matches([':', ',', '-']).trim().to_string();
             break;
         }
     }
-    let (effect, rest) = ["never ", "don't ", "do not ", "dont "]
-        .iter()
-        .find_map(|p| t.strip_prefix(p).map(|r| (Effect::Never, r.to_string())))
-        .or_else(|| ["always ask before ", "always ask me before ", "ask before ", "ask me before "].iter().find_map(|p| t.strip_prefix(p).map(|r| (Effect::Ask, r.to_string()))))?;
-    let rest = rest.trim().to_string();
+    let strip = |s: &str, list: &[&str]| list.iter().find_map(|p| s.strip_prefix(p).map(str::to_string));
+    if let Some(r) = strip(&t, &["please ", "brian, ", "brian ", "you must ", "you should "]) {
+        t = r;
+    }
+    const NEVER: [&str; 10] = ["never ever ", "never ", "don't ever ", "don't ", "do not ever ", "do not ", "dont ", "you may not ", "you are not allowed to ", "you're not allowed to "];
+    const ASK: [&str; 10] = ["always ask me first before ", "always ask me before ", "always ask before ", "ask me first before ", "ask me before ", "ask before ", "ask first before ", "always check with me before ", "check with me before ", "ask for permission before "];
+    let (effect, rest) = strip(&t, &NEVER).map(|r| (Effect::Never, r)).or_else(|| strip(&t, &ASK).map(|r| (Effect::Ask, r)))?;
+    let mut rest = rest.trim().to_string();
+    // "ask before opening X" reads as "ask before open X"
+    if effect == Effect::Ask {
+        for (ing, verb) in [("opening ", "open "), ("launching ", "launch "), ("starting ", "start "), ("visiting ", "visit "), ("going to ", "go to "), ("typing in ", "type in "), ("typing into ", "type into "), ("writing in ", "write in "), ("clicking anything in ", "click anything in "), ("clicking in ", "click in "), ("using ", "use "), ("sending anything in ", "send anything in "), ("sending in ", "send in "), ("sending anything", "send anything"), ("sending", "send"), ("submitting", "submit"), ("buying anything", "buy anything"), ("buying in ", "buy in "), ("buying", "buy"), ("paying in ", "pay in "), ("paying", "pay"), ("spending money", "spend money"), ("changing files in ", "change files in "), ("moving files in ", "move files in ")] {
+            if let Some(r) = rest.strip_prefix(ing) {
+                rest = format!("{verb}{r}").trim().to_string();
+                break;
+            }
+        }
+    }
     let after = |p: &str| rest.strip_prefix(p).map(|r| r.trim().to_string());
     let is_domain = |x: &str| x.contains('.') && !x.contains(' ') && x.rsplit('.').next().is_some_and(|tld| tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic()));
     for p in ["go to ", "visit ", "browse to ", "navigate to "] {
@@ -402,12 +500,12 @@ pub fn parse(text: &str) -> Option<(Effect, What, String)> {
         let app = x.split(" to ").next().unwrap_or(x).trim();
         return Some((effect, What::Cloud, app.to_string()));
     }
-    for p in ["send or submit in ", "send anything in ", "send in ", "submit in "] {
+    for p in ["send or submit in ", "send anything in ", "send anything on ", "send messages in ", "send messages on ", "send a message in ", "send a message on ", "send in ", "submit in "] {
         if let Some(x) = after(p) {
             return Some((effect, What::Send, x));
         }
     }
-    if matches!(rest.as_str(), "send anything" | "send or submit" | "send or submit anything" | "send" | "submit") {
+    if matches!(rest.as_str(), "send anything" | "send messages" | "send a message" | "send or submit" | "send or submit anything" | "send" | "submit") {
         return Some((effect, What::Send, String::new()));
     }
     for p in ["buy or pay in ", "pay in ", "buy in ", "buy anything in "] {
@@ -429,6 +527,31 @@ pub fn voice_add(text: &str) -> Option<(Effect, What, String)> {
         return parse(&l);
     }
     None
+}
+
+/// What the "Tell Brian a rule" box shows before saving.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Preview {
+    /// the rule code will keep, with the target written as the user wrote it; None = a text rule
+    pub rule: Option<(Effect, What, String)>,
+    pub line: String,
+}
+
+pub fn preview(text: &str) -> Preview {
+    let rule = parse(text).map(|(e, w, t)| {
+        // parse works in lower case (matching ignores case); show the name as typed
+        let low = text.to_ascii_lowercase();
+        let as_typed = match low.rfind(&t) {
+            Some(i) if !t.is_empty() => text.get(i..i + t.len()).map(str::to_string),
+            _ => None,
+        };
+        (e, w, as_typed.unwrap_or(t))
+    });
+    let line = match &rule {
+        Some((e, w, t)) => format!("{}. Brian can't break this rule.", Rule { id: 0, enabled: true, effect: *e, what: *w, target: t.clone() }.text()),
+        None => "Brian will try to follow this, but can't promise.".into(),
+    };
+    Preview { rule, line }
 }
 
 // ---------------------------------------------------------------- the file (with a backup)
@@ -573,7 +696,7 @@ mod tests {
         assert_eq!(parse("never type in outlook"), Some((Effect::Never, What::Type, "outlook".into())));
         assert_eq!(parse("never change files in D:\\Work"), Some((Effect::Never, What::Files, "d:\\work".into())));
         assert_eq!(parse("never send screenshots of the banking app to gemini").map(|x| x.1), Some(What::Cloud));
-        assert_eq!(parse("always ask before buying"), None);
+        assert_eq!(parse("always ask before buying"), Some((Effect::Ask, What::Pay, String::new())), "wider since 0.2.1");
         assert_eq!(parse("Reply in short sentences"), None);
         assert_eq!(voice_add("add a rule: never open WhatsApp"), Some((Effect::Never, What::Open, "whatsapp".into())));
         assert_eq!(voice_add("never open whatsapp"), None, "only an explicit 'add a rule' is a voice rule");
@@ -658,5 +781,88 @@ mod tool_rule_tests {
         let (e, w, t) = parse("always ask before use windows-mcp").unwrap();
         conn.add(e, w, &t);
         assert!(matches!(conn.check(&[act("windows-mcp", "Click")]), Verdict::Ask(_)));
+    }
+}
+
+#[cfg(test)]
+mod wording_tests {
+    use super::*;
+
+    #[test]
+    fn clear_wordings_are_enforced() {
+        for (words, effect, what, target) in [
+            ("Please never open WhatsApp.", Effect::Never, What::Open, "whatsapp"),
+            ("Don\u{2019}t ever open the Spotify app", Effect::Never, What::Open, "spotify"),
+            ("You must never go to facebook.com!", Effect::Never, What::Goto, "facebook.com"),
+            ("Always ask me before opening Outlook", Effect::Ask, What::Open, "outlook"),
+            ("Check with me before sending anything", Effect::Ask, What::Send, ""),
+            ("Ask before buying anything", Effect::Ask, What::Pay, ""),
+            ("never send messages in Slack", Effect::Never, What::Send, "slack"),
+            ("Ask me first before typing in Word", Effect::Ask, What::Type, "word"),
+        ] {
+            assert_eq!(parse(words), Some((effect, what, target.to_string())), "{words}");
+        }
+    }
+
+    #[test]
+    fn near_misses_stay_unenforced() {
+        for words in [
+            "I never open WhatsApp, open it now",
+            "don't forget to open Chrome",
+            "Never mind, open Chrome",
+            "don't open it",
+            "never open Chrome without asking",
+            "don't open Chrome, use Edge",
+            "never open WhatsApp unless I say so",
+            "never open chrome and whatsapp",
+            "don't open Spotify today",
+            "Do not use Comic Sans in my documents when you write",
+            "never open WhatsApp?",
+            "don't stop until it is done",
+        ] {
+            assert_eq!(parse(words), None, "{words}");
+            assert_eq!(preview(words).rule, None, "{words}");
+        }
+    }
+
+    #[test]
+    fn the_add_box_says_which_kind_it_is() {
+        assert_eq!(preview("never open WhatsApp").line, "Never open WhatsApp. Brian can't break this rule.");
+        assert_eq!(preview("Be polite").line, "Brian will try to follow this, but can't promise.");
+    }
+
+    #[test]
+    fn text_rules_switch_off_and_old_files_load_unchanged() {
+        let old = "text = [\"Be brief\", \"Use Chrome\"]\n\n[[rules]]\nid = 1\nenabled = true\neffect = \"never\"\nwhat = \"open\"\ntarget = \"whatsapp\"\n";
+        let mut r: Rules = toml::from_str(old).unwrap();
+        assert!(r.text_enabled(0) && r.text_enabled(1));
+        assert!(!toml::to_string_pretty(&r).unwrap().contains("text_off"));
+        let ui = RuleUi::from_settings_page();
+        r.set_text_enabled(ui, 0, false);
+        assert!(!r.prompt_block().contains("Be brief") && r.prompt_block().contains("Use Chrome"));
+        let back: Rules = toml::from_str(&toml::to_string_pretty(&r).unwrap()).unwrap();
+        assert_eq!(back, r);
+        r.edit_text(ui, 0, "Be very brief");
+        assert!(!r.text_enabled(0));
+        r.add_text("Be very brief");
+        assert!(r.text_enabled(0) && r.text.len() == 2);
+        r.set_text_enabled(ui, 0, false);
+        r.remove_text(ui, 0);
+        assert!(r.text_off.is_empty());
+        r.set_text_enabled(ui, 0, false);
+        r.rules.clear();
+        assert!(r.prompt_block().is_empty(), "nothing on: no block");
+    }
+
+    #[test]
+    fn try_a_command_answers_in_plain_words() {
+        let mut r = Rules::default();
+        r.add(Effect::Never, What::Open, "whatsapp");
+        r.add(Effect::Ask, What::Pay, "");
+        assert!(r.try_command("open WhatsApp").starts_with("Brian would stop, because of your rule: Never open whatsapp."));
+        assert!(r.try_command("buy the book").starts_with("Brian would ask you first"));
+        r.add_text("Be brief");
+        let none = r.try_command("what time is it");
+        assert!(none.starts_with("None of your") && none.contains("written rule"), "{none}");
     }
 }
