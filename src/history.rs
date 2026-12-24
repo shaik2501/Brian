@@ -92,7 +92,7 @@ pub fn filter<'a>(v: &'a [Entry], q: &str, outcome: &str) -> Vec<&'a Entry> {
         .rev()
         .filter(|e| outcome.is_empty() || e.outcome.eq_ignore_ascii_case(outcome))
         .filter(|e| {
-            let hay = format!("{} {} {} {} {}", e.command, e.app, e.window, e.outcome, e.actions.join(" ")).to_lowercase();
+            let hay = format!("{} {} {} {} {} {}", e.command, e.app, crate::plain::app_name(&e.app), e.window, e.outcome, e.actions.join(" ")).to_lowercase();
             words.iter().all(|w| hay.contains(w))
         })
         .collect()
@@ -105,29 +105,6 @@ pub fn when(ts: i64, tz_min: i32) -> String {
     format!("{day} {:02}:{:02}", s / 3600, (s % 3600) / 60)
 }
 
-/// The list as markdown ("md") or plain text.
-pub fn export(v: &[&Entry], markdown: bool, tz_min: i32) -> String {
-    let mut s = String::new();
-    if markdown {
-        s.push_str("# Brian activity\n\n");
-    }
-    for e in v {
-        if markdown {
-            s.push_str(&format!("## {}: {}\n\n- Result: {} ({}, {} s)\n- App: {}{}\n- Engine: {}, tokens: {}\n", when(e.ts, tz_min), e.command, e.outcome, crate::pages::plural(e.steps as u64, "step"), e.secs, e.app, if e.window.is_empty() { String::new() } else { format!(" - {}", e.window) }, e.engine, e.tokens));
-            for a in &e.actions {
-                s.push_str(&format!("  - {a}\n"));
-            }
-            s.push('\n');
-        } else {
-            s.push_str(&format!("{}  {}  [{}]  {}, {} s, {}, {}\n", when(e.ts, tz_min), e.command, e.outcome, crate::pages::plural(e.steps as u64, "step"), e.secs, e.engine, crate::pages::plural(e.tokens, "token")));
-            for a in &e.actions {
-                s.push_str(&format!("    - {a}\n"));
-            }
-        }
-    }
-    s
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,17 +114,12 @@ mod tests {
     }
 
     #[test]
-    fn search_filter_and_export() {
+    fn search_and_filter() {
         let v = vec![e(1, "play lofi", "Done"), e(2, "open mail", "Stopped"), e(3, "send hello", "Denied")];
         assert_eq!(filter(&v, "play", "").len(), 1);
         assert_eq!(filter(&v, "", "stopped").len(), 1);
         assert_eq!(filter(&v, "typed enter", "").len(), 3, "the actions are searchable too");
         assert_eq!(filter(&v, "", "")[0].id, 3, "newest first");
-        let all: Vec<&Entry> = v.iter().collect();
-        let md = export(&all, true, 0);
-        assert!(md.starts_with("# Brian activity") && md.contains("Typed 'lofi'") && md.contains("Gemini, tokens: 4200"));
-        let txt = export(&all, false, 0);
-        assert!(txt.contains("[Done]") && txt.contains("12 s") && txt.contains("3 steps"));
     }
 
     #[test]

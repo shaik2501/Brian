@@ -78,7 +78,7 @@ fn lines(entries: &[&Entry], now: i64, tz: i32) -> Vec<(Style, String)> {
             v.push((Style::Day, day.clone()));
         }
         v.push((Style::Job, one_line(&e.command)));
-        let app = if e.app.trim().is_empty() { "no app".to_string() } else { one_line(&e.app) };
+        let app = if e.app.trim().is_empty() { "no app".to_string() } else { one_line(&crate::plain::app_name(&e.app)) };
         v.push((Style::Meta, format!("{}, {time}, {app}, {}", one_line(&e.outcome), duration(e.secs))));
         for (i, a) in e.actions.iter().enumerate() {
             v.push((Style::Step, format!("{}. {}", i + 1, one_line(a))));

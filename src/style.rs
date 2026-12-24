@@ -602,14 +602,18 @@ pub fn empty_state(ui: &mut Ui, title: &str, line: &str) {
 }
 
 /// The small card at the top right ("Saved"). `action` is an optional button. Returns (close, action pressed).
-pub fn notice(ctx: &egui::Context, text: &str, action: Option<&str>) -> (bool, bool) {
+pub fn notice(ctx: &egui::Context, ok: bool, text: &str, action: Option<&str>) -> (bool, bool) {
     let (mut close, mut act) = (false, false);
     egui::Area::new(egui::Id::new("notice")).order(egui::Order::Foreground).anchor(Align2::RIGHT_TOP, Vec2::new(-S4, S4)).show(ctx, |ui| {
         card_frame().inner_margin(egui::Margin::symmetric(S3 as i8, S2 as i8)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(Vec2::splat(S6), Sense::hover());
-                circle_icon(ui.painter(), r.center(), S6, MINT_BG(), SUCCESS(), Icon::Check);
-                ui.add(egui::Label::new(RichText::new(text).size(T_BODY).color(TEXT())));
+                let (bg, fg, ic) = if ok { (MINT_BG(), SUCCESS(), Icon::Check) } else { (PEACH_BG(), WARNING(), Icon::Warn) };
+                circle_icon(ui.painter(), r.center(), S6, bg, fg, ic);
+                // a long line wraps rather than leaving a small window
+                let room = (ui.ctx().content_rect().width() - SIDEBAR_W - FIELD_W / 2.0).max(FIELD_W);
+                let galley = ui.painter().layout(text.to_string(), regular(T_BODY), TEXT(), room);
+                ui.add(egui::Label::new(galley));
                 if let Some(a) = action {
                     act = link(ui, a).clicked();
                 }

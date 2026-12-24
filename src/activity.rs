@@ -1,49 +1,13 @@
 //! The Activity page: the Export list in the heading bar, the search field over the outcome tabs, and the jobs under
 //! day headings, each a closed card that opens in place.
+use crate::export::Kind;
 use crate::history::Entry;
 use crate::home::outcome_tone;
 use crate::pages::plural;
 use crate::style::{self, pal::*, Btn};
 use egui::{Align, Layout, RichText, Ui, Vec2};
 use std::collections::HashSet;
-
-/// Saving the list. PDF and Word come with `src/export.rs` on the other branch: this module is the one place that
-/// changes then.
-pub mod export {
-    use crate::history::Entry;
-    use std::path::{Path, PathBuf};
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum Kind {
-        Text,
-        Markdown,
-    }
-
-    /// The kinds that work now, as listed under Export.
-    pub const KINDS: [(Kind, &str); 2] = [(Kind::Text, "Text (.txt)"), (Kind::Markdown, "Markdown (.md)")];
-
-    /// A new file in `dir`, never over an old one: "name.txt", then "name (2).txt".
-    pub fn save(kind: Kind, entries: &[&Entry], dir: &Path) -> std::io::Result<PathBuf> {
-        use std::io::Write;
-        let ext = match kind {
-            Kind::Text => "txt",
-            Kind::Markdown => "md",
-        };
-        let now = crate::memory::Now::system();
-        let text = crate::history::export(entries, kind == Kind::Markdown, now.tz_min);
-        let stem = format!("Brian-activity-{}", crate::usage::day_key(now.unix, now.tz_min));
-        for n in 1..1000u32 {
-            let name = if n == 1 { format!("{stem}.{ext}") } else { format!("{stem} ({n}).{ext}") };
-            let path = dir.join(name);
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(mut f) => return f.write_all(text.as_bytes()).map(|_| path),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(e),
-            }
-        }
-        Err(std::io::Error::other("too many files of that name"))
-    }
-}
+use std::path::PathBuf;
 
 pub const OUTCOMES: [(&str, &str); 5] = [("", "All"), ("Done", "Done"), ("Stopped", "Stopped"), ("Denied", "Denied"), ("Failed", "Failed")];
 const SHOWN: usize = 200;
@@ -56,13 +20,23 @@ pub struct State {
     pub open: HashSet<u64>,
     pub confirm_all: bool,
     pub export_open: bool,
+    /// a save is running: the button waits
+    pub exporting: bool,
 }
 
 #[derive(Debug, PartialEq)]
 pub enum Act {
     Delete(u64),
     DeleteAll,
-    Export(export::Kind),
+    Export(Kind),
+}
+
+/// The notice after a save: whether it worked, what it says, and the file to show.
+pub fn saved_notice(result: Result<PathBuf, String>) -> (bool, String, Option<PathBuf>) {
+    match result {
+        Ok(p) => (true, format!("Saved {} in Documents", p.file_name().unwrap_or_default().to_string_lossy()), Some(p)),
+        Err(e) => (false, e, None),
+    }
 }
 
 /// How many entries each tab holds, within the search.
@@ -112,7 +86,8 @@ fn duration(secs: u32) -> String {
 }
 
 fn export_list(ui: &mut Ui, all: &[Entry], st: &mut State, act: &mut Option<Act>) {
-    let b = style::button(ui, "Export", Btn::Primary, None, !all.is_empty(), None);
+    let label = if st.exporting { "Saving\u{2026}" } else { "Export" };
+    let b = style::button(ui, label, Btn::Primary, None, !all.is_empty() && !st.exporting, None);
     if b.clicked() {
         st.export_open = !st.export_open;
     }
@@ -122,8 +97,8 @@ fn export_list(ui: &mut Ui, all: &[Entry], st: &mut State, act: &mut Option<Act>
     let area = egui::Area::new(egui::Id::new("export_list")).order(egui::Order::Foreground).pivot(egui::Align2::RIGHT_TOP).fixed_pos(b.rect.right_bottom() + Vec2::new(style::ZERO, style::S2)).show(ui.ctx(), |ui| {
         style::card_frame().inner_margin(egui::Margin::same(style::S2 as i8)).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = style::S1;
-            for (kind, label) in export::KINDS {
-                if style::button(ui, label, Btn::Quiet, None, true, Some(style::FIELD_W - style::S6)).clicked() {
+            for kind in Kind::ALL {
+                if style::button(ui, kind.label(), Btn::Quiet, None, true, Some(style::FIELD_W - style::S6)).clicked() {
                     *act = Some(Act::Export(kind));
                     st.export_open = false;
                 }
@@ -169,7 +144,7 @@ fn entry(ui: &mut Ui, e: &Entry, st: &mut State, tz_min: i32, act: &mut Option<A
             });
         });
         ui.horizontal_wrapped(|ui| {
-            style::muted(ui, &format!("{}   {}   {}", clock(e.ts, tz_min), e.app, duration(e.secs)));
+            style::muted(ui, &format!("{}   {}   {}", clock(e.ts, tz_min), crate::plain::app_name(&e.app), duration(e.secs)));
             if !e.device.is_empty() {
                 style::muted(ui, "From the phone");
             }
@@ -355,24 +330,42 @@ mod tests {
         assert_eq!(p.acts, [Act::DeleteAll]);
         p.acts.clear();
         p.click("Export");
-        assert!(p.has("Text (.txt)") && p.has("Markdown (.md)") && !p.has("PDF (.pdf)"), "only kinds that work");
-        p.click("Markdown (.md)");
-        assert_eq!(p.acts, [Act::Export(export::Kind::Markdown)]);
+        assert!(Kind::ALL.iter().all(|k| p.has(k.label())), "all four kinds");
+        p.click("Word (.docx)");
+        assert_eq!(p.acts, [Act::Export(Kind::Word)]);
         assert!(!p.st.export_open);
+        // while a save runs the button waits
+        p.acts.clear();
+        p.st.exporting = true;
+        p.frame(vec![]);
+        assert!(p.has("Saving\u{2026}") && !p.has("Export"));
+        p.click("Saving\u{2026}");
+        assert!(!p.st.export_open && p.acts.is_empty());
     }
 
     #[test]
-    fn saving_never_overwrites() {
-        let d = std::env::temp_dir().join(format!("brian-export-{}", std::process::id()));
-        std::fs::create_dir_all(&d).unwrap();
-        let all = three();
-        let list: Vec<&Entry> = all.iter().collect();
-        let a = export::save(export::Kind::Text, &list, &d).unwrap();
-        std::fs::write(&a, "mine").unwrap();
-        let b = export::save(export::Kind::Text, &list, &d).unwrap();
-        assert!(b.to_string_lossy().ends_with(" (2).txt"), "{b:?}");
-        assert_eq!(std::fs::read_to_string(&a).unwrap(), "mine");
-        assert!(std::fs::read_to_string(&b).unwrap().contains("write a note"));
-        let _ = std::fs::remove_dir_all(&d);
+    fn an_old_entry_shows_its_app_by_name_and_search_finds_it() {
+        assert_eq!(crate::plain::app_name("chrome.exe"), "Chrome");
+        assert_eq!(crate::plain::app_name("msedge.exe"), "Edge");
+        assert_eq!(crate::plain::app_name("NOTEPAD.EXE"), "Notepad");
+        assert_eq!(crate::plain::app_name(""), "");
+        let mut all = three();
+        all[0].app = "msedge.exe".into();
+        assert_eq!(crate::history::filter(&all, "edge", "").len(), 1);
+        let ctx = egui::Context::default();
+        crate::view::apply_theme(&ctx);
+        ctx.enable_accesskit();
+        let mut p = Page { ctx, st: State::default(), all, nodes: vec![], acts: vec![] };
+        p.frame(vec![]);
+        let says = |w: &str| p.nodes.iter().any(|n| n.value().is_some_and(|v| v.contains(w)) || n.label().is_some_and(|v| v.contains(w)));
+        assert!(says("Notepad") && says("Edge") && !says(".exe"));
+    }
+
+    #[test]
+    fn the_notice_says_where_the_file_is_or_why_not() {
+        let (ok, text, path) = saved_notice(Ok(PathBuf::from("x").join("Brian-activity-2026-12-24.pdf")));
+        assert!(ok && path.is_some());
+        assert_eq!(text, "Saved Brian-activity-2026-12-24.pdf in Documents");
+        assert_eq!(saved_notice(Err(crate::export::PDF_UNAVAILABLE.into())), (false, crate::export::PDF_UNAVAILABLE.to_string(), None));
     }
 }

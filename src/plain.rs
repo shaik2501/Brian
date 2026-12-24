@@ -18,6 +18,20 @@ pub fn browser_name(exe: &str) -> Option<&'static str> {
     }
 }
 
+/// A stored app for people: "chrome.exe" is "Chrome". Old history entries are named the same way when shown.
+pub fn app_name(exe: &str) -> String {
+    let e = exe.trim();
+    if let Some(b) = browser_name(e) {
+        return b.to_string();
+    }
+    let low = e.to_lowercase();
+    if low.ends_with(".exe") || low.starts_with("pkg:") {
+        crate::perms::friendly_place(e)
+    } else {
+        e.to_string()
+    }
+}
+
 /// "Brian practice page - Google Chrome" -> "Brian practice page".
 fn page_name(title: &str) -> String {
     let t = title.trim();

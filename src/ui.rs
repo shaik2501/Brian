@@ -468,7 +468,9 @@ struct BrianApp {
     live: bool,
     job_from: usize,
     /// the small card at the top right, with the file it can show
-    notice: Option<(String, Option<std::path::PathBuf>, Instant)>,
+    notice: Option<(bool, String, Option<std::path::PathBuf>, Instant)>,
+    /// a save of the activity list that is running
+    export_rx: Option<std::sync::mpsc::Receiver<Result<std::path::PathBuf, String>>>,
     usage_limits: (u32, u32),
     alert_at: Option<Instant>,
     setup: setup_screen::SetupUi,
@@ -584,6 +586,7 @@ impl BrianApp {
             live: false,
             job_from: 0,
             notice: None,
+            export_rx: None,
             usage_limits: (0, 0),
             alert_at: None,
             setup: Default::default(),
@@ -1657,17 +1660,32 @@ impl BrianApp {
                 crate::history::delete_all();
                 self.hist.clear();
             }
-            Some(activity::Act::Export(kind)) => {
-                let list = crate::history::filter(&self.hist, &self.hist_ui.query, &self.hist_ui.outcome);
-                let dir = crate::files::known_folder("Documents").unwrap_or_else(|| std::path::PathBuf::from("."));
-                let (text, path) = match activity::export::save(kind, &list, &dir) {
-                    Ok(p) => (format!("Saved {} in Documents", p.file_name().unwrap_or_default().to_string_lossy()), Some(p)),
-                    Err(e) => (format!("Could not save: {e}"), None),
-                };
-                self.notice = Some((text, path, Instant::now()));
+            Some(activity::Act::Export(kind)) if self.export_rx.is_none() => {
+                // what search and the tab show, in that order
+                let list: Vec<crate::history::Entry> = crate::history::filter(&self.hist, &self.hist_ui.query, &self.hist_ui.outcome).into_iter().cloned().collect();
+                self.export_rx = Some(crate::export::save_in_background(kind, list, crate::export::documents_dir(), now.tz_min));
+                self.hist_ui.exporting = true;
             }
+            Some(activity::Act::Export(_)) => {}
             None => {}
         }
+    }
+
+    fn export_tick(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.export_rx else { return };
+        let got = match rx.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(100));
+                return;
+            }
+            Ok(r) => r,
+            Err(_) => Err("Could not save the file.".to_string()),
+        };
+        self.export_rx = None;
+        self.hist_ui.exporting = false;
+        let (ok, text, path) = activity::saved_notice(got);
+        self.notice = Some((ok, text, path, Instant::now()));
+        ctx.request_repaint();
     }
 
     /// Home's grid from what is on this computer. No check, request, model or microphone is started.
@@ -2081,13 +2099,13 @@ impl BrianApp {
                 SAct::GeneralChanged => {
                     let mut new = self.settings.read().unwrap().clone();
                     crate::settings_rows::apply_general(&self.edit, &mut new);
-                    let said = match new.save() {
-                        Ok(()) => "Saved".to_string(),
-                        Err(e) => format!("Could not save: {e}"),
+                    let (ok, said) = match new.save() {
+                        Ok(()) => (true, "Saved".to_string()),
+                        Err(e) => (false, format!("Could not save: {e}")),
                     };
                     self.agent.apply_settings(&new);
                     *self.settings.write().unwrap() = new;
-                    self.notice = Some((said, None, Instant::now()));
+                    self.notice = Some((ok, said, None, Instant::now()));
                 }
                 SAct::Close => {
                     self.cancel_pick("");
@@ -2473,6 +2491,7 @@ impl eframe::App for BrianApp {
             self.update_compact(ctx);
         }
         self.tick_meter();
+        self.export_tick(ctx);
         self.usage_alert_tick();
         #[cfg(feature = "remote")]
         self.remote_tick();
@@ -2537,8 +2556,8 @@ impl eframe::App for BrianApp {
             }
         });
         // never over a permission card
-        if let Some((text, path, at)) = self.notice.clone().filter(|_| self.confirm.is_none()) {
-            let (close, show) = style::notice(ctx, &text, path.as_ref().map(|_| "Show in folder"));
+        if let Some((ok, text, path, at)) = self.notice.clone().filter(|_| self.confirm.is_none()) {
+            let (close, show) = style::notice(ctx, ok, &text, path.as_ref().map(|_| "Show in folder"));
             if show {
                 if let Some(p) = &path {
                     let _ = std::process::Command::new("explorer.exe").arg(format!("/select,{}", p.display())).spawn();

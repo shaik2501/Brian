@@ -26,7 +26,7 @@ fn saved(kind: Kind, d: &Path) -> PathBuf {
 fn text_and_markdown_have_days_jobs_and_numbered_steps() {
     let d = dir("text");
     let t = std::fs::read_to_string(saved(Kind::Text, &d)).unwrap();
-    for want in ["Brian activity", "Exported 2025-12-24", "2025-12-23", "2025-12-22", "Done, ", "chrome.exe, 1 min 15 s", "1. Opened <Chrome>", "2. Pressed"] {
+    for want in ["Brian activity", "Exported 2025-12-24", "2025-12-23", "2025-12-22", "Done, ", "Chrome, 1 min 15 s", "1. Opened <Chrome>", "2. Pressed"] {
         assert!(t.contains(want), "{want}: {t}");
     }
     let m = std::fs::read_to_string(saved(Kind::Markdown, &d)).unwrap();
