@@ -43,6 +43,23 @@ fn rules() -> Rules {
     r
 }
 
+fn made_up_profiles() -> Vec<crate::profiles::Profile> {
+    let p = |dir: &str, name: &str| crate::profiles::Profile { dir: dir.into(), name: name.into(), color: None, photo: false };
+    vec![p("Profile 1", "marlow finch"), p("Profile 2", "Marlow Finch"), p("Profile 3", "Devlin")]
+}
+
+fn saved_profile() -> crate::rules::ChromeProfile {
+    crate::rules::ChromeProfile { dir: "Profile 1".into(), name: "marlow finch".into() }
+}
+
+fn three_lines() -> Rules {
+    let mut r = Rules { chrome: Some(saved_profile()), ..Rules::default() };
+    r.add_always("always play music in Spotify");
+    r.add_always("from now on work on the second screen");
+    r.add_always("whenever I say good night, close the music player");
+    r
+}
+
 fn connectors() -> mcp::Store {
     let mut a = mcp::preset_firecrawl();
     a.has_key = true;
@@ -78,7 +95,7 @@ struct State {
 impl State {
     fn new(section: Section) -> State {
         let mem_ui = view::MemUi { routines: Some(vec![routine()]), ..Default::default() };
-        let rules_ui = RulesUi { sample: Some(rules()), ..Default::default() };
+        let rules_ui = RulesUi { sample: Some(rules()), profiles: Some(made_up_profiles()), ..Default::default() };
         State { edit: Settings::default(), mem: memory(), mem_ui, rules_ui, section, voice_reason: None, voice_note: None, cursor: true, bubble: true, acts: vec![] }
     }
     fn draw(&mut self, ui: &mut egui::Ui) {
@@ -259,6 +276,29 @@ fn rules_are_shown_before_they_are_saved_and_examples_only_fill_the_box() {
     assert!(p.shows("Brian will try to follow this, but can't promise."));
     p.click("Add rule");
     assert_eq!(count(&p), (1, 1));
+}
+
+#[test]
+fn always_do_shows_the_profile_and_each_line_says_who_keeps_it() {
+    let mut p = Page::new(Section::Rules);
+    p.s.rules_ui.sample = Some(Rules::default());
+    p.frame(vec![]);
+    for t in ["Always do", "Chrome profile", "Ask me"] {
+        assert!(p.shows(t), "{t}: {:?}", p.texts());
+    }
+    p.s.rules_ui.sample = Some(three_lines());
+    p.frame(vec![]);
+    for t in ["marlow finch (small letters)", "Brian always does this", "Brian tries to follow this", "Always play music in Spotify"] {
+        assert!(p.shows(t), "{t}: {:?}", p.texts());
+    }
+    let mut r = three_lines();
+    crate::settings_rules::apply(&mut r, Change::Switch(Which::Always(0), false));
+    assert_eq!(r.always_on().len(), 2);
+    crate::settings_rules::apply(&mut r, Change::EditAlways(0, "always play music in YouTube".into()));
+    assert_eq!((r.always[0].as_str(), r.always_on().len()), ("always play music in YouTube", 2));
+    crate::settings_rules::apply(&mut r, Change::Delete(Which::Always(0)));
+    crate::settings_rules::apply(&mut r, Change::Profile(None));
+    assert_eq!((r.always.len(), r.always_off.len(), r.chrome), (2, 0, None));
 }
 
 #[test]
@@ -530,7 +570,7 @@ fn settings_pictures() {
     std::fs::create_dir_all(&dir).unwrap();
     let states = [
         "memory-settings", "memory-closed", "memory-open", "memory-howtos", "memory-search", "memory-empty",
-        "rules-empty", "rules-filled", "rules-preview-kept", "rules-preview-tried", "rules-builder", "rules-try",
+        "rules-empty", "rules-always-profile", "rules-always-lines", "rules-filled", "rules-preview-kept", "rules-preview-tried", "rules-builder", "rules-try",
         "connectors-empty", "connectors-filled", "connectors-open", "connectors-add", "connectors-review",
         "skills-empty", "skills-filled", "skills-open", "skills-form", "skills-import",
         "voice", "voice-missing", "bubble",
@@ -568,6 +608,8 @@ fn settings_pictures() {
                         m.routines = Some(vec![]);
                     }
                     "rules-empty" => r.sample = Some(Rules::default()),
+                    "rules-always-profile" => r.sample = Some(Rules { chrome: Some(saved_profile()), ..Rules::default() }),
+                    "rules-always-lines" => r.sample = Some(three_lines()),
                     "rules-filled" => r.selected = Some(Which::Kept(1)),
                     "rules-preview-kept" => (r.text, r.pending) = ("Never open WhatsApp".into(), Some("Never open WhatsApp".into())),
                     "rules-preview-tried" => (r.text, r.pending) = ("Always use Chrome".into(), Some("Always use Chrome".into())),

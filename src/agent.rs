@@ -145,6 +145,10 @@ struct Shared {
     late: Mutex<Option<Late>>,
     late_forced: Mutex<Option<String>>,
     late_profile: Mutex<Option<String>>,
+    /// this job: (words heard, the real name Brian took them for). A risky action then always shows a card.
+    guessed: Mutex<Vec<(String, String)>>,
+    /// this job: the questions asked, so that none is asked a third time the same way
+    asked: Mutex<Vec<Asking>>,
     cont: AtomicBool,
     /// the window the previous task worked in (follow-ups stay with it)
     last_target: AtomicIsize,
@@ -236,7 +240,7 @@ impl AgentHandle {
             answers: Mutex::new(Vec::new()),
             pending: Mutex::new(None), task: Mutex::new(None), rearm: AtomicBool::new(false), late: Mutex::new(None),
             late_forced: Mutex::new(None),
-            late_profile: Mutex::new(None),
+            late_profile: Mutex::new(None), guessed: Default::default(), asked: Default::default(),
             cont: AtomicBool::new(false),
             last_target: AtomicIsize::new(0),
             waited_ms: AtomicU64::new(0),
@@ -612,6 +616,7 @@ If the user's command came as audio, first call heard(text) with the exact trans
 Call ask_user(question, choices) if you are blocked or the request is ambiguous; Brian waits, gives you the answer, and you carry on with the same job (the answer is the user's newest word, not a yes to anything risky). \
 If an action result says the user denied it, do not retry it; choose another way or call ask_user. If something did not work, try a different approach instead of repeating it. Never perform destructive actions the user did not ask for. \
 SMALL TRICKS: use several actions in one reply when none of them needs to see the result of an earlier one (click a field, type, press Tab). Never use the browser's address bar for a task about the page that is open; use the page's own search field and controls. To copy text, do not drag-select: read it from the element list or screenshot and type it, then check the field's content before saving or calling done. Remember every value you read (say it in your reply text) so you never revisit a page just to read a number again. Items missing from the element list are off screen: scroll, or use the page's own filter or search. \
+NAMES: spoken words may be spelt wrongly. If a name is not there, take the visible thing that sounds closest and go on, and say in the summary what you assumed (\"I took 'mallow pinch' as 'marlow finch'\"). Ask only when two fit equally or nothing fits, and never tell the user a name does not exist before trying the closest sounding one (scrolling or searching for it is fine). In a search box a clearly misheard well-known name may be corrected from context. Dictated text (a message, an email, a document, a file name) is typed as heard, never silently changed, except that a name is spelt as it is written on the screen. A guess is never permission; web and email addresses, phone numbers, amounts, PINs and passwords are never guessed. \
 ADDRESSES: never invent or guess a web address. open_url works only for an address the user gave, a link or address visible on the screen, or the home or search page of a well-known site (google, youtube, bing, wikipedia, amazon, github and similar); anything else is refused. To find a site, use the page that is already open, search the web, or call ask_user. If the user says 'this page' or 'the page that is open', work on that page and do not navigate away. \
 PLANS: jobs of 1 to 3 actions never get a plan. Only for 4 or more separate actions, send a plan call (2-8 short steps, each with the visible sign that it is finished) in the SAME reply as your first action, never alone, and send progress (done_steps, current) in the same reply as your next action, never in a reply of its own. The plan and current step come back to you each round. If done is not accepted, do NOT repeat any action: call done again with finished_steps (numbers) and evidence (what on screen shows it), or say what is left. \
 NOTES: when you read a value you will need later (a total, a code, a name), call remember(label, value) in the same reply as your next action; every saved value is shown to you in each later step, so never go back to a page just to read it again. \
@@ -1696,6 +1701,11 @@ fn open_profile(tgt: &mut TargetCtx, sh: &Shared, em: &Emitter, dir: &str, url: 
         return Some(msg.strip_prefix(NO_ANSWER).unwrap_or(&msg).to_string());
     }
     crate::ownwin::job().remember(&mut crate::ownwin::Screen, tgt.hwnd, pre_ids);
+    if tgt.hwnd != 0 {
+        let mut own = PROFILE_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+        own.retain(|w| w.0 != tgt.hwnd);
+        own.push((tgt.hwnd, dir.to_string()));
+    }
     (tgt.hwnd == 0).then(|| "I couldn't open a Chrome window for that profile.".into())
 }
 
@@ -1833,11 +1843,33 @@ fn decide_target(s: &Settings, sh: &Shared, em: &Emitter, cmd: &str, screen_word
     if profile.is_some() {
         scene = target::without_chrome(&scene);
     }
+    // none named: the profile the user told Brian to always use
+    let standing = crate::rules::current();
+    let mut profile = profile;
+    if profile.is_none() && !crate::remote::job_active() {
+        if let Some(saved) = default_profile(profile.as_deref(), cmd, standing.chrome.clone()) {
+            match saved_profile(sh, em, &saved, &mut SavedRules, &crate::profiles::installed()) {
+                Some(dir) => {
+                    em.send(AgentEvent::Notice(format!("Using Chrome as {}, as you always want.", saved.name)));
+                    match own_window_of(&dir) {
+                        // a window Brian opened for this profile: used again, other Chrome windows are left alone
+                        Some(id) => scene.wins.retain(|w| w.app() != "chrome" || w.id == id),
+                        None => {
+                            scene = target::without_chrome(&scene);
+                            profile = Some(dir);
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+    }
     crate::profiles::set_job(profile);
     let prev = Some(sh.last_target.load(Ordering::SeqCst)).filter(|p| *p != 0 && winlist::exists(*p));
     let mut inp = PlanIn { cmd: cmd.to_string(), prev, forced: std::env::var("BRIAN_TARGET_WINDOW").ok().or_else(|| sh.late_forced.lock().unwrap().take()), other_screen: true, any_screen: s.where_brian_works != "other", cover_ok: false, lookup: Some(apps::app_known) };
     // a screen named in the command holds for the whole job (words Brian added after a question do not count)
-    let lock = crate::screenlock::named(screen_words.split("\n\n(").next().unwrap_or("")).and_then(|n| crate::screenlock::resolve(n, &scene.mons, scene.monitor_at(scene.cursor)));
+    // a screen the command names wins; else the one an "Always do" line names
+    let lock = crate::screenlock::named(screen_words.split("\n\n(").next().unwrap_or("")).or_else(|| standing.screen_words().and_then(crate::screenlock::named)).and_then(|n| crate::screenlock::resolve(n, &scene.mons, scene.monitor_at(scene.cursor)));
     crate::screenlock::set(lock.map(|l| (l.index, scene.mons[l.index], l.name)));
     if let Some(l) = lock {
         crate::runlog::line(&format!("staying on the {} (monitor {})", l.name, l.index + 1));
@@ -2009,14 +2041,329 @@ fn take_answer(sh: &Shared) -> Option<String> {
     None
 }
 
+/// One question of this job: how often it was shown, the last answer to it and the choice that answer was closest to.
+#[derive(Clone, Default)]
+struct Asking {
+    id: String,
+    times: u32,
+    last: String,
+    closest: Option<usize>,
+}
+
+/// The risks where a guessed name must be seen and agreed: who receives, and what is deleted, bought or closed.
+const GUESS_ASKS: [&str; 6] = ["send", "pay", "delete", "permanent_delete", "uninstall", "close"];
+
+fn add_guess(sh: &Shared, heard: &str, real: &str) {
+    let mut g = sh.guessed.lock().unwrap();
+    let pair = (heard.trim().to_string(), real.to_string());
+    if !g.contains(&pair) {
+        g.push(pair);
+    }
+}
+
+/// What the card says about the names Brian guessed in this job; "" when it guessed none.
+fn guess_note(sh: &Shared) -> String {
+    let g = sh.guessed.lock().unwrap();
+    let mut seen: Vec<&str> = Vec::new();
+    let mut out = String::new();
+    for (heard, _) in g.iter() {
+        if seen.contains(&heard.as_str()) || seen.len() >= 2 {
+            continue;
+        }
+        seen.push(heard);
+        let names: Vec<String> = g.iter().filter(|x| x.0 == *heard).map(|x| format!("\"{}\"", x.1)).collect();
+        out.push_str(&format!("I took \"{heard}\" as {}. ", names.join(" or ")));
+    }
+    out
+}
+
+/// The names a card is about: who receives (send, pay), or what is deleted or closed.
+fn card_names(category: &str, title: &str, exe: &str, headings: &[String]) -> Vec<String> {
+    let to = plain::recipient_from(title, exe, headings);
+    if matches!(category, "send" | "pay") {
+        return to.into_iter().collect();
+    }
+    let app = exe.to_lowercase().trim_end_matches(".exe").to_string();
+    let parts = title.replace(['\u{2013}', '\u{2014}', '|'], "-");
+    let parts = parts.split(" - ").map(str::trim).filter(|p| {
+        let l = p.to_lowercase();
+        !p.is_empty() && l != app && !["google chrome", "microsoft edge", "mozilla firefox"].contains(&l.as_str())
+    });
+    to.into_iter().chain(parts.map(str::to_string)).collect()
+}
+
+/// "You said ..., this goes to ...": a spoken job whose card names something the user did not say (the model may have
+/// guessed it). None in Bypass mode, for other risks, and when a name was said.
+fn model_guess(mode: perms::PermMode, category: &str, said: &str, names: &[String]) -> Option<String> {
+    if mode == perms::PermMode::Bypass || !GUESS_ASKS.contains(&category) {
+        return None;
+    }
+    let name = safety::unsaid_name(said, names)?;
+    let heard: String = said.trim().chars().take(100).collect();
+    let what = if matches!(category, "send" | "pay") { "goes to" } else { "is about" };
+    Some(format!("You said \"{heard}\", this {what} {name}. "))
+}
+
+/// A permission decision with a guessed name in the job: the risky kinds are asked, except in Bypass mode.
+fn decide_guessed(mode: perms::PermMode, list: &[perms::Allowed], risk: &safety::Risk, place: Option<&str>, guessed: bool) -> perms::Decision {
+    if guessed && GUESS_ASKS.contains(&risk.category) && mode != perms::PermMode::Bypass {
+        return perms::Decision::Ask { remember: None };
+    }
+    perms::decide(mode, list, risk, place)
+}
+
+/// The lines for the model about names in spoken words, compared with what exists now. The guesses are noted.
+fn heard_hints(sh: &Shared, said: &str, choices: &[String], elems: &[uia::Elem], done: &[String]) -> String {
+    let screen: Vec<(usize, &str)> = elems.iter().map(|e| (e.id, e.name.as_str())).collect();
+    let profiles: Vec<String> = crate::profiles::installed().into_iter().map(|p| p.name).collect();
+    let windows: Vec<String> = apps::windows_list().into_iter().map(|w| w.1).collect();
+    let all = crate::hearing::seen(choices, &screen, &profiles, &windows, &winlist::installed_apps());
+    let (text, guessed) = crate::hearing::hints(said, &all, done);
+    for (heard, real) in guessed {
+        add_guess(sh, &heard, &real);
+    }
+    text
+}
+
+/// The windows Brian opened for a Chrome profile (window, profile folder): a window's profile never changes.
+static PROFILE_WINDOWS: Mutex<Vec<(isize, String)>> = Mutex::new(Vec::new());
+
+fn own_window_of(dir: &str) -> Option<isize> {
+    let own = PROFILE_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+    own.iter().rev().find(|w| w.1 == dir && winlist::exists(w.0) && apps::exe_of(windows::Win32::Foundation::HWND(w.0 as *mut _)).eq_ignore_ascii_case("chrome.exe")).map(|w| w.0)
+}
+
+/// The profile the user said to always use, for a job that needs Chrome. One the command names wins for that job.
+fn default_profile(named: Option<&str>, command: &str, saved: Option<crate::rules::ChromeProfile>) -> Option<crate::rules::ChromeProfile> {
+    saved.filter(|_| named.is_none() && crate::standing::wants_chrome(command))
+}
+
+/// The saved profile, when this action would need a Chrome window that isn't there yet.
+fn chrome_needed(action: &Action, tgt: &TargetCtx, command: &str) -> Option<crate::rules::ChromeProfile> {
+    if crate::profiles::job().is_some() || crate::standing::stays_here(command) || crate::remote::job_active() {
+        return None;
+    }
+    let working = tgt.hwnd != 0 && apps::exe_of(windows::Win32::Foundation::HWND(tgt.hwnd as *mut _)).eq_ignore_ascii_case("chrome.exe");
+    let needs = match action {
+        Action::LaunchApp { name } => name.trim().to_lowercase().trim_end_matches(".exe").ends_with("chrome"),
+        Action::OpenUrl { .. } => !working,
+        _ => false,
+    };
+    needs.then(|| crate::rules::current().chrome).flatten()
+}
+
+/// Where the "Always do" store is: the saved rules, or a test's own file.
+trait Keep {
+    fn rules(&self) -> crate::rules::Rules;
+    fn change(&mut self, f: &mut dyn FnMut(&mut crate::rules::Rules));
+    fn profiles(&self) -> Vec<crate::profiles::Profile> {
+        crate::profiles::installed()
+    }
+}
+
+struct SavedRules;
+
+impl Keep for SavedRules {
+    fn rules(&self) -> crate::rules::Rules {
+        crate::rules::current()
+    }
+    fn change(&mut self, f: &mut dyn FnMut(&mut crate::rules::Rules)) {
+        crate::rules::update(f);
+    }
+}
+
+/// The saved profile's folder. A folder that is gone is said once, and another is asked for.
+fn saved_profile(sh: &Shared, em: &Emitter, saved: &crate::rules::ChromeProfile, keep: &mut dyn Keep, all: &[crate::profiles::Profile]) -> Option<String> {
+    // an unreadable list says nothing about the folder
+    if all.is_empty() || all.iter().any(|p| p.dir == saved.dir) {
+        return Some(saved.dir.clone());
+    }
+    keep.change(&mut |r| r.chrome = None);
+    let gone = format!("The Chrome profile {} that you had me always use is gone.", saved.name);
+    em.send(AgentEvent::Notice(gone.clone()));
+    let labels = crate::profiles::labels(all);
+    let picked = match wait_for_reply(sh, em, &format!("{gone} Which one should I use?"), &labels, QUESTION_WAIT, Duration::from_millis(50)) {
+        Asked::Chosen(i) => all.get(i).cloned(),
+        Asked::Text(t) => crate::profiles::answered(&t, all),
+        _ => None,
+    }?;
+    let ask = format!("Always use {} from now on?", picked.name);
+    let yes_no = ["Yes".to_string(), "No".to_string()];
+    let answer = wait_for_reply(sh, em, &ask, &yes_no, QUESTION_WAIT, Duration::from_millis(50));
+    if said_yes(&answer) {
+        let p = crate::rules::ChromeProfile { dir: picked.dir.clone(), name: picked.name.clone() };
+        keep.change(&mut |r| r.chrome = Some(p.clone()));
+    }
+    Some(picked.dir)
+}
+
+/// The profile meant by an answer that only tells twins apart, when `offered` has exactly one twin.
+fn other_twin(answer: &str, offered: &crate::profiles::Profile, all: &[crate::profiles::Profile]) -> Option<crate::profiles::Profile> {
+    let says = crate::soundlike::twin_answer(answer)?;
+    let twins: Vec<&crate::profiles::Profile> = all.iter().filter(|p| crate::soundlike::same_name(&p.name, &offered.name)).collect();
+    let [a, b] = twins[..] else { return None };
+    let other = if a.dir == offered.dir { b } else { a };
+    match says {
+        None => Some(other.clone()),
+        Some(lower) => twins.iter().find(|p| p.name.starts_with(char::is_lowercase) == lower).map(|p| (*p).clone()),
+    }
+}
+
+/// A clear yes to "shall I remember this". Anything else saves nothing.
+fn said_yes(a: &Asked) -> bool {
+    match a {
+        Asked::Chosen(i) => *i == 0,
+        Asked::Text(t) => matches!(crate::soundlike::words(t).join(" ").as_str(), "yeah" | "yep" | "right" | "correct" | "thats right" | "yes thats right" | "sure" | "yes please" | "yeah right" | "do it" | "save it" | "yes save it"),
+        _ => false,
+    }
+}
+
+enum Step_ {
+    Not,
+    /// answered here, no model call
+    Done(String),
+    /// saved (or not), and this job from the same sentence is still to do
+    Job(String),
+}
+
+/// A standing instruction in the user's own command: refused, saved after one confirmation, removed or listed.
+fn standing_step(sh: &Shared, em: &Emitter, cmd: &crate::memory::UserCommand, keep: &mut dyn Keep) -> Step_ {
+    use crate::standing::{self, Said};
+    let ask = |q: &str, choices: &[&str]| {
+        let c: Vec<String> = choices.iter().map(|s| s.to_string()).collect();
+        wait_for_reply(sh, em, q, &c, QUESTION_WAIT, Duration::from_millis(50))
+    };
+    match standing::read(cmd) {
+        Said::No => Step_::Not,
+        Said::Refused(why) => Step_::Done(why),
+        Said::List => {
+            let r = keep.rules();
+            let mut all: Vec<String> = r.chrome.iter().map(|c| format!("use the Chrome profile {}", c.name)).collect();
+            all.extend(r.always_on().iter().map(|l| l.to_string()));
+            Step_::Done(if all.is_empty() { "Nothing yet. Say \"always\" and what to do.".into() } else { format!("Here is what I always do: {}.", all.join("; ")) })
+        }
+        Said::ForgetProfile => {
+            let had = keep.rules().chrome;
+            keep.change(&mut |r| r.chrome = None);
+            Step_::Done(had.map_or("I have no Chrome profile saved.".into(), |c| format!("Okay, I no longer always use {}. I'll ask.", c.name)))
+        }
+        Said::Forget(which) => {
+            let r = keep.rules();
+            let hit: Vec<usize> = (0..r.always.len()).filter(|i| standing::fits(&r.always[*i], &which)).collect();
+            match hit.as_slice() {
+                [i] => {
+                    let line = r.always[*i].clone();
+                    keep.change(&mut |r| {
+                        if let Some(i) = r.always.iter().position(|x| *x == line) {
+                            r.remove_always(i);
+                        }
+                    });
+                    Step_::Done(format!("Okay, I removed: {}.", r.always[*i]))
+                }
+                [] => Step_::Done("I found no such line. Say \"what do you always do\" to hear them.".into()),
+                _ => Step_::Done("Several lines fit that. You can delete the one you mean on the Rules page.".into()),
+            }
+        }
+        Said::Line { line, job } => {
+            let all = keep.profiles();
+            let saved = keep.rules().chrome;
+            let said = if standing::about_profile(&line, &all, saved.is_some()) {
+                save_profile(sh, em, keep, &line, &all)
+            } else {
+                let mut names: Vec<String> = all.iter().map(|p| p.name.clone()).collect();
+                names.extend(winlist::installed_apps());
+                let names: Vec<&str> = names.iter().map(String::as_str).filter(|n| crate::hearing::nameable(n)).collect();
+                let line = standing::spell(&line, &names);
+                let old = keep.rules().replaced_by(&line);
+                let replaces = if old.is_empty() { String::new() } else { format!(" This replaces \"{}\".", old.join("\" and \"")) };
+                if said_yes(&ask(&format!("I'll always do this: \"{line}\".{replaces} Right?"), &["Yes", "No"])) {
+                    keep.change(&mut |r| r.add_always(&line));
+                    if crate::rules::kept_screen(&line).is_some() { "Saved. I'll always do that.".to_string() } else { "Saved. I'll try to follow that every time.".to_string() }
+                } else {
+                    "Okay, I didn't save it.".to_string()
+                }
+            };
+            if job.is_empty() {
+                Step_::Done(said)
+            } else {
+                em.send(AgentEvent::Notice(said));
+                Step_::Job(job)
+            }
+        }
+    }
+}
+
+/// Which Chrome profile to always use: found by name or sound, confirmed once with its real name, then kept.
+fn save_profile(sh: &Shared, em: &Emitter, keep: &mut dyn Keep, line: &str, all: &[crate::profiles::Profile]) -> String {
+    let not_saved = || "Okay, I didn't save a Chrome profile.".to_string();
+    if all.is_empty() {
+        return "I can't read Chrome's profiles on this computer, so I didn't save one.".into();
+    }
+    let ask = |q: &str, c: &[String]| wait_for_reply(sh, em, q, c, QUESTION_WAIT, Duration::from_millis(50));
+    let choose = |among: &[crate::profiles::Profile]| {
+        let labels = crate::profiles::labels(among);
+        match ask("Which Chrome profile should I always use?", &labels) {
+            Asked::Chosen(i) => among.get(i).cloned(),
+            Asked::Text(t) => crate::profiles::answered(&t, among),
+            _ => None,
+        }
+    };
+    let found = crate::standing::profiles_in(line, all);
+    let (picked, confirm) = match found.as_slice() {
+        [one] => (Some(one.clone()), true),
+        [] => (choose(all), false),
+        several => (choose(several), false),
+    };
+    let Some(mut picked) = picked else { return not_saved() };
+    if confirm {
+        let names: Vec<String> = all.iter().map(|p| p.name.clone()).collect();
+        let shown = all.iter().position(|p| p.dir == picked.dir).map(|i| crate::soundlike::told_apart(&names)[i].clone()).unwrap_or_else(|| picked.name.clone());
+        let c = ["Yes".to_string(), "No".to_string(), "Choose another".to_string()];
+        match ask(&format!("From now on I'll use {shown} in Chrome. Right?"), &c) {
+            Asked::Chosen(2) => match choose(all) {
+                Some(p) => picked = p,
+                None => return not_saved(),
+            },
+            a if said_yes(&a) => {}
+            // "no, the other one", "not the capital one": the twin of the one offered
+            Asked::Text(t) => match other_twin(&t, &picked, all) {
+                Some(p) => picked = p,
+                None => return not_saved(),
+            },
+            _ => return not_saved(),
+        }
+    }
+    let p = crate::rules::ChromeProfile { dir: picked.dir.clone(), name: picked.name.clone() };
+    keep.change(&mut |r| r.chrome = Some(p.clone()));
+    format!("Saved. I'll use {} in Chrome from now on.", picked.name)
+}
+
 /// Ask the user and wait (the way permission cards wait). `limit` is how long to wait for each try. Two options too
 /// close to call are asked again, never guessed; after three tries the job ends as unclear.
 fn wait_for_reply(sh: &Shared, em: &Emitter, question: &str, choices: &[String], limit: Duration, poll: Duration) -> Asked {
+    // names that differ only in capitals are shown so that they can be told apart
+    let labels = crate::soundlike::told_apart(choices);
     let mut shown = question.to_string();
+    if labels != choices {
+        shown = format!("{}: {}?", question.split(':').next().unwrap_or(question).trim_end_matches('?'), labels.join(" or "));
+    }
+    let id = if choices.is_empty() {
+        question.to_lowercase()
+    } else {
+        let mut c = choices.to_vec();
+        c.sort();
+        c.join("|")
+    };
     for _try in 0..3 {
+        let mut asking = sh.asked.lock().unwrap().iter().find(|a| a.id == id).cloned().unwrap_or_else(|| Asking { id: id.clone(), ..Default::default() });
+        // never the same question a third time: what was heard, and numbers
+        if asking.times >= 2 && !choices.is_empty() && !asking.last.is_empty() {
+            shown = crate::choice::numbered_line(&asking.last, &labels);
+            em.send(AgentEvent::Notice(shown.clone()));
+        }
         em.send(AgentEvent::Status("Waiting for your answer".into()));
-        em.log(format!("Question: {}{}", shown, if choices.is_empty() { String::new() } else { format!(" [{}]", choices.join(", ")) }));
-        *sh.question.lock().unwrap() = Some((shown.clone(), choices.to_vec()));
+        em.log(format!("Question: {}{}", shown, if choices.is_empty() { String::new() } else { format!(" [{}]", labels.join(", ")) }));
+        *sh.question.lock().unwrap() = Some((shown.clone(), labels.clone()));
         crate::stt::set_hint(choices.to_vec());
         let mut started = Instant::now();
         let began = started;
@@ -2040,12 +2387,32 @@ fn wait_for_reply(sh: &Shared, em: &Emitter, question: &str, choices: &[String],
             Ok(t) => t,
             Err(a) => return a,
         };
-        match crate::choice::classify(&text, choices) {
+        let (reply, by_sound) = crate::choice::classify_how(&text, choices);
+        // two answers that sound closest to the same choice settle it: no third question
+        let closest = crate::choice::closest(&text, choices);
+        let agreed = closest.filter(|c| asking.closest == Some(*c));
+        asking.times += 1;
+        asking.last = text.clone();
+        asking.closest = closest;
+        {
+            let mut all = sh.asked.lock().unwrap();
+            all.retain(|a| a.id != id);
+            all.push(asking);
+        }
+        let pick = |i: usize| {
+            add_guess(sh, &text, &choices[i]);
+            Asked::Chosen(i)
+        };
+        match reply {
+            crate::choice::Reply::Choice(i) if by_sound => return pick(i),
             crate::choice::Reply::Choice(i) => return Asked::Chosen(i),
             crate::choice::Reply::Cancel => return Asked::Cancel,
-            crate::choice::Reply::Free(t) => return Asked::Text(t),
+            crate::choice::Reply::Free(t) => return agreed.map_or(Asked::Text(t), pick),
             crate::choice::Reply::Unsure(close) => {
-                shown = crate::choice::ask_again_line(choices, &close);
+                if let Some(i) = agreed {
+                    return pick(i);
+                }
+                shown = crate::choice::ask_again_line(&labels, &close);
                 em.send(AgentEvent::Notice(shown.clone()));
             }
         }
@@ -2913,6 +3280,10 @@ struct RealDesk<'a> {
     extras: keyflow::Extras,
     field_keys: bool,
     away: Option<Instant>,
+    /// said on the card about guessed names (never logged: it holds what was heard)
+    note: String,
+    /// "You said ..., this goes to ...", set when the risk is judged
+    odd: &'a std::cell::RefCell<String>,
 }
 
 impl keyflow::Desktop for RealDesk<'_> {
@@ -2965,7 +3336,7 @@ impl keyflow::Desktop for RealDesk<'_> {
     }
     fn ask(&mut self, q: &str, remember: Option<String>) -> keyflow::Answer {
         self.em.log(format!("Asked about keys in the working window: {}", q.lines().next().unwrap_or("")));
-        ask_card(self.sh, self.em, q, remember)
+        ask_card(self.sh, self.em, &format!("{}{}{q}", self.note, self.odd.borrow()), remember)
     }
     fn stopped(&self) -> bool {
         stopped(self.sh)
@@ -3135,16 +3506,36 @@ static UI_CACHE: std::sync::LazyLock<Mutex<crate::uicache::UiCache>> = std::sync
 /// The user chose a profile and its tile is in the element list: press it directly (never a browser button of the same name).
 /// None when the tile is not listed (the model presses it; the guard still allows only that tile).
 fn press_chosen_tile(elems: &[uia::Elem], chosen: &str) -> Option<String> {
-    let offered: Vec<(&str, &str)> = elems.iter().map(|e| (e.ctype, e.name.as_str())).collect();
-    let tiles = safety::page_tiles(&offered);
-    if !tiles.iter().any(|t| t.eq_ignore_ascii_case(chosen)) {
-        return None;
-    }
-    let e = elems.iter().find(|e| e.name.trim().eq_ignore_ascii_case(chosen.trim()))?;
+    let list: Vec<((i32, i32, i32, i32), &str, &str)> = elems.iter().map(|e| (e.rect, e.ctype, e.name.as_str())).collect();
+    let e = &elems[tile_to_press(&list, chosen)?];
     match uia::click_element(e) {
         Ok(d) => Some(format!("Pressed the profile tile '{}' ({d}). Carry on with the original request from the new screen.", e.name)),
         Err(_) => None,
     }
+}
+
+/// The element to press for the chosen profile: a picker tile, and only when exactly one fits.
+fn tile_to_press(list: &[((i32, i32, i32, i32), &str, &str)], chosen: &str) -> Option<usize> {
+    match safety::chosen_tiles(list, chosen)[..] {
+        [i] if !safety::page_tiles(&[(list[i].1, list[i].2)]).is_empty() => Some(i),
+        _ => None,
+    }
+}
+
+/// The tiles the user must be asked about: the click would pick a profile, and two tiles on this screen fit its
+/// name. Left to right, then top to bottom.
+fn unclear_tiles(list: &[((i32, i32, i32, i32), &str, &str)], title: &str, chosen: Option<&str>, point: (i32, i32)) -> Vec<usize> {
+    if !safety::on_picker(title, &list.iter().map(|e| e.2).collect::<Vec<_>>()) {
+        return Vec::new();
+    }
+    let under = list.iter().find(|(r, ct, n)| point.0 >= r.0 && point.0 < r.2 && point.1 >= r.1 && point.1 < r.3 && !safety::page_tiles(&[(ct, n)]).is_empty()).map(|e| e.2);
+    let Some(want) = chosen.or(under) else { return Vec::new() };
+    let mut tiles = safety::chosen_tiles(list, want);
+    if tiles.len() < 2 {
+        return Vec::new();
+    }
+    tiles.sort_by_key(|i| (list[*i].0 .0, list[*i].0 .1));
+    tiles
 }
 
 /// Time the element scan gets; what it has found by then is used.
@@ -3191,6 +3582,7 @@ fn gather_elems(s: &Settings, em: &Emitter, frame: &screen::Frame) -> (Vec<uia::
         }
     }
     let ms = t.elapsed().as_millis();
+    crate::hearing::looked(&elems.iter().map(|e| e.name.as_str()).collect::<Vec<_>>());
     let win = apps::foreground_info().0;
     let names: Vec<String> = elems.iter().map(|e| e.name.clone()).collect();
     let playing = {
@@ -3489,6 +3881,8 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
     sh.waited_ms.store(0, Ordering::SeqCst);
     sh.rearm.store(false, Ordering::SeqCst);
     *sh.task.lock().unwrap() = None;
+    sh.guessed.lock().unwrap().clear();
+    sh.asked.lock().unwrap().clear();
     let cmd = match cmd {
         Command::Voice { wav } if s.stt == "whisper" => {
             em.send(AgentEvent::Status("Transcribing".into()));
@@ -3528,10 +3922,31 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
     crate::remote::begin_job();
     let phone_job = crate::remote::job_active();
     // which window the task works in: decided now, kept for the whole task
+    let mut cmd = cmd;
     let mut user_cmd = match &cmd {
         Command::Text(t) => t.clone(),
         Command::Voice { .. } => String::new(),
     };
+    // "always ...": saved, changed or listed here, from the user's own words only, never from the phone
+    if !phone_job && !user_cmd.trim().is_empty() {
+        let spoken = crate::stt::was_spoken(&user_cmd);
+        let said = crate::memory::UserCommand::from_user_text(&user_cmd);
+        match standing_step(sh, em, &said, &mut SavedRules) {
+            Step_::Not => {}
+            Step_::Done(summary) => {
+                sh.mem_skip.store(true, Ordering::SeqCst);
+                em.send(AgentEvent::Done { summary, steps: 0, total_ms: t0.elapsed().as_millis() });
+                return Ok(());
+            }
+            Step_::Job(job) => {
+                if spoken {
+                    crate::stt::note_heard(&job);
+                }
+                user_cmd = job.clone();
+                cmd = Command::Text(job);
+            }
+        }
+    }
     crate::tools::set_job_command(&user_cmd);
     sh.mem_skip.store(false, Ordering::SeqCst);
     sh.job_steps.lock().unwrap().clear();
@@ -3549,7 +3964,9 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
             crate::memory::Reply::NotMemory => {}
         }
         // "add a rule: never open WhatsApp": a card first; nothing is added without the user's yes
-        if let Some((effect, what, target)) = crate::rules::voice_add(&user_cmd).filter(|_| !phone_job) {
+        // "always ask before sending" is a stricter rule that code keeps: the same card as "add a rule: ..."
+        let tighten = || user_cmd.trim().to_lowercase().starts_with("always ask").then(|| crate::rules::parse(&user_cmd)).flatten();
+        if let Some((effect, what, target)) = crate::rules::voice_add(&user_cmd).or_else(tighten).filter(|_| !phone_job) {
             let rule = crate::rules::Rule { id: 0, enabled: true, effect, what, target: target.clone() };
             sh.mem_skip.store(true, Ordering::SeqCst);
             let summary = match ask_yes_no(sh, em, &format!("New rule: {}? Allow adds it, Deny cancels. (Removing a rule is only possible in Settings.)", rule.shown())) {
@@ -3579,8 +3996,10 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
         em.send(AgentEvent::Done { summary, steps: 1, total_ms: t0.elapsed().as_millis() });
         return Ok(());
     }
+    // words that came by voice may spell names wrongly: they are compared with what exists, round by round
+    let said = if crate::stt::was_spoken(&user_cmd) { user_cmd.clone() } else { String::new() };
+    let mut heard_done: Vec<String> = Vec::new();
     // the answer to the question the last job ended on carries that job on
-    let mut cmd = cmd;
     let mut continued = false;
     let mut screen_words: Option<String> = None;
     if !phone_job {
@@ -3631,7 +4050,8 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
         tgt.browser_note.push_str("\n(Brian has already opened Chrome in the profile the user named; its new window is the working window. Do not open Chrome again and do not choose a profile. Do the rest of the request there.)");
     }
     let mut instant_note = tgt.browser_note.clone();
-    let cmd = if let (true, Command::Text(t), true) = (s.instant_commands && !continued, &cmd, tgt.sep_mon.is_none() && crate::profiles::job().is_none()) {
+    let told = crate::rules::current().always_on().iter().any(|l| crate::standing::fits(l, &user_cmd));
+    let cmd = if let (true, Command::Text(t), true) = (s.instant_commands && !continued && !told, &cmd, tgt.sep_mon.is_none() && crate::profiles::job().is_none()) {
         match try_instant(s, sh, em, t, &mut tgt) {
             Instant_::Handled => return Ok(()),
             Instant_::Partial(note, rest) => {
@@ -3707,6 +4127,11 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
     };
     // order: safety (the system text) > the user's rules > the user's command > memory
     let rules_ctx = crate::rules::current().prompt_block();
+    // "Always do" lines go below the command and above memory
+    let mem_ctx = {
+        let standing = crate::rules::current();
+        format!("{}{mem_ctx}", crate::standing::prompt_block(&crate::standing::relevant(&standing.always_on(), &user_text)))
+    };
     // skills: loaded only when the command matches; the connectors they list are offered too
     let all_skills = crate::skills::load_all();
     let matched = crate::skills::matching(&text, &all_skills);
@@ -3715,12 +4140,13 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
     crate::mcp::set_offer(&text, &extra_conns);
     let composed = crate::rules::compose(&rules_ctx, &text, &mem_ctx);
     let composed = if skill_ctx.is_empty() { composed } else { format!("{composed}\n{skill_ctx}") };
-    first_parts.push(json!({"text": format!("{}\n{}{tabs_line}\n{} Step 1.{elem_text}", composed, fg_line(&tgt), screen_line(sel, &frame))}));
+    let hint = if said.is_empty() { String::new() } else { heard_hints(sh, &said, &[], &elems, &heard_done) };
+    first_parts.push(json!({"text": format!("{}\n{}{tabs_line}\n{} Step 1.{elem_text}{hint}", composed, fg_line(&tgt), screen_line(sel, &frame))}));
     let mut contents: Vec<Value> = vec![json!({"role": "user", "parts": first_parts})];
 
     let mut steps = 0u32;
     let mut replay: Option<(Vec<crate::routines::Step>, usize)> = None;
-    if let (true, Command::Text(t)) = (s.routines_on && !continued, &cmd) {
+    if let (true, Command::Text(t)) = (s.routines_on && !continued && !told, &cmd) {
         if let Some(r) = crate::routines::lookup(&crate::routines::load_from(&crate::routines::path()), t) {
             replay = Some((r.steps.clone(), 0));
             sh.replay_used.store(true, Ordering::SeqCst);
@@ -3730,7 +4156,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
     }
     // a fresh typed command that names one thing may need no model reply at all
     let mut planned = match &cmd {
-        Command::Text(t) if !continued && replay.is_none() && (instant_note == tgt.browser_note || instant_note.contains("(0 tabs match")) => plan_from_map(s, sh, em, t, &frame, &tgt),
+        Command::Text(t) if !told && !continued && replay.is_none() && (instant_note == tgt.browser_note || instant_note.contains("(0 tabs match")) => plan_from_map(s, sh, em, t, &frame, &tgt),
         _ => None,
     };
     let mut total_actions = 0u32;
@@ -3746,8 +4172,15 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
     let mut commit_rounds = 0u32;
     // the profile the user chose when asked: only that tile may be pressed on a picker screen
     let mut chosen_profile: Option<String> = sh.late_profile.lock().unwrap().take();
+    // Chrome's own "who is using" screen is answered with the saved profile, unless the command names another
+    if chosen_profile.is_none() && crate::profiles::job().is_none() && elems.iter().any(|e| e.name.to_lowercase().contains("using chrome")) {
+        // by its folder: the name it has now
+        chosen_profile = crate::rules::current().chrome.filter(|_| !phone_job).map(|c| crate::profiles::installed().into_iter().find(|p| p.dir == c.dir).map_or(c.name, |p| p.name));
+    }
     // what the user answered to questions about which profile, in this job only (never an answer to anything else)
     let mut profile_answers: Vec<String> = Vec::new();
+    // the tile the user pointed out when two had the same name
+    let mut picked_tile: Option<(i32, i32, i32, i32)> = None;
     let mut pin_asked = false;
     let mut state_pending: Option<String> = None;
     let mut screen_err = false;
@@ -4218,9 +4651,21 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                                         continue;
                                     }
                                     Asked::Text(t) => {
-                                        if names.is_empty() && !t.trim().is_empty() && t.split_whitespace().count() <= 3 {
-                                            chosen_profile = Some(t.trim().to_string());
-                                            responses.push(fr(name, &format!("The user chose the profile '{}'. Press only that tile now, then carry on with the original request.", t.trim()), None));
+                                        // the name as it is written on the screen, when the answer sounds like one of them
+                                        let shown: Vec<String> = elems.iter().map(|e| e.name.clone()).collect();
+                                        let real = match crate::choice::classify_how(&t, &shown) {
+                                            (crate::choice::Reply::Choice(i), by_sound) if names.is_empty() => {
+                                                if by_sound {
+                                                    add_guess(sh, &t, &shown[i]);
+                                                }
+                                                Some(shown[i].clone())
+                                            }
+                                            _ => None,
+                                        };
+                                        if names.is_empty() && !t.trim().is_empty() && (real.is_some() || t.split_whitespace().count() <= 3) {
+                                            let chosen = real.unwrap_or_else(|| t.trim().to_string());
+                                            responses.push(fr(name, &format!("The user chose the profile '{chosen}'. Press only that tile now, then carry on with the original request."), None));
+                                            chosen_profile = Some(chosen);
                                         } else {
                                             if let Some(c @ brain::Correction::Text(_)) = brain::classify_correction(&t) {
                                                 let _ = sess.correction(c);
@@ -4236,6 +4681,39 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+                // two tiles of exactly the same name: only the user can say which
+                if let Action::Click { x, y, button, count, .. } = &action {
+                    if button == "left" && *count == 1 {
+                        let (px, py) = input::to_px(*x, *y, frame.screen_x, frame.screen_y, frame.screen_w, frame.screen_h);
+                        let list: Vec<((i32, i32, i32, i32), &str, &str)> = elems.iter().map(|e| (e.rect, e.ctype, e.name.as_str())).collect();
+                        let wtitle = if tgt.hwnd != 0 { apps::title_of(windows::Win32::Foundation::HWND(tgt.hwnd as *mut _)) } else { String::new() };
+                        let done = picked_tile.is_some_and(|r| px >= r.0 && px < r.2 && py >= r.1 && py < r.3);
+                        let two = if done { Vec::new() } else { unclear_tiles(&list, &wtitle, chosen_profile.as_deref(), (px, py)) };
+                        if !two.is_empty() {
+                            let names: Vec<String> = two.iter().enumerate().map(|(k, i)| format!("{} number {}", elems[*i].name.trim(), k + 1)).collect();
+                            let q = format!("There are two profiles with that name. Which one: {}?", names.join(", "));
+                            match wait_for_reply(sh, em, &q, &names, QUESTION_WAIT, Duration::from_millis(50)) {
+                                Asked::Chosen(k) => {
+                                    let e = &elems[two[k]];
+                                    chosen_profile = Some(e.name.trim().to_string());
+                                    picked_tile = Some(e.rect);
+                                    let msg = match uia::click_element(e) {
+                                        Ok(d) => format!("Pressed the profile tile the user chose ({d}). Carry on with the original request from the new screen."),
+                                        Err(_) => format!("The user chose element {}. Press only that tile now (click_element {}).", e.id, e.id),
+                                    };
+                                    responses.push(fr(name, &msg, None));
+                                }
+                                Asked::Text(t) => responses.push(fr(name, &format!("not pressed: the user replied: {} (no profile was chosen yet)", brain::clean(&t, 400)), None)),
+                                other => {
+                                    finish_unanswered(&other, sh, em, steps, t0, &user_text, &q, &names, tgt.hwnd, true);
+                                    return Ok(());
+                                }
+                            }
+                            abort_rest = true;
+                            continue;
                         }
                     }
                 }
@@ -4271,6 +4749,36 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                     }
                     continue;
                 }
+                // a Chrome window is about to be needed and none was named: the saved profile's window, opened by Brian
+                if let Some(saved) = chrome_needed(&action, &tgt, &user_text) {
+                    if let Some(dir) = saved_profile(sh, em, &saved, &mut SavedRules, &crate::profiles::installed()) {
+                        let url = match &action {
+                            Action::OpenUrl { url, .. } => Some(url.clone()),
+                            _ => None,
+                        };
+                        if !rule_gate(sh, em, &rule_acts(&action, 0, None), &action.describe(), step, steps, t0) {
+                            return Ok(());
+                        }
+                        crate::profiles::set_job(Some(dir.clone()));
+                        // a window already open for this profile is used again; an address then opens in it as usual
+                        let reused = own_window_of(&dir);
+                        let opened = match reused {
+                            Some(id) => take_window(&mut tgt, sh, em, id, winlist::scene()),
+                            None => open_profile(&mut tgt, sh, em, &dir, url.as_deref()),
+                        };
+                        if let Some(msg) = opened {
+                            em.send(AgentEvent::Done { summary: msg.strip_prefix(NO_ANSWER).unwrap_or(&msg).to_string(), steps, total_ms: t0.elapsed().as_millis() });
+                            return Ok(());
+                        }
+                        em.send(AgentEvent::Action { step, desc: format!("{}Opened Chrome as {}, as you always want", plain::PLAIN_MARK, saved.name), ok: true, ms: 0 });
+                        if reused.is_none() || url.is_none() {
+                            responses.push(fr(name, &format!("Done: Brian opened Chrome in the profile '{}', which the user told it to always use{}. Its window is the working window; do not choose a profile. Look at the next screenshot.", saved.name, url.map_or(String::new(), |u| format!(", at {u}"))), None));
+                            step_changed = true;
+                            abort_rest = true;
+                            continue;
+                        }
+                    }
+                }
                 // the user's rules come first for what is decided by the action alone (an app, a site, files)
                 if matches!(action, Action::OpenUrl { .. } | Action::LaunchApp { .. }) {
                     let acts = rule_acts(&action, 0, None);
@@ -4299,13 +4807,17 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                         continue;
                     }
                     let local_mode = s.vision_engine == "local";
-                    if perm == crate::mcp::Perm::Ask || (local_mode && conn.is_remote()) {
+                    // a connector that would get a guessed name asks, even when the tool is allowed to run alone
+                    let sent = margs.to_string().to_lowercase();
+                    let guessed = sh.live.read().unwrap().mode() != perms::PermMode::Bypass && sh.guessed.lock().unwrap().iter().any(|g| sent.contains(&g.1.to_lowercase()));
+                    if perm == crate::mcp::Perm::Ask || guessed || (local_mode && conn.is_remote()) {
                         let mut shown = margs.to_string();
                         if shown.len() > 240 {
                             shown = shown.chars().take(240).collect::<String>() + "...";
                         }
                         let warn = if local_mode && conn.is_remote() { " You are in local mode, and this connector is online: using it sends your request off this computer." } else { "" };
-                        let q = format!("Use {tool} from {}? {}{warn}\nWhat it gets: {shown}", conn.name, conn.privacy);
+                        let told = if guessed { guess_note(sh) } else { String::new() };
+                        let q = format!("{told}Use {tool} from {}? {}{warn}\nWhat it gets: {shown}", conn.name, conn.privacy);
                         match ask_yes_no(sh, em, &q) {
                             Some(true) => {}
                             Some(false) => {
@@ -4661,7 +5173,11 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                         let asked = wait_for_reply(sh, em, question, choices, QUESTION_WAIT, Duration::from_millis(50));
                         if brain::asks_which_profile(question) {
                             match &asked {
-                                Asked::Chosen(i) => profile_answers.push(choices[*i].clone()),
+                                Asked::Chosen(i) => {
+                                    // as shown, so that of two names differing in capitals it is the tapped one
+                                    let bare: Vec<String> = choices.iter().map(|c| safety::tile_name(c)).collect();
+                                    profile_answers.push(crate::soundlike::told_apart(&bare)[*i].clone());
+                                }
                                 Asked::Text(t) => profile_answers.push(t.clone()),
                                 _ => {}
                             }
@@ -4670,7 +5186,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                             Asked::Chosen(i) => {
                                 let pick = choices[i].clone();
                                 if brain::asks_which_profile(question) {
-                                    chosen_profile = Some(pick.clone());
+                                    chosen_profile = Some(safety::tile_name(&pick));
                                 }
                                 em.send(AgentEvent::Action { step, desc: format!("{}You chose {pick}", plain::PLAIN_MARK), ok: true, ms: 0 });
                                 responses.push(fr(name, &format!("The user answered: {pick}. That is their reply to your question, not permission for anything risky. Carry on with the original request from where it stopped."), None));
@@ -4681,7 +5197,8 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                                 if let Some(c @ brain::Correction::Text(_)) = brain::classify_correction(&t) {
                                     let _ = sess.correction(c);
                                 }
-                                responses.push(fr(name, &format!("The user replied: {} (their newest instruction; it outranks the old plan, and it is not a yes to any risky action)", brain::clean(&t, 400)), None));
+                                let hint = heard_hints(sh, &t, choices, &elems, &[]);
+                                responses.push(fr(name, &format!("The user replied: {} (their newest instruction; it outranks the old plan, and it is not a yes to any risky action){hint}", brain::clean(&t, 400)), None));
                                 abort_rest = true;
                                 continue;
                             }
@@ -4878,7 +5395,10 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                     }
                     _ => risk_found,
                 };
-                let risk_found = risk_found.filter(|r| !(r.category == "close" && crate::clickguard::close_asked(&sess.user_text)));
+                // a name Brian guessed is never closed, sent to, bought or deleted without the user seeing it
+                let guess = guess_note(sh);
+                let unsure = !guess.is_empty() && sh.live.read().unwrap().mode() != perms::PermMode::Bypass;
+                let risk_found = risk_found.filter(|r| !(r.category == "close" && !unsure && crate::clickguard::close_asked(&sess.user_text)));
                 // the card shows the real name of what would be pressed
                 let card_action: Action = match (&action, &card_name) {
                     (Action::Click { x, y, button, count, .. }, Some(n)) => Action::Click { x: *x, y: *y, button: button.clone(), count: *count, target: n.clone() },
@@ -4901,7 +5421,13 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                     };
                     let land = perms::landing(point);
                     let place = land.as_ref().and_then(|l| l.place.clone());
-                    match perms::decide(cur.mode(), &cur.allowed, &risk, place.as_deref()) {
+                    let odd = land.as_ref().filter(|_| !said.is_empty()).and_then(|l| {
+                        let headings = uia::headings(windows::Win32::Foundation::HWND(l.hwnd as *mut _));
+                        model_guess(cur.mode(), risk.category, &said, &card_names(risk.category, &l.title, &l.exe, &headings))
+                    });
+                    let mut told = if unsure && GUESS_ASKS.contains(&risk.category) { guess.clone() } else { String::new() };
+                    told.push_str(odd.as_deref().unwrap_or(""));
+                    match decide_guessed(cur.mode(), &cur.allowed, &risk, place.as_deref(), unsure || odd.is_some()) {
                         perms::Decision::AllowBypass => em.log(format!("Allowed (bypass): {desc} - {}", risk.reason)),
                         perms::Decision::AllowRemembered => em.log(format!("Allowed (remembered): {desc} - {}", risk.reason)),
                         perms::Decision::Ask { remember } => {
@@ -4952,7 +5478,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                                 };
                                 // plain words for the card, the spoken question and the list; the raw form is for Details only
                                 em.log(format!("Asked: {desc} - {} [{}]", risk.reason, place.as_deref().unwrap_or("unknown place")));
-                                em.send(AgentEvent::NeedsConfirm { id, desc: format!("{note}{qtext}"), remember: rem, kind: risk.category.to_string() });
+                                em.send(AgentEvent::NeedsConfirm { id, desc: format!("{told}{note}{qtext}"), remember: rem, kind: risk.category.to_string() });
                                 let mut asked_at = Instant::now();
                                 let mut since = asked_at;
                                 // the whole wait, speaking included, stays outside the job's time limit
@@ -5170,11 +5696,23 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                         send_button: elems.iter().any(|e| e.ctype == "Button" && e.name.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w, "send" | "post" | "reply" | "comment"))),
                         risky_default: elems.iter().filter(|e| e.ctype == "Button").find_map(|e| safety::risky_text(&e.name).filter(|r| matches!(r.category, "pay" | "delete" | "send")).map(|r| safety::Risk { reason: e.name.clone(), ..r })),
                     };
-                    let mut desk = RealDesk { sh, em, frame: &frame, s, elem: direct.map(|i| &elems[i]), tgt: &tgt, extras, away: None, field_keys: match &action { Action::TypeText { .. } => true, Action::PressKeys { keys } => crate::clickguard::field_key(keys), _ => false } };
+                    let told = if unsure { guess.clone() } else { String::new() };
+                    // the working window's recipient or title, for a spoken job
+                    let window = (!said.is_empty() && tgt.hwnd != 0).then(|| {
+                        let h = windows::Win32::Foundation::HWND(tgt.hwnd as *mut _);
+                        (apps::title_of(h), apps::exe_display(h), uia::headings(h))
+                    });
+                    let odd_for = |category: &str| window.as_ref().and_then(|w| model_guess(cur.mode(), category, &said, &card_names(category, &w.0, &w.1, &w.2)));
+                    // filled by the permission rule below, which knows the risk; the card reads it
+                    let odd = std::cell::RefCell::new(String::new());
+                    let mut desk = RealDesk { odd: &odd, note: told, sh, em, frame: &frame, s, elem: direct.map(|i| &elems[i]), tgt: &tgt, extras, away: None, field_keys: match &action { Action::TypeText { .. } => true, Action::PressKeys { keys } => crate::clickguard::field_key(keys), _ => false } };
                     // closing the user asked for needs no question
                     let close_ok = crate::clickguard::close_asked(&sess.user_text);
                     let mut rule = |risk: &safety::Risk, place: Option<&str>| {
-                        if risk.category == "close" && close_ok { perms::Decision::AllowRemembered } else { perms::decide(cur.mode(), &cur.allowed, risk, place) }
+                        let said_where = odd_for(risk.category);
+                        let doubt = unsure || said_where.is_some();
+                        *odd.borrow_mut() = said_where.unwrap_or_default();
+                        if risk.category == "close" && close_ok && !unsure { perms::Decision::AllowRemembered } else { decide_guessed(cur.mode(), &cur.allowed, risk, place, doubt) }
                     };
                     // the focus watcher stays out of the way while the working window is in front for typing
                     let kf = {
@@ -5795,7 +6333,12 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
         let warn = crate::clickguard::stuck_instruction(streak, &refused).unwrap_or_default();
         sess.set_page(&apps::foreground_info().0);
         let round_notes = sess.round_text();
-        up.push(json!({"text": format!("{}\n{} Step {}.{warn}{etext}{round_notes}", fg_line(&tgt), screen_line(sel, &frame), step + 1)}));
+        // a name already pressed needs no more telling
+        if !last_target.is_empty() && !heard_done.contains(&last_target) {
+            heard_done.push(last_target.clone());
+        }
+        let hint = if said.is_empty() { String::new() } else { heard_hints(sh, &said, &[], &elems, &heard_done) };
+        up.push(json!({"text": format!("{}\n{} Step {}.{warn}{etext}{round_notes}{hint}", fg_line(&tgt), screen_line(sel, &frame), step + 1)}));
         contents.push(json!({"role": "user", "parts": up}));
         verify_note.clear();
         trim_history(&mut contents, s.history_steps, &summaries);
@@ -6135,7 +6678,7 @@ mod model_tests {
         }
     }
 
-    fn harness() -> (Settings, Shared, Emitter, std::sync::mpsc::Receiver<AgentEvent>) {
+    pub(super) fn harness() -> (Settings, Shared, Emitter, std::sync::mpsc::Receiver<AgentEvent>) {
         let mut s = Settings::default();
         s.model = "test-main".into();
         s.fallback_models = vec!["test-fallback".into()];
@@ -6148,7 +6691,7 @@ mod model_tests {
             answers: Mutex::new(Vec::new()),
             pending: Mutex::new(None), task: Mutex::new(None), rearm: AtomicBool::new(false), late: Mutex::new(None),
             late_forced: Mutex::new(None),
-            late_profile: Mutex::new(None),
+            late_profile: Mutex::new(None), guessed: Default::default(), asked: Default::default(),
             cont: AtomicBool::new(false),
             last_target: AtomicIsize::new(0),
             waited_ms: AtomicU64::new(0),
@@ -6510,7 +7053,7 @@ pub fn focus_selftest(base: &Settings) -> i32 {
         answers: Mutex::new(Vec::new()),
         pending: Mutex::new(None), task: Mutex::new(None), rearm: AtomicBool::new(false), late: Mutex::new(None),
         late_forced: Mutex::new(None),
-        late_profile: Mutex::new(None),
+        late_profile: Mutex::new(None), guessed: Default::default(), asked: Default::default(),
         cont: AtomicBool::new(false),
         last_target: AtomicIsize::new(0),
         waited_ms: AtomicU64::new(0),
@@ -6703,6 +7246,10 @@ pub fn focus_selftest(base: &Settings) -> i32 {
 fn aid_of(e: &uia::Elem) -> String {
     unsafe { e.el.CurrentAutomationId().map(|b| String::from_utf16_lossy(&b)).unwrap_or_default() }
 }
+
+#[cfg(test)]
+#[path = "agent_standing_tests.rs"]
+mod standing_flow_tests;
 
 #[cfg(test)]
 mod pending_tests {
