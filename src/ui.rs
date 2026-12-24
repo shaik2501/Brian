@@ -568,7 +568,7 @@ impl BrianApp {
             stopped: false,
             denied: false,
             rng: 0x9E3779B97F4A7C15 ^ std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1),
-            reduce_motion: false,
+            reduce_motion: style::windows_animations_off(),
             level: 0.0,
             faces: HashMap::new(),
             flash: None,
@@ -2459,6 +2459,8 @@ impl eframe::App for BrianApp {
         self.listen_tick();
         self.voice_tick();
         self.overlay.set_reduce_motion(self.reduce_motion);
+        let motion = self.t(style::MOTION);
+        ctx.all_styles_mut(|s| s.animation_time = motion);
         self.bubble_tick(ctx);
         self.box_tick(ctx);
         if !self.window_hidden {

@@ -88,6 +88,14 @@ pub mod pal {
 }
 use pal::*;
 
+/// Windows' "Animation effects" switch is off.
+pub fn windows_animations_off() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS};
+    let mut on = windows::core::BOOL(1);
+    let read = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) };
+    read.is_ok() && !on.as_bool()
+}
+
 // ---------------------------------------------------------------- sizes
 
 pub const S1: f32 = 4.0;
@@ -367,7 +375,8 @@ pub fn toggle(ui: &mut Ui, on: &mut bool, name: &str, enabled: bool) -> Response
     }
     let state = *on;
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CheckBox, enabled, state, name));
-    let t = ui.ctx().animate_bool_with_time(resp.id, state, MOTION);
+    // the window sets the time: MOTION, or nothing with reduced motion
+    let t = ui.ctx().animate_bool(resp.id, state);
     let p = ui.painter();
     let round = rect.height() / 2.0;
     let track = if !enabled { BORDER() } else if state { PRIMARY() } else { HOVER() };
