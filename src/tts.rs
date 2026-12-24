@@ -257,6 +257,11 @@ pub fn speaking_within(tail_ms: u64) -> bool {
     last != 0 && clock().saturating_sub(last) < tail_ms
 }
 
+/// The clock of a time limit for an answer: it starts when Brian has finished saying the question.
+pub fn answer_clock(started: Instant) -> Instant {
+    if speaking_within(0) { Instant::now() } else { started }
+}
+
 /// Stop any speech at once. Harmless when there is none.
 #[cfg(test)]
 pub fn stop_all() {
@@ -593,5 +598,213 @@ fn fill(data: &mut [f32], channels: usize, out_rate: f64, pos: &mut f64, sh: &Sh
     }
     if played {
         LAST_SOUND.store(clock(), Ordering::SeqCst);
+    }
+}
+
+/// The voice tests share one "is Brian talking?" state, so they take turns. Those that need the Kokoro files are
+/// ignored by default: `cargo test tts:: -- --ignored --test-threads=1 --nocapture`. None of them makes a sound.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::MutexGuard;
+
+    fn turn() -> MutexGuard<'static, ()> {
+        static T: Mutex<()> = Mutex::new(());
+        T.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn wait(what: &str, limit_s: u64, mut ok: impl FnMut() -> bool) {
+        let t = Instant::now();
+        while !ok() {
+            assert!(t.elapsed() < Duration::from_secs(limit_s), "timed out: {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn line(text: &str) -> Speak {
+        Speak { text: text.into(), voice: "am_onyx".into(), speed: 1.0, volume: 1.0, sample: false }
+    }
+
+    fn real() -> Paths {
+        find(&Settings::default()).expect("Kokoro is needed for this test")
+    }
+
+    fn silent(paths: Paths, gate: Gate, idle: Duration) -> (Tts, Arc<Mutex<Vec<f32>>>) {
+        let sink: Arc<Mutex<Vec<f32>>> = Default::default();
+        (Tts::start(paths, THREADS, Output::Silent(sink.clone()), gate, idle), sink)
+    }
+
+    fn open(_: &str) -> bool {
+        true
+    }
+
+    #[test]
+    fn missing_files_give_a_plain_reason() {
+        let mut s = Settings::default();
+        s.kokoro_dir = "Z:/no-such-folder".into();
+        assert!(find(&s).unwrap_err().contains("shown as text only"));
+        assert_eq!(sid("am_onyx"), 17);
+        assert_eq!(sid("nobody"), 17);
+    }
+
+    #[test]
+    fn a_line_that_cannot_be_said_does_not_leave_brian_talking() {
+        let _t = turn();
+        let p = Paths { model: "Z:/no-such-folder".into(), engine_lib: "Z:/no-such-folder".into() };
+        let (tts, sink) = silent(p, open, Duration::from_secs(60));
+        tts.say(line("Done."));
+        wait("the failure", 5, || !tts.is_speaking());
+        assert!(tts.failure().is_some() && sink.lock().unwrap().is_empty() && !tts.loaded());
+    }
+
+    #[test]
+    fn stopping_drops_queued_sound_at_once() {
+        let _t = turn();
+        let p = Paths { model: "Z:/no".into(), engine_lib: "Z:/no".into() };
+        let (tts, sink) = silent(p, open, Duration::from_secs(60));
+        tts.sh.queue.lock().unwrap().extend(vec![0.1f32; 24_000 * 10]);
+        tts.player.unpark();
+        wait("sound", 2, || !sink.lock().unwrap().is_empty());
+        assert!(speaking_within(0));
+        let t = Instant::now();
+        stop_all();
+        let n = sink.lock().unwrap().len();
+        assert!(!tts.is_speaking() && t.elapsed() < Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(sink.lock().unwrap().len(), n);
+        assert!(speaking_within(TAIL_MS), "the microphone stays closed for the tail");
+        let at = Instant::now() - Duration::from_secs(5);
+        assert_eq!(answer_clock(at), at, "once it has finished, the answer time runs");
+        tts.sh.queue.lock().unwrap().push_back(0.0);
+        assert!(answer_clock(at) > at, "and not while it is talking");
+    }
+
+    #[test]
+    #[ignore]
+    fn interrupt_gate_and_idle_unload_with_the_real_voice() {
+        let _t = turn();
+        fn no(_: &str) -> bool {
+            false
+        }
+        let (tts, sink) = silent(real(), no, Duration::from_secs(60));
+        tts.say(line("Done."));
+        wait("gated", 5, || !tts.is_speaking());
+        assert!(sink.lock().unwrap().is_empty() && !tts.loaded(), "text only: nothing is even loaded");
+        tts.say(Speak { sample: true, ..line("Done.") });
+        wait("sample", 30, || !sink.lock().unwrap().is_empty());
+        drop(tts);
+
+        let (tts, sink) = silent(real(), open, Duration::from_secs(3));
+        tts.say(line("This is the first sentence of a longer reply. This is the second one, which goes on for a while. And a third."));
+        wait("first sound", 30, || !sink.lock().unwrap().is_empty());
+        let t = Instant::now();
+        tts.stop();
+        let n = sink.lock().unwrap().len();
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(sink.lock().unwrap().len(), n, "no old sound after a stop");
+        assert!(t.elapsed() < Duration::from_secs(3) && !tts.is_speaking() && tts.loaded());
+        wait("idle unload", 20, || !tts.loaded());
+        tts.say(line("Done."));
+        wait("loads again", 30, || tts.loaded());
+    }
+
+    /// Brian's own voice, taken from the output as it plays and fed to the listening path as the microphone.
+    #[test]
+    #[ignore]
+    fn brian_never_hears_itself() {
+        let _t = turn();
+        let muted = AtomicBool::new(false);
+        let mut vad = crate::vad::Vad::load().expect("speech detector");
+        let (tts, sink) = silent(real(), open, Duration::from_secs(60));
+        let mut ear = crate::listen::Ear::new(500);
+        let mut heard = 0;
+        let mut feed = |ear: &mut crate::listen::Ear, x: Vec<f32>| {
+            ear.push(&muted, x, &mut vad, &mut |_, done| heard += done.is_some() as usize);
+            heard
+        };
+        tts.say(line("Brian, allow. Brian, allow it."));
+        let mut at = 0;
+        while tts.is_speaking() {
+            std::thread::sleep(Duration::from_millis(30));
+            let new = sink.lock().unwrap()[at..].to_vec();
+            at += new.len();
+            feed(&mut ear, crate::audio::resample(&new, 24_000, 16_000));
+        }
+        // the last of it arriving late (device buffer, room echo), then quiet
+        let all = crate::audio::resample(&sink.lock().unwrap(), 24_000, 16_000);
+        feed(&mut ear, all[all.len().saturating_sub(4800)..].to_vec());
+        std::thread::sleep(Duration::from_millis(TAIL_MS + 100));
+        assert_eq!(feed(&mut ear, vec![0.0; 32_000]), 0, "nothing of its own voice became an utterance");
+        // the same sound when Brian is not talking is picked up, so the test would notice a leak
+        let mut n = 0;
+        for c in all.chunks(480).map(|c| c.to_vec()).chain(std::iter::once(vec![0.0; 32_000])) {
+            n = feed(&mut ear, c);
+        }
+        assert!(n >= 1, "the control found no speech");
+    }
+
+    fn memory() -> String {
+        let cmd = format!("$p=Get-Process -Id {}; '{{0:N0}} MB private, {{1:N0}} MB working set' -f ($p.PrivateMemorySize64/1MB), ($p.WorkingSet64/1MB)", std::process::id());
+        let o = std::process::Command::new("powershell").args(["-NoProfile", "-Command", &cmd]).output().unwrap();
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    }
+
+    #[test]
+    #[ignore]
+    fn measure_memory() {
+        let _t = turn();
+        println!("speech off: {}", memory());
+        let (tts, _sink) = silent(real(), open, Duration::from_secs(4));
+        tts.say(line("I opened your email and everything looks fine."));
+        wait("said", 60, || !tts.is_speaking());
+        println!("loaded: {}", memory());
+        wait("unload", 30, || !tts.loaded());
+        std::thread::sleep(Duration::from_millis(500));
+        println!("after idle unload: {}", memory());
+        // the speech detector still works beside the engine's own onnxruntime.dll
+        let mut vad = crate::vad::Vad::load().expect("speech detector after Kokoro");
+        assert!(vad.prob(&[0.0; crate::vad::CHUNK]).is_ok());
+    }
+
+    /// Delay to the first sound, to files, on 4, 6 and 8 threads. Writes into BRIAN_VOICE_OUT (or the temp folder).
+    #[test]
+    #[ignore]
+    fn measure_delays() {
+        let _t = turn();
+        let out = std::env::var_os("BRIAN_VOICE_OUT").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let paths = real();
+        let lines = [
+            ("done", "Done."),
+            ("one", "I opened your email and everything looks fine."),
+            ("four", "I opened your inbox. The latest message is from Sam. It is about the plan for Friday. Nothing else needs you today."),
+        ];
+        for threads in [4, 6, 8] {
+            for (name, text) in lines {
+                for run in 1..=3 {
+                    let t = Instant::now();
+                    let eng = Engine::load(&paths, lang_of("am_onyx"), threads).unwrap();
+                    let load = t.elapsed().as_millis();
+                    // cold: load and first piece; then the same piece again, warm
+                    let chunks = crate::reply::split_sentences(text);
+                    let mut all = eng.synth(&chunks[0], sid("am_onyx"), 1.0).unwrap();
+                    let cold = t.elapsed().as_millis();
+                    let w = Instant::now();
+                    eng.synth(&chunks[0], sid("am_onyx"), 1.0).unwrap();
+                    let warm = w.elapsed().as_millis();
+                    let r = Instant::now();
+                    for c in &chunks[1..] {
+                        all.extend(eng.synth(c, sid("am_onyx"), 1.0).unwrap());
+                    }
+                    let rest = r.elapsed().as_millis();
+                    println!("threads {threads} {name} run {run}: load {load} ms, cold first {cold} ms, warm first {warm} ms, rest {rest} ms, audio {:.2} s", all.len() as f64 / eng.rate as f64);
+                    let spec = hound::WavSpec { channels: 1, sample_rate: eng.rate, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+                    let mut wav = hound::WavWriter::create(out.join(format!("{name}-{threads}.wav")), spec).unwrap();
+                    for s in &all {
+                        wav.write_sample((s.clamp(-1.0, 1.0) * 32767.0) as i16).unwrap();
+                    }
+                    wav.finalize().unwrap();
+                }
+            }
+        }
     }
 }

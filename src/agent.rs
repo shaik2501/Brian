@@ -1949,9 +1949,10 @@ fn ask_card(sh: &Shared, em: &Emitter, text: &str, remember: Option<String>) -> 
     let mut asked_at = Instant::now();
     let answer = loop {
         // the time to answer starts when Brian has finished saying the question
-        if sh.rearm.swap(false, Ordering::SeqCst) || crate::tts::speaking_within(0) {
+        if sh.rearm.swap(false, Ordering::SeqCst) {
             asked_at = Instant::now();
         }
+        asked_at = crate::tts::answer_clock(asked_at);
         let given = {
             let mut c = sh.confirms.lock().unwrap();
             c.iter().position(|(i, _)| *i == id).map(|pos| c.remove(pos).1)
@@ -2002,9 +2003,7 @@ fn wait_for_reply(sh: &Shared, em: &Emitter, question: &str, choices: &[String],
         crate::stt::set_hint(choices.to_vec());
         let mut started = Instant::now();
         let got: Result<String, Asked> = loop {
-            if crate::tts::speaking_within(0) {
-                started = Instant::now();
-            }
+            started = crate::tts::answer_clock(started);
             if stopped(sh) {
                 break Err(Asked::Stopped);
             }
@@ -4894,9 +4893,10 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                                 em.send(AgentEvent::NeedsConfirm { id, desc: format!("{note}{qtext}"), remember: rem, kind: risk.category.to_string() });
                                 let mut asked_at = Instant::now();
                                 let answer = loop {
-                                    if sh.rearm.swap(false, Ordering::SeqCst) || crate::tts::speaking_within(0) {
+                                    if sh.rearm.swap(false, Ordering::SeqCst) {
                                         asked_at = Instant::now();
                                     }
+                                    asked_at = crate::tts::answer_clock(asked_at);
                                     let given = {
                                         let mut c = sh.confirms.lock().unwrap();
                                         c.iter().position(|(i, _)| *i == id).map(|pos| c.remove(pos).1)

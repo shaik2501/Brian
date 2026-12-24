@@ -282,8 +282,9 @@ fn the_talk_key_never_makes_a_second_command() {
     s.clear(); // the key goes down
     assert!(!s.in_speech());
     assert!(run(&mut s, &[(60, 0.0)]).is_empty(), "nothing of the half-heard sentence comes out");
-    let thread = include_str!("listen.rs");
-    let at = thread.find("if muted.load(").unwrap();
-    assert!(thread[at..at + 120].contains("seg.clear()") && thread[at..at + 160].contains("continue"));
+    // muted sound is thrown away with whatever was half heard
+    let muted = std::sync::atomic::AtomicBool::new(true);
+    assert!(super::deaf(&muted));
+    assert!(include_str!("listen.rs").contains("ear.push(&muted,"));
     assert!(include_str!("ui_listen.rs").contains("self.listen_muted.store(self.recorder.is_some() || self.key_talk || self.tap.pending()"));
 }

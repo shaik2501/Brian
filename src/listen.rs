@@ -76,6 +76,41 @@ impl Segmenter {
     }
 }
 
+/// The sound going into the segmenter. Sound heard while `deaf` is thrown away, with anything half heard.
+pub(crate) struct Ear {
+    pub seg: Segmenter,
+    pending: Vec<f32>,
+}
+
+impl Ear {
+    pub fn new(vad_end_ms: u32) -> Ear {
+        Ear { seg: Segmenter::new(vad_end_ms), pending: Vec::new() }
+    }
+    pub fn clear(&mut self) {
+        self.seg.clear();
+        self.pending.clear();
+    }
+    /// `each` gets, for every chunk: did speech just begin, and a finished utterance if one ended.
+    pub fn push(&mut self, muted: &AtomicBool, new: Vec<f32>, vad: &mut crate::vad::Vad, each: &mut dyn FnMut(bool, Option<Vec<f32>>)) {
+        if deaf(muted) {
+            self.clear();
+            return;
+        }
+        self.pending.extend(new);
+        let whole = self.pending.len() / crate::vad::CHUNK * crate::vad::CHUNK;
+        for chunk in self.pending[..whole].chunks(crate::vad::CHUNK) {
+            let was = self.seg.in_speech();
+            let p = vad.prob(chunk).unwrap_or(0.0);
+            let done = self.seg.feed(chunk, p);
+            if done.is_some() {
+                vad.reset();
+            }
+            each(!was && self.seg.in_speech(), done);
+        }
+        self.pending.drain(..whole);
+    }
+}
+
 // ---------------------------------------------------------------- what a sentence is for
 
 /// What is going on when a sentence has been transcribed.
@@ -458,8 +493,7 @@ pub fn start(s: Settings, source: Source, muted: Arc<AtomicBool>, wake: Box<dyn 
     std::thread::Builder::new()
         .name("brian-listen".into())
         .spawn(move || {
-            let mut seg = Segmenter::new(s.vad_end_ms);
-            let mut pending: Vec<f32> = Vec::new();
+            let mut ear = Ear::new(s.vad_end_ms);
             let (mut failures, mut failed_at, mut quiet_stream) = (0u32, Instant::now(), Instant::now());
             let (mut started, mut playing) = (Instant::now(), false);
             while !stop3.load(Ordering::SeqCst) {
@@ -489,38 +523,25 @@ pub fn start(s: Settings, source: Source, muted: Arc<AtomicBool>, wake: Box<dyn 
                         break;
                     }
                     quiet_stream = Instant::now();
-                    seg.clear();
-                    pending.clear();
+                    ear.clear();
                     continue;
                 }
                 let new = new.unwrap_or_default();
                 if failures > 0 && failed_at.elapsed() > Duration::from_secs(30) {
                     failures = 0;
                 }
-                if deaf(&muted) {
-                    seg.clear();
-                    pending.clear();
-                    continue;
-                }
-                pending.extend(new);
-                let whole = pending.len() / crate::vad::CHUNK * crate::vad::CHUNK;
-                for chunk in pending[..whole].chunks(crate::vad::CHUNK) {
-                    let was = seg.in_speech();
-                    let p = vad.prob(chunk).unwrap_or(0.0);
-                    let done = seg.feed(chunk, p);
-                    if !was && seg.in_speech() {
+                ear.push(&muted, new, &mut vad, &mut |began, done| {
+                    if began {
                         started = Instant::now();
                         playing = another_app_playing();
                     }
                     if let Some(samples) = done {
                         playing = playing || another_app_playing();
-                        vad.reset();
                         if let Ok(wav) = crate::audio::Recorder::finish(samples) {
                             let _ = utx.send(Utterance { wav, started, playing });
                         }
                     }
-                }
-                pending.drain(..whole);
+                });
             }
         })
         .map_err(|e| e.to_string())?;
