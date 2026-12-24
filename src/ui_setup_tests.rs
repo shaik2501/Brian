@@ -416,3 +416,26 @@ fn changing_things_after_the_setup_keeps_what_works() {
     sc.wait("Needs attention: what it needs is no longer there");
     no_key_in_files(&dir);
 }
+
+#[test]
+fn testing_the_microphone_stops_the_voice_and_nothing_is_said_while_it_records() {
+    if !crate::setup::net_tests::in_child("ui::setup_screen::tests::testing_the_microphone_stops_the_voice_and_nothing_is_said_while_it_records", &[]) {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("brian-voice-mic-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let on = Settings { speak_replies: true, onboarded: true, ..Settings::default() };
+    // switched off, which is the default, nothing is started at all, so nothing is loaded
+    assert!(!super::super::voicing::may_start(&Settings { onboarded: true, ..Settings::default() }, false));
+    let mut sc = Screen::new(&dir, on.clone());
+    let p = crate::tts::Paths { model: "Z:/no".into(), engine_lib: "Z:/no".into() };
+    let tts = crate::tts::Tts::start(p, 1, crate::tts::Output::Silent(Default::default()), |_| true, Duration::from_secs(60));
+    tts.play_for_test(24_000 * 20);
+    assert!(tts.is_speaking());
+    sc.ui.speech = Check::Passed(String::new());
+    sc.ui.test_mic(&sc.env);
+    assert!(!tts.is_speaking(), "the test must hear the person, not Brian");
+    assert!(sc.ui.mic_recording());
+    assert!(!super::super::voicing::may_start(&on, sc.ui.mic_recording()));
+    let _ = std::fs::remove_dir_all(&dir);
+}

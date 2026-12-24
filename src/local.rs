@@ -59,6 +59,10 @@ pub fn configure(s: &crate::settings::Settings) {
     *ENGINE.lock().unwrap() = (s.vision_engine.clone(), s.local_model.clone(), s.local_coords.clone(), s.ollama_exe.clone(), s.ollama_models_dir.clone());
 }
 
+/// How long a command's memory work waits for Ollama to start (20 s), and the setup check (60 s).
+const START_TRIES: u32 = 80;
+const PATIENT: Duration = Duration::from_secs(60);
+
 /// The embedding model for memory, through the same local Ollama as the vision engine. `start` is true only on the
 /// background thread: a command never waits for Ollama to start (the query side just falls back to keywords).
 pub struct LocalEmbedder {
@@ -66,6 +70,8 @@ pub struct LocalEmbedder {
     exe: String,
     models_dir: String,
     start: bool,
+    /// how long a start may take, in quarter seconds
+    start_tries: u32,
 }
 
 impl LocalEmbedder {
@@ -77,7 +83,18 @@ impl LocalEmbedder {
         let api = if s.embed_api == "openai" { Api::OpenAi } else { Api::Ollama };
         let secs = if start { 30 } else { 2 };
         let inner = crate::memory::HttpEmbedder::new(&s.embed_url, api, &s.embed_model, Duration::from_secs(secs)).ok()?;
-        Some(LocalEmbedder { inner, exe: s.ollama_exe.clone(), models_dir: s.ollama_models_dir.clone(), start })
+        Some(LocalEmbedder { inner, exe: s.ollama_exe.clone(), models_dir: s.ollama_models_dir.clone(), start, start_tries: START_TRIES })
+    }
+
+    /// For the setup check, where someone is watching and a cold start is fine: up to a minute to start and to answer.
+    pub fn patient(mut self, s: &crate::settings::Settings) -> LocalEmbedder {
+        use crate::memory::Api;
+        let api = if s.embed_api == "openai" { Api::OpenAi } else { Api::Ollama };
+        if let Ok(inner) = crate::memory::HttpEmbedder::new(&s.embed_url, api, &s.embed_model, PATIENT) {
+            self.inner = inner;
+        }
+        self.start_tries = (PATIENT.as_millis() / 250) as u32;
+        self
     }
 }
 
@@ -87,7 +104,7 @@ impl crate::memory::Embedder for LocalEmbedder {
     }
     fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
         if self.start {
-            crate::blocking::block_on(ensure_running(&self.exe, &self.models_dir)).map_err(|e| e.to_string())?;
+            crate::blocking::block_on(ensure_running(&self.exe, &self.models_dir, self.start_tries)).map_err(|e| e.to_string())?;
         }
         crate::memmon::before_embed();
         let r = self.inner.embed(texts);
@@ -404,7 +421,7 @@ pub fn find_ollama(configured: &str, local_app_data: Option<&str>) -> Option<(St
 }
 
 /// Start Ollama hidden when it is not running (only then does Brian own it, and only then will it stop it).
-async fn ensure_running(exe: &str, models_dir: &str) -> Result<()> {
+async fn ensure_running(exe: &str, models_dir: &str, tries: u32) -> Result<()> {
     if is_up().await {
         return Ok(());
     }
@@ -438,7 +455,7 @@ async fn ensure_running(exe: &str, models_dir: &str) -> Result<()> {
         // so the idle stop ends it even if nothing is asked of it
         *LAST_USE.lock().unwrap() = Some(Instant::now());
     }
-    for _ in 0..80 {
+    for _ in 0..tries {
         if is_up().await {
             return Ok(());
         }
@@ -476,7 +493,7 @@ pub async fn generate(body: &Value, timeout_s: u64) -> Result<Value> {
     }
     let (_, model, mode, exe, models_dir) = ENGINE.lock().unwrap().clone();
     let model = if model.is_empty() { "holo3.1-4b".to_string() } else { model };
-    ensure_running(&exe, &models_dir).await.map_err(|e| anyhow!(e.to_string()))?;
+    ensure_running(&exe, &models_dir, START_TRIES).await.map_err(|e| anyhow!(e.to_string()))?;
     if !has_model(&model).await {
         return Err(anyhow!(plain_error("model not found")));
     }
@@ -534,7 +551,7 @@ pub fn warm_background() {
 async fn warm_load() -> Result<()> {
     let (_, model, _, exe, models_dir) = ENGINE.lock().unwrap().clone();
     let model = if model.is_empty() { "holo3.1-4b".to_string() } else { model };
-    ensure_running(&exe, &models_dir).await?;
+    ensure_running(&exe, &models_dir, START_TRIES).await?;
     if !has_model(&model).await {
         return Err(anyhow!(plain_error("model not found")));
     }

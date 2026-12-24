@@ -2,6 +2,11 @@
 use super::*;
 use crate::tts::{self, Speak, Tts};
 
+/// A line is started only when replies are switched on and set up, and nothing is recording the person.
+pub(super) fn may_start(s: &Settings, listening_to_you: bool) -> bool {
+    s.speak_replies && crate::setup::ready(s) && TOUR_DIR.get().is_none() && !listening_to_you
+}
+
 impl BrianApp {
     /// Why replies cannot be spoken with these settings; None when they can.
     pub(super) fn voice_reason(&self, s: &Settings) -> Option<String> {
@@ -24,7 +29,7 @@ impl BrianApp {
 
     /// Replies may be spoken now: switched on, set up, and not a picture tour.
     fn may_speak(s: &Settings) -> bool {
-        s.speak_replies && crate::setup::ready(s) && TOUR_DIR.get().is_none()
+        may_start(s, false)
     }
 
     /// Load the voice ahead of the first reply.
@@ -41,7 +46,7 @@ impl BrianApp {
     pub(super) fn speak(&mut self, line: Option<String>) {
         let s = self.settings.read().unwrap().clone();
         let listening_to_you = self.recorder.is_some() || self.key_talk || self.setup.mic_recording();
-        let Some(text) = line.filter(|_| Self::may_speak(&s) && !listening_to_you) else { return };
+        let Some(text) = line.filter(|_| may_start(&s, listening_to_you)) else { return };
         if let Some(t) = self.voice_engine(&s) {
             t.say(Speak { text, voice: s.voice_name.clone(), speed: s.voice_speed, volume: s.voice_volume, sample: false });
         }

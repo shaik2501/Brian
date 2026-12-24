@@ -421,7 +421,7 @@ impl MemoryCheck {
 /// Ask for one embedding the way the app does, which starts Ollama when it is not running.
 pub fn check_memory_model(s: &Settings) -> MemoryCheck {
     use crate::memory::Embedder;
-    let Some(e) = crate::local::LocalEmbedder::new(s, true) else { return MemoryCheck::NoAnswer };
+    let Some(e) = crate::local::LocalEmbedder::new(s, true).map(|e| e.patient(s)) else { return MemoryCheck::NoAnswer };
     if e.embed(&["hello".to_string()]).is_ok() {
         return MemoryCheck::Ready;
     }

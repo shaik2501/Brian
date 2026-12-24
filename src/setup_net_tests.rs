@@ -413,3 +413,37 @@ fn real_listing_across_runtimes() {
     list("on a multi-thread runtime B (as the agent's)", Some(&busy));
     list("then on a runtime of its own, B alive", None);
 }
+
+/// With the job log's text switched off, nothing Brian says aloud is written to any log.
+#[test]
+fn spoken_text_reaches_no_log() {
+    if !in_child("setup::net_tests::spoken_text_reaches_no_log", &[]) {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("brian-spoken-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    crate::runlog::init(dir.clone());
+    crate::runlog::set_text_logging(false);
+    crate::runlog::job_begin("1", "a command", "gemini");
+    const SAID: &str = "marmalade lighthouse reply";
+    // the real voice where its files are here, else a voice that fails to load: both write their log lines
+    let paths = crate::tts::find(&Settings::default()).unwrap_or(crate::tts::Paths { model: "Z:/no".into(), engine_lib: "Z:/no".into() });
+    let tts = crate::tts::Tts::start(paths, crate::tts::THREADS, crate::tts::Output::Silent(Default::default()), crate::speak::gate, std::time::Duration::from_secs(60));
+    for sample in [false, true] {
+        tts.say(crate::tts::Speak { text: SAID.into(), voice: "am_onyx".into(), speed: 1.0, volume: 1.0, sample });
+        let t = std::time::Instant::now();
+        while tts.is_speaking() {
+            assert!(t.elapsed().as_secs() < 60, "still talking");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+    crate::runlog::job_end("finished", 1);
+    let mut files = 0;
+    for f in std::fs::read_dir(&dir).unwrap().flatten() {
+        let text = std::fs::read_to_string(f.path()).unwrap();
+        files += 1;
+        assert!(!text.contains("marmalade"), "{:?}: {text}", f.file_name());
+    }
+    assert!(files >= 3, "brian.log, last-job.log and the day's jobs file, got {files}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
