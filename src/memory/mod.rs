@@ -164,6 +164,8 @@ struct Inner {
     last_job: Option<LastJob>,
     skip_episode: bool,
     busy: bool,
+    /// the last job ended (or memory was opened)
+    quiet_since: std::time::Instant,
     last_saved: Option<Saved>,
     notices: Vec<Notice>,
     undo_log: Vec<Notice>,
@@ -173,6 +175,10 @@ struct Inner {
 impl Inner {
     fn reindex(&mut self) {
         self.idx = retrieve::build_index(&self.graph, &self.howtos, &self.eps);
+    }
+    /// records that a search can find
+    fn stored(&self) -> usize {
+        self.graph.edges.iter().filter(|e| e.active()).count() + self.howtos.len() + self.eps.len()
     }
 }
 
@@ -266,6 +272,7 @@ impl Memory {
             last_job: None,
             skip_episode: false,
             busy: false,
+            quiet_since: std::time::Instant::now(),
             last_saved: None,
             notices: vec![],
             undo_log: vec![],
@@ -377,6 +384,7 @@ impl Memory {
 
     fn on_job_finished(&self, i: &mut Inner, j: JobFinished, now: &Now) {
         i.busy = false;
+        i.quiet_since = std::time::Instant::now();
         if !i.cfg.enabled {
             i.skip_episode = false;
             return;
@@ -1083,15 +1091,15 @@ impl Memory {
     /// Short-term first, then long-term. If `embedder` is given and answers within 150 ms the search is vector-first
     /// and hybrid; otherwise it falls back at once to keyword + graph. Never calls a cloud service.
     pub fn prompt_context(&self, query: &str, now: &Now, embedder: Option<&Arc<dyn Embedder>>) -> PromptContext {
-        let (have_vecs, model) = {
+        let (have_vecs, stored, model) = {
             let g = lock(&self.inner);
             if !g.cfg.enabled {
                 return PromptContext { text: String::new(), howto: None, used_vectors: false };
             }
-            (g.vecs.len() > 0, g.vecs.model.clone())
+            (g.vecs.len() > 0, g.stored(), g.vecs.model.clone())
         };
         let qvec = match embedder {
-            Some(e) if have_vecs && e.model_id() == model => embed_with_deadline(e.clone(), query),
+            Some(e) if have_vecs && e.worth_loading(stored) && e.model_id() == model => embed_with_deadline(e.clone(), query),
             _ => None,
         };
         let mut g = lock(&self.inner);
@@ -1146,7 +1154,8 @@ impl Memory {
         let model = emb.model_id();
         let batch: Vec<(VKey, u64, String)> = {
             let mut g = lock(&self.inner);
-            if !g.cfg.enabled {
+            let quiet = if g.busy { Duration::ZERO } else { g.quiet_since.elapsed() };
+            if !g.cfg.enabled || !emb.worth_loading(g.stored()) || !emb.batch_due(quiet) {
                 return Ok(0);
             }
             if !g.vecs.model.is_empty() && g.vecs.model != model {

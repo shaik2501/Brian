@@ -12,6 +12,14 @@ pub trait Embedder: Send + Sync {
     /// Identifies the model. Vectors made by another id are never compared with these.
     fn model_id(&self) -> String;
     fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, String>;
+    /// With this many records stored, is a search by meaning worth loading a model for?
+    fn worth_loading(&self, _stored: usize) -> bool {
+        true
+    }
+    /// May new records be embedded now, after this long without a job?
+    fn batch_due(&self, _quiet: Duration) -> bool {
+        true
+    }
 }
 
 pub fn fnv(s: &str) -> u64 {
@@ -199,8 +207,10 @@ impl Embedder for HttpEmbedder {
             return Ok(vec![]);
         }
         let mut body = serde_json::json!({"model": self.model, "input": texts});
-        if self.api == Api::Ollama && crate::memmon::embed_on_cpu() {
-            body["options"] = serde_json::json!({"num_gpu": 0}); // not enough graphics memory: run on the CPU
+        if self.api == Api::Ollama {
+            // measured: on the processor with a small context it takes a third of the memory and no graphics memory
+            body["options"] = serde_json::json!({"num_gpu": 0, "num_ctx": 512});
+            body["keep_alive"] = serde_json::json!(crate::memmon::helper_keep_alive());
         }
         let body = body.to_string();
         let resp = self.post(&body)?;

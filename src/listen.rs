@@ -534,6 +534,7 @@ pub fn start(s: Settings, source: Source, muted: Arc<AtomicBool>, wake: Box<dyn 
                     if began {
                         started = Instant::now();
                         playing = another_app_playing();
+                        crate::stt::wake(&s); // a server stopped for memory loads while the sentence is spoken
                     }
                     if let Some(samples) = done {
                         playing = playing || another_app_playing();

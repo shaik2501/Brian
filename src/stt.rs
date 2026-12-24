@@ -1,9 +1,10 @@
 //! Local Whisper transcription via a hidden whisper-server.exe child (kept loaded on the GPU).
+use crate::helpers::Helper;
 use crate::settings::Settings;
 use anyhow::{anyhow, Result};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
@@ -26,39 +27,9 @@ fn state() -> &'static Mutex<State> {
     S.get_or_init(|| Mutex::new(State::NotStarted))
 }
 
-fn child_slot() -> &'static Mutex<Option<Child>> {
-    static C: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
+fn child_slot() -> &'static Mutex<Option<Helper>> {
+    static C: OnceLock<Mutex<Option<Helper>>> = OnceLock::new();
     C.get_or_init(|| Mutex::new(None))
-}
-
-/// Job handle kept for the whole process lifetime: closing it (exit or crash) kills the server.
-static JOB: OnceLock<isize> = OnceLock::new();
-
-fn assign_to_kill_job(child: &Child) {
-    use std::os::windows::io::AsRawHandle;
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::System::JobObjects::*;
-    unsafe {
-        let job = *JOB.get_or_init(|| {
-            match CreateJobObjectW(None, windows::core::PCWSTR::null()) {
-                Ok(j) => {
-                    let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-                    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-                    let _ = SetInformationJobObject(
-                        j,
-                        JobObjectExtendedLimitInformation,
-                        &info as *const _ as *const std::ffi::c_void,
-                        std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-                    );
-                    j.0 as isize
-                }
-                Err(_) => 0,
-            }
-        });
-        if job != 0 {
-            let _ = AssignProcessToJobObject(HANDLE(job as *mut _), HANDLE(child.as_raw_handle() as *mut _));
-        }
-    }
 }
 
 /// whisper-server.exe in this folder or a subfolder.
@@ -156,8 +127,7 @@ fn launch(s: &Settings) -> Result<u16> {
             })
             .ok();
     }
-    assign_to_kill_job(&child);
-    *child_slot().lock().unwrap() = Some(child);
+    *child_slot().lock().unwrap() = Some(Helper::adopt(child, &exe.to_string_lossy()));
     Ok(port)
 }
 
@@ -215,15 +185,38 @@ fn touch() {
 pub fn wake(s: &Settings) {
     touch();
     let st = state().lock().unwrap().clone();
+    // loads while the user is still speaking; a recording made meanwhile waits for it
     if matches!(st, State::Idle) || (s.free_idle_memory && matches!(st, State::Failed(_))) {
         crate::runlog::line("whisper starting again");
         start(s);
     }
 }
 
+/// The last load: how long it took and whether it ran on the graphics card.
+static LAST_LOAD: Mutex<Option<(u128, bool)>> = Mutex::new(None);
+/// A server that took longer than this to load is not stopped to save memory.
+const QUICK_LOAD_MS: u128 = 4000;
+
+/// The graphics card is there and in use, as far as known now.
+fn card_now() -> bool {
+    CARD_KNOWN.load(Ordering::SeqCst) && CARD_HERE.load(Ordering::SeqCst) && !ON_CPU.load(Ordering::SeqCst)
+}
+
+fn quick_to_reload(last: Option<(u128, bool)>, card: bool) -> bool {
+    card && last.is_some_and(|(ms, on_card)| on_card && ms < QUICK_LOAD_MS)
+}
+
 /// One look at the idle rule. With the setting off, a server stopped earlier comes back.
 fn idle_tick(s: &Settings, recording: bool, limit: Duration) {
-    if !s.free_idle_memory {
+    idle_tick_with(s, recording, limit, false, Duration::MAX);
+}
+
+/// `low`: memory is short, so a server quiet for `low_limit` is stopped too (also while listening: speech wakes it),
+/// but only one that is quick to load again.
+/// The "Free memory when idle" setting keeps its own rule and limit.
+fn idle_tick_with(s: &Settings, recording: bool, limit: Duration, low: bool, low_limit: Duration) {
+    // without the card a load is slow: one stopped for memory is then loaded again before it is needed
+    if !s.free_idle_memory && (!low || !card_now()) {
         let idle = matches!(*state().lock().unwrap(), State::Idle);
         if idle {
             start(s);
@@ -233,22 +226,29 @@ fn idle_tick(s: &Settings, recording: bool, limit: Duration) {
     let mut st = state().lock().unwrap();
     let quiet = USED.lock().unwrap().map_or(Duration::ZERO, |t| t.elapsed());
     let ready = matches!(*st, State::Ready(_));
-    if !crate::idle::due(ready, recording || LISTENING.load(Ordering::SeqCst) || IN_USE.load(Ordering::SeqCst) > 0, quiet, limit) {
+    let busy = recording || IN_USE.load(Ordering::SeqCst) > 0;
+    let by_setting = s.free_idle_memory && crate::idle::due(ready, busy || LISTENING.load(Ordering::SeqCst), quiet, limit);
+    let by_memory = low && quick_to_reload(*LAST_LOAD.lock().unwrap(), card_now()) && crate::idle::due(ready, busy || JOB_BUSY.load(Ordering::SeqCst), quiet, low_limit);
+    if !by_setting && !by_memory {
         return;
     }
     // taken out under the state lock, so a restart can't have its new child killed
-    if let Some(mut c) = child_slot().lock().unwrap().take() {
-        let _ = c.kill();
-        let _ = c.wait();
-    }
+    child_slot().lock().unwrap().take();
     *st = State::Idle;
-    crate::runlog::line("whisper stopped (idle)");
+    crate::runlog::line(if by_setting { "whisper stopped (idle)" } else { "whisper stopped (low memory)" });
+}
+
+/// Memory is short and something else needs it now: stop a server that has been quiet for `quiet`.
+pub fn free_for_low_memory(quiet: Duration) {
+    idle_tick_with(&Settings::default(), false, Duration::MAX, true, quiet);
 }
 
 /// Stop the server after a long time without a voice command, when the setting asks for it.
 pub fn watch_idle(settings: Arc<RwLock<Settings>>, recording: Arc<AtomicBool>) {
     let limit = crate::idle::limit(crate::idle::WHISPER_IDLE, "BRIAN_TEST_WHISPER_IDLE_SECS");
+    let low_limit = crate::idle::limit(crate::idle::WHISPER_LOW_IDLE, "BRIAN_TEST_WHISPER_LOW_SECS");
     let mut tick = 0u32;
+    let mut low = false;
     std::thread::Builder::new()
         .name("whisper-idle".into())
         .spawn(move || loop {
@@ -258,7 +258,8 @@ pub fn watch_idle(settings: Arc<RwLock<Settings>>, recording: Arc<AtomicBool>) {
             if s.stt == "whisper" && tick % 5 == 0 {
                 card_tick(&s, recording.load(Ordering::SeqCst));
             }
-            idle_tick(&s, recording.load(Ordering::SeqCst), limit);
+            low = crate::memguard::low_ram(low, crate::memmon::ram_free_mb());
+            idle_tick_with(&s, recording.load(Ordering::SeqCst), limit, low, low_limit);
         })
         .ok();
 }
@@ -302,6 +303,7 @@ pub fn start(s: &Settings) {
                             Ok::<(), anyhow::Error>(())
                         });
                         *STARTUP_MS.lock().unwrap() = Some(tl.elapsed().as_millis());
+                        *LAST_LOAD.lock().unwrap() = Some((tl.elapsed().as_millis(), card_now()));
                         return Ok(port);
                     }
                     if t.elapsed() > Duration::from_secs(90) {
@@ -322,10 +324,7 @@ pub fn start(s: &Settings) {
 pub fn restart(s: &Settings) {
     {
         let mut st = state().lock().unwrap();
-        if let Some(mut c) = child_slot().lock().unwrap().take() {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
+        child_slot().lock().unwrap().take(); // dropping it ends it
         *st = State::NotStarted;
     }
     start(s);
@@ -373,7 +372,7 @@ pub fn check(dir: &Path, model: &Path, lang: &str) -> std::result::Result<(), Ch
         .stderr(Stdio::null())
         .spawn()
         .map_err(|_| CheckError::Stopped)?;
-    assign_to_kill_job(&child);
+    crate::helpers::tie(&child, &exe.to_string_lossy());
     let r = crate::blocking::block_on(async {
         let t = Instant::now();
         let at = format!("http://127.0.0.1:{port}/");
@@ -485,10 +484,7 @@ fn card_tick(s: &Settings, recording: bool) {
         if !restart_due(matches!(*st, State::Ready(_)), here, HERE_AT_LAUNCH.load(Ordering::SeqCst), occupied) {
             return;
         }
-        if let Some(mut c) = child_slot().lock().unwrap().take() {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
+        child_slot().lock().unwrap().take(); // dropping it ends it
         *st = State::NotStarted;
     }
     crate::runlog::line("whisper starting again for the graphics card change");
@@ -676,6 +672,37 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
 
+    /// the tests that set the server's state take turns
+    static STATE_TESTS: Mutex<()> = Mutex::new(());
+
+    /// The real speech server on a free port of its own: started, stopped by its handle and started again.
+    #[test]
+    #[ignore]
+    fn real_whisper_reload_time_and_end_with_its_handle() {
+        let s = Settings::default();
+        let _g = STATE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        for run in 1..=3 {
+            *state().lock().unwrap() = State::Idle;
+            let t = Instant::now();
+            wake(&s);
+            crate::blocking::block_on(wait_ready()).unwrap();
+            println!("reload {run}: {} ms, on the card: {}", t.elapsed().as_millis(), card_now());
+            let pid = child_slot().lock().unwrap().as_ref().unwrap().id();
+            touch();
+            idle_tick_with(&s, false, Duration::MAX, true, Duration::ZERO);
+            if quick_to_reload(*LAST_LOAD.lock().unwrap(), card_now()) {
+                assert!(matches!(*state().lock().unwrap(), State::Idle));
+            } else {
+                println!("slow to load: kept");
+                assert!(matches!(*state().lock().unwrap(), State::Ready(_)));
+                child_slot().lock().unwrap().take();
+            }
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(crate::helpers::identity(pid).is_none(), "the server is gone");
+        }
+        *state().lock().unwrap() = State::NotStarted;
+    }
+
     #[test]
     fn repeated_words_are_recognised_as_a_loop() {
         let open = "open ".repeat(130);
@@ -708,6 +735,67 @@ mod tests {
     }
 
     #[test]
+    fn low_memory_stops_an_idle_server_and_it_stays_stopped_until_memory_is_back_or_speech_begins() {
+        let _g = STATE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let s = Settings { whisper_dir: "Z:\\no-such-folder".into(), ..Settings::default() };
+        let m = Duration::from_secs(180);
+        let ready = || *state().lock().unwrap() = State::Ready(1);
+        let is = |idle: bool| assert_eq!(matches!(*state().lock().unwrap(), State::Idle), idle, "{:?}", state().lock().unwrap());
+        let card = |here: bool| {
+            CARD_KNOWN.store(true, Ordering::SeqCst);
+            CARD_HERE.store(here, Ordering::SeqCst);
+            ON_CPU.store(false, Ordering::SeqCst);
+        };
+        card(true);
+        // never measured, slow last time, or loaded without the card: kept
+        for last in [None, Some((12_500, true)), Some((1_800, false))] {
+            *LAST_LOAD.lock().unwrap() = last;
+            ready();
+            idle_tick_with(&s, false, Duration::MAX, true, Duration::ZERO);
+            is(false);
+        }
+        *LAST_LOAD.lock().unwrap() = Some((1_800, true));
+        card(false); // the card went away since
+        idle_tick_with(&s, false, Duration::MAX, true, Duration::ZERO);
+        is(false);
+        // the switch still wins: it stops a slow one too
+        idle_tick_with(&Settings { free_idle_memory: true, ..s.clone() }, false, Duration::ZERO, true, Duration::ZERO);
+        is(true);
+        // stopped for memory, then the card goes: loaded again ahead of use
+        idle_tick_with(&s, false, Duration::MAX, true, m);
+        assert!(!matches!(*state().lock().unwrap(), State::Idle));
+        std::thread::sleep(Duration::from_millis(100));
+        card(true);
+        ready();
+        touch();
+        idle_tick_with(&s, false, Duration::MAX, true, m);
+        is(false); // used a moment ago
+        idle_tick_with(&s, false, Duration::MAX, false, Duration::ZERO);
+        is(false); // plenty of memory: nothing changes
+        idle_tick_with(&s, true, Duration::MAX, true, Duration::ZERO);
+        is(false); // recording
+        set_job(true);
+        idle_tick_with(&s, false, Duration::MAX, true, Duration::ZERO);
+        is(false);
+        set_job(false);
+        set_listening(true);
+        idle_tick_with(&s, false, Duration::MAX, true, Duration::ZERO);
+        set_listening(false);
+        is(true); // listening does not hold it: speech wakes it
+        idle_tick_with(&s, false, Duration::MAX, true, Duration::ZERO);
+        is(true); // not started again while memory is low
+        wake(&s); // the talk key, the bubble, or speech heard hands-free
+        assert!(!matches!(*state().lock().unwrap(), State::Idle));
+        *state().lock().unwrap() = State::Idle;
+        idle_tick_with(&s, false, Duration::MAX, false, m);
+        is(false); // memory is back: loaded again
+        std::thread::sleep(Duration::from_millis(100));
+        *state().lock().unwrap() = State::NotStarted;
+        *LAST_LOAD.lock().unwrap() = None;
+        assert!(quick_to_reload(Some((3_999, true)), true) && !quick_to_reload(Some((4_000, true)), true));
+    }
+
+    #[test]
     fn a_recording_that_arrives_while_the_server_loads_waits_for_it() {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
@@ -726,6 +814,7 @@ mod tests {
             let body = "{\"text\":\"open notepad\"}";
             write!(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
         });
+        let _g = STATE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let s = Settings { free_idle_memory: true, ..Settings::default() };
         *state().lock().unwrap() = State::Starting;
         let ready = std::thread::spawn(move || {

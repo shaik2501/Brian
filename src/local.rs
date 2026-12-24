@@ -4,7 +4,8 @@
 use anyhow::{anyhow, Result};
 use base64::Engine as _;
 use serde_json::{json, Value};
-use std::process::{Child, Command as Proc};
+use crate::helpers::Helper;
+use std::process::Command as Proc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -12,7 +13,7 @@ const HOST: &str = "127.0.0.1:11434";
 
 /// Engine choice for the current task, set once per task from the settings.
 static ENGINE: Mutex<(String, String, String, String, String)> = Mutex::new((String::new(), String::new(), String::new(), String::new(), String::new()));
-static STARTED: Mutex<Option<Child>> = Mutex::new(None);
+static STARTED: Mutex<Option<Helper>> = Mutex::new(None);
 static READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static WARMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -63,6 +64,11 @@ pub fn configure(s: &crate::settings::Settings) {
 const START_TRIES: u32 = 80;
 const PATIENT: Duration = Duration::from_secs(60);
 
+/// Fewer stored records than this are searched by keywords alone.
+const MIN_STORED: usize = 10;
+/// New records wait for this long without a job, then are embedded together.
+const BATCH_QUIET: Duration = Duration::from_secs(120);
+
 /// The embedding model for memory, through the same local Ollama as the vision engine. `start` is true only on the
 /// background thread: a command never waits for Ollama to start (the query side just falls back to keywords).
 pub struct LocalEmbedder {
@@ -81,7 +87,8 @@ impl LocalEmbedder {
             return None;
         }
         let api = if s.embed_api == "openai" { Api::OpenAi } else { Api::Ollama };
-        let secs = if start { 30 } else { 2 };
+        // a search waits 150 ms at most; the request itself lives on, so that a cold model finishes loading
+        let secs = 30;
         let inner = crate::memory::HttpEmbedder::new(&s.embed_url, api, &s.embed_model, Duration::from_secs(secs)).ok()?;
         Some(LocalEmbedder { inner, exe: s.ollama_exe.clone(), models_dir: s.ollama_models_dir.clone(), start, start_tries: START_TRIES })
     }
@@ -102,11 +109,16 @@ impl crate::memory::Embedder for LocalEmbedder {
     fn model_id(&self) -> String {
         self.inner.model_id()
     }
+    fn worth_loading(&self, stored: usize) -> bool {
+        stored >= MIN_STORED
+    }
+    fn batch_due(&self, quiet: Duration) -> bool {
+        quiet >= BATCH_QUIET
+    }
     fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
         if self.start {
             crate::blocking::block_on(ensure_running(&self.exe, &self.models_dir, self.start_tries)).map_err(|e| e.to_string())?;
         }
-        crate::memmon::before_embed();
         let r = self.inner.embed(texts);
         if r.is_ok() {
             // counts as use, so the idle stop works for an Ollama that only embeds
@@ -428,7 +440,8 @@ async fn ensure_running(exe: &str, models_dir: &str, tries: u32) -> Result<()> {
     let Some((exe, ours)) = find_ollama(exe, std::env::var("LOCALAPPDATA").ok().as_deref()) else {
         return Err(anyhow!("Ollama was not found at {exe}. Install it there, or choose Gemini in Settings."));
     };
-    {
+    // one that Brian started and that is still coming up is waited for, not started twice
+    if !STARTED.lock().unwrap().as_mut().is_some_and(Helper::alive) {
         use std::os::windows::process::CommandExt;
         let o = opts();
         let envs = if ours {
@@ -451,7 +464,8 @@ async fn ensure_running(exe: &str, models_dir: &str, tries: u32) -> Result<()> {
             .stderr(std::process::Stdio::null())
             .spawn()
             .map_err(|e| anyhow!("Ollama could not be started: {e}"))?;
-        *STARTED.lock().unwrap() = Some(child);
+        // a dead one that is replaced takes what it had started with it
+        *STARTED.lock().unwrap() = Some(Helper::adopt(child, &exe));
         // so the idle stop ends it even if nothing is asked of it
         *LAST_USE.lock().unwrap() = Some(Instant::now());
     }
@@ -469,20 +483,14 @@ pub fn stop_if_idle(idle: Duration) {
     let last = *LAST_USE.lock().unwrap();
     if last.is_some_and(|t| t.elapsed() >= idle) {
         READY.store(false, std::sync::atomic::Ordering::SeqCst);
-        if let Some(mut c) = STARTED.lock().unwrap().take() {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
+        STARTED.lock().unwrap().take(); // dropping it ends it and its llama-server
     }
 }
 
 /// Stop an Ollama that Brian started (on quit). Never touches one the user started.
 pub fn shutdown() {
     READY.store(false, std::sync::atomic::Ordering::SeqCst);
-    if let Some(mut c) = STARTED.lock().unwrap().take() {
-        let _ = c.kill();
-        let _ = c.wait();
-    }
+    STARTED.lock().unwrap().take();
 }
 
 /// One request to the local model, Gemini-shaped in and out.
@@ -499,7 +507,7 @@ pub async fn generate(body: &Value, timeout_s: u64) -> Result<Value> {
     }
     if !READY.load(std::sync::atomic::Ordering::SeqCst) {
         // first use: the memory guard decides before the model loads
-        crate::memmon::before_holo("embeddinggemma").map_err(|m| anyhow!(m))?;
+        crate::memmon::before_holo().map_err(|m| anyhow!(m))?;
     }
     *LAST_USE.lock().unwrap() = Some(Instant::now());
     let mut req = to_chat(body, &model, &opts());
@@ -817,6 +825,14 @@ mod tests {
         assert!(plain_error("CUDA error: out of memory").contains("graphics memory"));
         assert!(plain_error("model 'x' not found").contains("not set up"));
         assert!(plain_error("connection refused").contains("did not answer"));
+    }
+
+    #[test]
+    fn a_small_store_and_a_busy_moment_do_not_load_the_helper() {
+        use crate::memory::Embedder;
+        let e = LocalEmbedder::new(&crate::settings::Settings::default(), true).unwrap();
+        assert!(!e.worth_loading(0) && !e.worth_loading(9) && e.worth_loading(10));
+        assert!(!e.batch_due(Duration::from_secs(30)) && e.batch_due(Duration::from_secs(120)));
     }
 
     #[test]
