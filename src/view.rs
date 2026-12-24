@@ -27,93 +27,17 @@ pub mod dark {
     pub const SHADOW: Color32 = Color32::from_rgba_premultiplied(0x07, 0x08, 0x0A, 0x99);
 }
 
-/// The palette of the app windows: light (warm off-white) by default, dark as a choice. One calm accent, muted
-/// status colours, no gradients or glow. Text on the accent is AA contrast.
-#[allow(non_snake_case)]
-pub mod pal {
-    use egui::Color32;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    static LIGHT: AtomicBool = AtomicBool::new(true);
-    pub fn set_light(on: bool) {
-        LIGHT.store(on, Ordering::Relaxed);
-    }
-    pub fn is_light() -> bool {
-        LIGHT.load(Ordering::Relaxed)
-    }
-    fn pick(light: Color32, dark: Color32) -> Color32 {
-        if is_light() { light } else { dark }
-    }
-    const fn c(r: u8, g: u8, b: u8) -> Color32 {
-        Color32::from_rgb(r, g, b)
-    }
-    /// window background
-    pub fn BG() -> Color32 { pick(c(0xF6, 0xF4, 0xEF), super::dark::BG) }
-    /// sidebar and quiet panels
-    pub fn PANEL() -> Color32 { pick(c(0xEF, 0xEC, 0xE5), super::dark::PANEL) }
-    /// cards and controls
-    pub fn RAISED() -> Color32 { pick(c(0xFF, 0xFF, 0xFF), super::dark::RAISED) }
-    pub fn HOVER() -> Color32 { pick(c(0xEA, 0xE7, 0xDF), super::dark::HOVER) }
-    pub fn BORDER() -> Color32 { pick(c(0xE4, 0xE1, 0xDA), super::dark::BORDER) }
-    pub fn TEXT() -> Color32 { pick(c(0x22, 0x21, 0x1F), super::dark::TEXT) }
-    pub fn MUTED() -> Color32 { pick(c(0x66, 0x63, 0x5D), super::dark::MUTED) }
-    pub fn ACCENT() -> Color32 { pick(c(0x3F, 0x6F, 0xB5), super::dark::ACCENT) }
-    pub fn ACCENT_HOVER() -> Color32 { pick(c(0x35, 0x5F, 0x9E), super::dark::ACCENT_HOVER) }
-    pub fn ACCENT_PRESSED() -> Color32 { pick(c(0x2D, 0x52, 0x88), super::dark::ACCENT_PRESSED) }
-    pub fn ACCENT_DEEP() -> Color32 { pick(c(0x2D, 0x52, 0x88), super::dark::ACCENT_DEEP) }
-    pub fn ON_ACCENT() -> Color32 { pick(c(0xFF, 0xFF, 0xFF), super::dark::ON_ACCENT) }
-    pub fn RECORD() -> Color32 { pick(c(0xB3, 0x41, 0x2F), super::dark::RECORD) }
-    pub fn SUCCESS() -> Color32 { pick(c(0x28, 0x72, 0x47), super::dark::SUCCESS) }
-    pub fn WARNING() -> Color32 { pick(c(0x94, 0x59, 0x0B), super::dark::WARNING) }
-    pub fn ERROR() -> Color32 { pick(c(0xB3, 0x41, 0x2F), super::dark::ERROR) }
-    pub fn SHADOW() -> Color32 { pick(Color32::from_rgba_premultiplied(0, 0, 0, 0x16), super::dark::SHADOW) }
-    /// the finished-task card: a pale green surface (dark green in the dark theme)
-    pub fn DONE_BG() -> Color32 { pick(c(0xEE, 0xF6, 0xF0), c(0x1F, 0x2E, 0x27)) }
-    pub fn DONE_BORDER() -> Color32 { pick(c(0xC9, 0xE0, 0xD1), c(0x2F, 0x4A, 0x3C)) }
-    /// A quiet tint for the current sidebar item and hover rows.
-    pub fn TINT() -> Color32 { pick(c(0xE3, 0xEA, 0xF4), c(0x24, 0x2E, 0x42)) }
-    /// A deeper panel for hover on the sidebar.
-    pub fn PANEL_HOVER() -> Color32 { pick(c(0xE8, 0xE4, 0xDB), c(0x1D, 0x22, 0x2A)) }
-
-    /// Windows' own choice (apps theme): true = light.
-    pub fn system_is_light() -> bool {
-        use windows::core::w;
-        use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
-        let mut v: u32 = 1;
-        let mut n = 4u32;
-        unsafe {
-            let r = RegGetValueW(HKEY_CURRENT_USER, w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"), w!("AppsUseLightTheme"), RRF_RT_REG_DWORD, None, Some(&mut v as *mut u32 as *mut _), Some(&mut n));
-            if r.is_err() { true } else { v != 0 }
-        }
-    }
-
-    /// "light", "dark" or "system" as the palette to use.
-    pub fn choose(appearance: &str) {
-        set_light(match appearance {
-            "dark" => false,
-            "system" => system_is_light(),
-            _ => true,
-        });
-    }
-}
+pub use crate::style::{button, pal, Btn, R_CARD, R_CTRL, S1, S2, S3, S4, S6};
 use pal::*;
 
-/// Spacing and radius scale.
-pub const S1: f32 = 4.0;
-pub const S2: f32 = 8.0;
-pub const S3: f32 = 12.0;
-pub const S4: f32 = 16.0;
-pub const S6: f32 = 24.0;
-pub const R_CTRL: f32 = 8.0;
-pub const R_CARD: f32 = 12.0;
-
 pub fn apply_theme(ctx: &egui::Context) {
+    crate::style::install_fonts(ctx);
     let mut v = if pal::is_light() { egui::Visuals::light() } else { egui::Visuals::dark() };
     v.override_text_color = None;
     v.panel_fill = BG();
-    v.window_fill = PANEL();
-    v.extreme_bg_color = BG();
-    v.faint_bg_color = PANEL();
+    v.window_fill = RAISED();
+    v.extreme_bg_color = RAISED();
+    v.faint_bg_color = TILE();
     v.window_stroke = Stroke::new(1.0, BORDER());
     v.window_corner_radius = egui::CornerRadius::same(R_CARD as u8);
     v.menu_corner_radius = egui::CornerRadius::same(R_CTRL as u8);
@@ -156,9 +80,9 @@ pub fn apply_theme(ctx: &egui::Context) {
         s.spacing.text_edit_width = 240.0;
         s.spacing.slider_width = 200.0;
         s.text_styles = [
-            (TextStyle::Heading, FontId::new(20.0, FontFamily::Proportional)),
-            (TextStyle::Body, FontId::new(14.5, FontFamily::Proportional)),
-            (TextStyle::Button, FontId::new(14.5, FontFamily::Proportional)),
+            (TextStyle::Heading, FontId::new(17.0, FontFamily::Proportional)),
+            (TextStyle::Body, FontId::new(14.0, FontFamily::Proportional)),
+            (TextStyle::Button, FontId::new(14.0, FontFamily::Proportional)),
             (TextStyle::Small, FontId::new(13.0, FontFamily::Proportional)),
             (TextStyle::Monospace, FontId::new(14.0, FontFamily::Monospace)),
         ]
@@ -250,46 +174,6 @@ pub fn icon(p: &egui::Painter, ic: Icon, c: Pos2, r: f32, col: Color32) {
             }
         }
     }
-}
-
-// ---------------------------------------------------------------- buttons
-
-#[derive(Clone, Copy, PartialEq)]
-pub enum Btn {
-    Primary,
-    Secondary,
-    Quiet,
-}
-
-pub fn button(ui: &mut Ui, label: &str, kind: Btn, ic: Option<Icon>, enabled: bool, width: Option<f32>) -> Response {
-    let font = FontId::new(14.5, FontFamily::Proportional);
-    let galley = ui.painter().layout_no_wrap(label.to_string(), font, Color32::WHITE);
-    let icw = if ic.is_some() { 18.0 + S2 } else { 0.0 };
-    let w = width.unwrap_or(galley.size().x + icw + 2.0 * S4).max(44.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 36.0), if enabled { Sense::click() } else { Sense::hover() });
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
-    let down = enabled && resp.is_pointer_button_down_on();
-    let hov = enabled && resp.hovered();
-    let (fill, stroke, fg) = match (kind, enabled) {
-        (_, false) => (RAISED(), Stroke::new(1.0, BORDER()), Color32::from_rgb(0x8A, 0x93, 0xA4)),
-        (Btn::Primary, _) => (if down { ACCENT_PRESSED() } else if hov { ACCENT_HOVER() } else { ACCENT() }, Stroke::NONE, ON_ACCENT()),
-        (Btn::Secondary, _) => (if down { BORDER() } else if hov { HOVER() } else { RAISED() }, Stroke::new(1.0, if hov { MUTED() } else { BORDER() }), TEXT()),
-        (Btn::Quiet, _) => (if down { BORDER() } else if hov { RAISED() } else { Color32::TRANSPARENT }, Stroke::NONE, TEXT()),
-    };
-    let p = ui.painter();
-    p.rect(rect, R_CTRL, fill, stroke, egui::StrokeKind::Inside);
-    if resp.has_focus() {
-        p.rect_stroke(rect.expand(2.0), R_CTRL + 2.0, Stroke::new(2.0, TEXT()), egui::StrokeKind::Outside);
-    }
-    let galley = ui.painter().layout_no_wrap(label.to_string(), FontId::new(14.5, FontFamily::Proportional), fg);
-    let total = galley.size().x + icw;
-    let mut x = rect.center().x - total / 2.0;
-    if let Some(i) = ic {
-        icon(p, i, Pos2::new(x + 9.0, rect.center().y), 9.0, fg);
-        x += icw;
-    }
-    p.galley(Pos2::new(x, rect.center().y - galley.size().y / 2.0), galley, fg);
-    resp
 }
 
 pub fn card(fill: Color32, stroke: Stroke) -> egui::Frame {
@@ -394,9 +278,21 @@ pub enum UiAct {
     Continue,
     UndoSaved(u64),
     DismissSaved,
+    /// a part of the Setup page (usize::MAX: the page itself)
+    OpenPart(usize),
+    OpenActivity,
+    OpenMemory,
+    OpenPermissions,
+    OpenJob(u64),
+    SetVoice(bool),
+    CloseResult,
 }
 
 pub struct MainView<'a> {
+    /// what the grid shows
+    pub data: &'a crate::home::HomeData,
+    /// a finished result is still up
+    pub live: bool,
     pub face: Option<&'a egui::TextureHandle>,
     pub state: Face,
     pub status: &'a str,
@@ -423,134 +319,6 @@ pub struct MainView<'a> {
     pub standby: bool,
 }
 
-fn status_icon(face: Face) -> (Icon, Color32) {
-    match face {
-        Face::Idle => (Icon::Check, MUTED()),
-        Face::Working => (Icon::Dots, ACCENT()),
-        Face::Listening => (Icon::Ear, ACCENT()),
-        Face::Hearing => (Icon::Mic, ACCENT()),
-        Face::Speaking => (Icon::Speaker, ACCENT()),
-        Face::Muted => (Icon::MicOff, WARNING()),
-        Face::Done => (Icon::Check, SUCCESS()),
-        Face::Error => (Icon::Cross, ERROR()),
-    }
-}
-
-pub fn main_screen(ui: &mut Ui, v: &mut MainView) -> Vec<UiAct> {
-    let mut acts = Vec::new();
-    // header: the live character is the focal point when idle and shrinks to a compact header with activity
-    let compact_goal = !v.rows.is_empty() || v.busy || v.confirm.is_some() || v.recording || v.say.is_some();
-    let t = ui.ctx().animate_bool_with_time_and_easing(ui.id().with("hdr_compact"), compact_goal, if v.reduce_motion { 0.0 } else { 0.28 }, egui::emath::easing::cubic_out);
-    let lerp = |a: f32, b: f32| a + (b - a) * t;
-    let status_txt = if v.status == "Idle" { if v.standby { "Listening" } else { "Ready" } } else { v.status };
-    let (hrect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), lerp(184.0, 56.0)), Sense::hover());
-    let fs = lerp(136.0, 52.0);
-    let fc = Pos2::new(lerp(hrect.center().x, hrect.left() + fs / 2.0), lerp(hrect.top() + fs / 2.0 + 8.0, hrect.top() + fs / 2.0 + 2.0));
-    if let Some(tex) = v.face {
-        egui::Image::new((tex.id(), Vec2::splat(fs))).paint_at(ui, Rect::from_center_size(fc, Vec2::splat(fs)));
-    }
-    let (ic, icol) = status_icon(v.state);
-    let sfont = FontId::new(15.0, FontFamily::Proportional);
-    {
-        let p = ui.painter();
-        // idle: status centred under the character
-        let a_idle = 1.0 - t * 2.0;
-        if a_idle > 0.02 {
-            let g = p.layout_no_wrap(status_txt.to_string(), sfont.clone(), TEXT().linear_multiply(a_idle));
-            let total = g.size().x + 24.0;
-            let y = hrect.top() + 136.0 + 28.0;
-            let x0 = hrect.center().x - total / 2.0;
-            icon(p, ic, Pos2::new(x0 + 9.0, y), 8.0, icol.linear_multiply(a_idle));
-            p.galley(Pos2::new(x0 + 24.0, y - g.size().y / 2.0), g, TEXT());
-        }
-        // active: name and status beside the character
-        let a_act = t * 2.0 - 1.0;
-        if a_act > 0.02 {
-            let x = hrect.left() + 52.0 + 14.0;
-            p.text(Pos2::new(x, hrect.top() + 14.0), egui::Align2::LEFT_CENTER, "Brian", FontId::new(20.0, FontFamily::Proportional), TEXT().linear_multiply(a_act));
-            icon(p, ic, Pos2::new(x + 9.0, hrect.top() + 40.0), 8.0, icol.linear_multiply(a_act));
-            p.text(Pos2::new(x + 24.0, hrect.top() + 40.0), egui::Align2::LEFT_CENTER, status_txt, sfont, TEXT().linear_multiply(a_act));
-        }
-    }
-
-    if v.bypass {
-        ui.horizontal(|ui| {
-            let (r, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
-            icon(ui.painter(), Icon::Warn, r.center(), 8.0, WARNING());
-            ui.label(RichText::new("Bypass is on. Brian will not ask before risky actions.").color(WARNING()).size(13.0));
-        });
-    }
-    if let Some(e) = v.hotkey_err {
-        ui.label(RichText::new(e).color(WARNING()));
-    }
-    if let Some(note) = v.slow_note {
-        ui.horizontal_top(|ui| {
-            let (r, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
-            icon(ui.painter(), Icon::Warn, r.center(), 8.0, WARNING());
-            ui.add(egui::Label::new(RichText::new(note).color(WARNING()).size(13.0)).wrap());
-        });
-    }
-    ui.add_space(S1);
-
-    talk_line(ui, v, &mut acts);
-    ui.add_space(S1);
-    if let Some((k, t)) = v.say {
-        say_card(ui, k, t);
-    }
-
-    ui.horizontal(|ui| {
-        let (stop_w, run_w) = (88.0, 72.0);
-        let paused = v.status.starts_with("Paused");
-        let cont_w = if paused { 100.0 + S2 } else { 0.0 };
-        let te_w = (ui.available_width() - stop_w - run_w - cont_w - 2.0 * S2).max(80.0);
-        let te = ui.add_sized([te_w, 36.0], egui::TextEdit::singleline(v.input).hint_text("Or type a command").margin(Vec2::new(S3, 8.0)));
-        let enter = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("rect_text_field"), te.rect));
-        let can = !v.busy && !v.recording && !v.input.trim().is_empty();
-        let run_btn = button(ui, "Run", Btn::Primary, None, can, Some(run_w));
-        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("rect_run"), run_btn.rect));
-        if run_btn.clicked() || (enter && can) {
-            acts.push(UiAct::Run);
-            te.request_focus();
-        }
-        if paused && button(ui, "Continue", Btn::Primary, None, true, Some(100.0)).clicked() {
-            acts.push(UiAct::Continue);
-        }
-        if button(ui, "Stop", Btn::Secondary, Some(Icon::Square), v.busy, Some(stop_w)).clicked() {
-            acts.push(UiAct::Stop);
-        }
-    });
-
-    if let Some(cf) = &v.confirm {
-        permission_card(ui, cf, &mut acts);
-    }
-    if let Some((id, text)) = v.saved {
-        ui.add_space(S1);
-        card(RAISED(), Stroke::new(1.0, BORDER())).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                ui.add(egui::Label::new(RichText::new(clip(text, 120)).size(14.0)).wrap());
-                if button(ui, "Undo", Btn::Secondary, None, true, None).clicked() {
-                    acts.push(UiAct::UndoSaved(id));
-                }
-                if button(ui, "OK", Btn::Quiet, None, true, None).clicked() {
-                    acts.push(UiAct::DismissSaved);
-                }
-            });
-        });
-    }
-
-    ui.add_space(S1);
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("Activity").size(16.0).strong());
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.checkbox(v.details, "Details");
-        });
-    });
-    activity(ui, v);
-    acts
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub enum PermBtn {
     Once,
@@ -569,22 +337,21 @@ pub fn perm_buttons(id: u64, remember: Option<&str>) -> Vec<(UiAct, PermBtn)> {
 }
 
 pub fn permission_card(ui: &mut Ui, cf: &ConfirmInfo, acts: &mut Vec<UiAct>) {
-    card(RAISED(), Stroke::new(1.5, WARNING())).show(ui, |ui| {
-        ui.set_width(ui.available_width());
+    crate::style::card(ui, |ui| {
         ui.horizontal(|ui| {
-            let (r, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
-            icon(ui.painter(), Icon::Warn, r.center(), 10.0, WARNING());
-            ui.label(RichText::new("Brian needs your OK").size(16.0).strong().color(WARNING()));
+            crate::style::pill(ui, "Brian needs your OK", crate::style::Tone::Peach);
         });
+        ui.add_space(S2);
         ui.add(egui::Label::new(RichText::new(cf.desc).color(TEXT())).wrap());
         if !cf.hint.is_empty() {
             ui.add(egui::Label::new(RichText::new(cf.hint).size(13.0).color(MUTED())).wrap());
         }
+        ui.add_space(S1);
         ui.horizontal_wrapped(|ui| {
             for b in perm_buttons(cf.id, cf.remember) {
                 let (label, kind, ic, w) = match &b.1 {
                     PermBtn::Once => ("Allow once".to_string(), Btn::Primary, Some(Icon::Check), None),
-                    PermBtn::Deny => ("Deny".to_string(), Btn::Secondary, Some(Icon::Cross), Some(88.0)),
+                    PermBtn::Deny => ("Deny".to_string(), Btn::Secondary, Some(Icon::Cross), Some(96.0)),
                     PermBtn::Always(r) => (format!("Always allow to {r}"), Btn::Quiet, None, None),
                 };
                 if button(ui, &label, kind, ic, true, w).clicked() {
@@ -600,24 +367,7 @@ pub fn row_visible(kind: RowKind, details: bool) -> bool {
     details || !matches!(kind, RowKind::Latency | RowKind::Info)
 }
 
-fn activity(ui: &mut Ui, v: &MainView) {
-    let rows: Vec<&ViewRow> = v.rows.iter().filter(|r| row_visible(r.kind, *v.details)).collect();
-    egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        if rows.is_empty() {
-            ui.add_space(S2);
-            label_muted(ui, &format!("Nothing yet. Hold {} and speak, or type a command above.", v.ptt));
-        }
-        for r in rows {
-            ui.scope(|ui| {
-                ui.set_opacity(r.alpha.clamp(0.0, 1.0));
-                row(ui, r, *v.details);
-            });
-        }
-    });
-}
-
-fn row(ui: &mut Ui, r: &ViewRow, details: bool) {
+pub(crate) fn row(ui: &mut Ui, r: &ViewRow, details: bool) {
     let (ic, col, label) = match r.kind {
         RowKind::Heard => (Some(Icon::Mic), TEXT(), "You said"),
         RowKind::Ok => (Some(Icon::Check), SUCCESS(), "Done"),
@@ -763,6 +513,8 @@ pub struct SettingsCtx<'a> {
     pub mem: &'a MemView,
     pub mem_ui: &'a mut MemUi,
     pub rules_ui: &'a mut RulesUi,
+    /// something on the page differs from what is saved (the sections that still have a Save button)
+    pub dirty: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -775,6 +527,8 @@ pub enum PickView<'a> {
 #[derive(Clone, Debug, PartialEq)]
 pub enum SAct {
     Save,
+    /// General changed something: save it now
+    GeneralChanged,
     Close,
     TestKey,
     SetMode(PermMode),
@@ -811,73 +565,74 @@ fn field(ui: &mut Ui, label: &str) {
 }
 
 pub fn settings_page(ui: &mut Ui, section: &mut Section, c: &mut SettingsCtx) -> Vec<SAct> {
+    use crate::style;
     let mut acts = Vec::new();
-    ui.horizontal(|ui| {
-        if button(ui, "Back", Btn::Quiet, Some(Icon::Back), true, None).clicked() {
-            acts.push(SAct::Close);
-        }
-        ui.label(RichText::new("Settings").size(20.0).strong());
-    });
-    ui.add_space(S1);
-    let footer_h = 52.0;
-    let body_h = (ui.available_height() - footer_h).max(120.0);
-    let wide = ui.available_width() >= 470.0;
-    if wide {
-        let full_w = ui.available_width();
-        ui.allocate_ui(Vec2::new(full_w, body_h), |ui| ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(Vec2::new(150.0, body_h), egui::Layout::top_down(egui::Align::Min), |ui| {
-                ui.set_width(150.0);
+    ui.spacing_mut().item_spacing.y = style::GAP;
+    style::heading_bar(ui, "Settings", |_| {});
+    let margin = if ui.available_width() < style::SECTIONS_NARROW { S2 } else { S4 };
+    style::panel().fill(RAISED()).inner_margin(egui::Margin::same(margin as i8)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.set_height(ui.available_height());
+        // General and Permissions save at once; the others keep their Save button, shown after a change
+        let saves_itself = matches!(*section, Section::General | Section::Permissions);
+        let footer_h = if !saves_itself && (c.dirty || c.save_msg.is_some()) { style::BUTTON_H + style::GAP } else { style::ZERO };
+        let body_h = (ui.available_height() - footer_h).max(120.0);
+        if ui.available_width() >= style::SECTIONS_NARROW {
+            let full_w = ui.available_width();
+            ui.allocate_ui(Vec2::new(full_w, body_h), |ui| ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(Vec2::new(style::SECTIONS_W, body_h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.set_width(style::SECTIONS_W);
+                    ui.spacing_mut().item_spacing.y = S1;
+                    for s in Section::ALL {
+                        let sel = *section == s;
+                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(style::SECTIONS_W, style::BUTTON_H), Sense::click());
+                        resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, sel, s.label()));
+                        let p = ui.painter();
+                        let round = rect.height() / 2.0;
+                        if sel || resp.hovered() {
+                            p.rect_filled(rect, round, if sel { PANEL() } else { TILE() });
+                        }
+                        if resp.has_focus() {
+                            p.rect_stroke(rect, round, Stroke::new(2.0, ACCENT()), egui::StrokeKind::Inside);
+                        }
+                        let font = if sel { style::semi(ui, style::T_BODY) } else { style::regular(style::T_BODY) };
+                        ui.painter().text(Pos2::new(rect.left() + S4, rect.center().y), egui::Align2::LEFT_CENTER, s.label(), font, if sel { TEXT() } else { MUTED() });
+                        if resp.clicked() {
+                            *section = s;
+                        }
+                    }
+                });
+                let x = ui.cursor().left() + S1;
+                let top = ui.cursor().top();
+                ui.painter().line_segment([Pos2::new(x, top), Pos2::new(x, top + body_h)], Stroke::new(1.0, BORDER()));
+                ui.add_space(S4);
+                ui.vertical(|ui| {
+                    section_body(ui, *section, c, body_h, &mut acts);
+                });
+            }));
+        } else {
+            ui.horizontal_wrapped(|ui| {
                 for s in Section::ALL {
-                    let sel = *section == s;
-                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(150.0, 34.0), Sense::click());
-                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, s.label()));
-                    let p = ui.painter();
-                    if sel {
-                        p.rect_filled(rect, R_CTRL, RAISED());
-                        p.rect_filled(Rect::from_min_size(rect.min + Vec2::new(0.0, 7.0), Vec2::new(3.0, 20.0)), 1.5, ACCENT());
-                    } else if resp.hovered() {
-                        p.rect_filled(rect, R_CTRL, HOVER());
-                    }
-                    if resp.has_focus() {
-                        p.rect_stroke(rect, R_CTRL, Stroke::new(2.0, TEXT()), egui::StrokeKind::Inside);
-                    }
-                    p.text(Pos2::new(rect.left() + 14.0, rect.center().y), egui::Align2::LEFT_CENTER, s.label(), FontId::new(14.5, FontFamily::Proportional), if sel { TEXT() } else { MUTED() });
-                    if resp.clicked() {
+                    if style::capsule(ui, s.label(), None, *section == s).clicked() {
                         *section = s;
                     }
                 }
             });
-            let x = ui.cursor().left() + 2.0;
-            let top = ui.cursor().top();
-            ui.painter().line_segment([Pos2::new(x, top), Pos2::new(x, top + body_h)], Stroke::new(1.0, BORDER()));
-            ui.add_space(S3);
-            ui.vertical(|ui| {
-                section_body(ui, *section, c, body_h, &mut acts);
-            });
-        }));
-    } else {
-        ui.horizontal_wrapped(|ui| {
-            for s in Section::ALL {
-                if ui.selectable_label(*section == s, RichText::new(s.label()).size(13.5)).clicked() {
-                    *section = s;
+            let h = (ui.available_height() - footer_h).max(100.0);
+            section_body(ui, *section, c, h, &mut acts);
+        }
+        if footer_h > style::ZERO {
+            ui.horizontal(|ui| {
+                if c.dirty && button(ui, "Save", Btn::Primary, None, true, Some(96.0)).clicked() {
+                    acts.push(SAct::Save);
                 }
-            }
-        });
-        section_body(ui, *section, c, (body_h - 40.0).max(100.0), &mut acts);
-    }
-    ui.add_space(S1);
-    ui.horizontal(|ui| {
-        if button(ui, "Save", Btn::Primary, None, true, Some(96.0)).clicked() {
-            acts.push(SAct::Save);
-        }
-        if button(ui, "Close", Btn::Secondary, None, true, Some(96.0)).clicked() {
-            acts.push(SAct::Close);
-        }
-        if let Some((ok, m)) = c.save_msg {
-            let (i, col) = if ok { (Icon::Check, SUCCESS()) } else { (Icon::Cross, ERROR()) };
-            let (r, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
-            icon(ui.painter(), i, r.center(), 8.0, col);
-            ui.label(RichText::new(m).color(col));
+                if let Some((ok, m)) = c.save_msg {
+                    let (i, col) = if ok { (Icon::Check, SUCCESS()) } else { (Icon::Cross, ERROR()) };
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                    icon(ui.painter(), i, r.center(), 8.0, col);
+                    ui.label(RichText::new(m).color(col));
+                }
+            });
         }
     });
     acts
@@ -886,10 +641,12 @@ pub fn settings_page(ui: &mut Ui, section: &mut Section, c: &mut SettingsCtx) ->
 fn section_body(ui: &mut Ui, s: Section, c: &mut SettingsCtx, h: f32, acts: &mut Vec<SAct>) {
     egui::ScrollArea::vertical().id_salt(("settings", s as u8)).max_height(h).auto_shrink([false, false]).show(ui, |ui| {
         ui.set_width(ui.available_width());
+        let title = crate::style::strong(ui, s.label(), crate::style::T_SECTION);
+        ui.label(title);
         match s {
-            Section::General => general(ui, c, acts),
+            Section::General => crate::settings_rows::general(ui, c, acts),
             Section::Voice => voice(ui, c, acts),
-            Section::Permissions => permissions(ui, c, acts),
+            Section::Permissions => crate::settings_rows::permissions(ui, c, acts),
             Section::Bubble => bubble_section(ui, c, acts),
             Section::Memory => memory_section(ui, c, acts),
             Section::Rules => rules_section(ui, c),
@@ -898,97 +655,6 @@ fn section_body(ui: &mut Ui, s: Section, c: &mut SettingsCtx, h: f32, acts: &mut
             Section::Advanced => advanced(ui, c, acts),
         }
     });
-}
-
-fn general(ui: &mut Ui, c: &mut SettingsCtx, acts: &mut Vec<SAct>) {
-    let e = &mut *c.edit;
-    field(ui, "Appearance");
-    ui.horizontal(|ui| {
-        for (v, l) in [("light", "Light"), ("dark", "Dark"), ("system", "Match Windows")] {
-            if ui.selectable_label(e.appearance == v, l).clicked() {
-                e.appearance = v.to_string();
-            }
-        }
-    });
-    field(ui, "Gemini API key");
-    label_muted(ui, if e.api_key.trim().is_empty() { "No key is saved here." } else { "A key is saved." });
-    ui.horizontal_wrapped(|ui| {
-        if button(ui, "Change key", Btn::Secondary, None, true, None).clicked() {
-            acts.push(SAct::ChangeKey);
-        }
-        if button(ui, "Load model list", Btn::Secondary, None, !c.testing, None).clicked() {
-            acts.push(SAct::TestKey);
-        }
-    });
-    if c.testing {
-        label_muted(ui, "Asking Google");
-    }
-    if let Some((ok, m)) = c.test_msg {
-        ui.label(RichText::new(format!("{} {m}", if ok { "Works:" } else { "Failed:" })).color(if ok { SUCCESS() } else { ERROR() }));
-    }
-    field(ui, "Model");
-    ui.horizontal(|ui| {
-        let mw = (ui.available_width() - if c.models.is_empty() { 0.0 } else { 110.0 }).clamp(120.0, 300.0);
-        ui.add(egui::TextEdit::singleline(&mut e.model).desired_width(mw).margin(Vec2::new(S3, 8.0)));
-        if !c.models.is_empty() {
-            egui::ComboBox::from_id_salt("models").selected_text("Choose").show_ui(ui, |ui| {
-                for m in c.models {
-                    if ui.selectable_label(e.model == *m, m).clicked() {
-                        e.model = m.clone();
-                    }
-                }
-            });
-        }
-    });
-    field(ui, "Microphone");
-    egui::ComboBox::from_id_salt("mic")
-        .width(300.0)
-        .selected_text(if e.mic_device.is_empty() { "Default input".to_string() } else { e.mic_device.clone() })
-        .show_ui(ui, |ui| {
-            if ui.selectable_label(e.mic_device.is_empty(), "Default input").clicked() {
-                e.mic_device.clear();
-            }
-            for d in c.mics {
-                if ui.selectable_label(e.mic_device == *d, d).clicked() {
-                    e.mic_device = d.clone();
-                }
-            }
-        });
-    talk_key_row(ui, c.pick, c.talk_label, c.pick_msg, acts);
-    ui.add_space(S1);
-    ui.checkbox(&mut e.always_on_top_while_running, "Shrink to a corner bar while running");
-    ui.checkbox(c.reduce_motion, "Reduce motion");
-    ui.checkbox(&mut e.instant_commands, "Run simple commands instantly (open, switch, scroll)");
-    ui.checkbox(&mut e.hybrid, "Watch the screen for faster steps (hybrid)")
-        .on_hover_text("Keeps track of the window in memory during a job, while listening, and for a minute after, so that steps start sooner.");
-    ui.checkbox(&mut e.local_verify, "Verify results on this computer before asking Gemini again");
-    ui.checkbox(&mut e.pause_on_input, "Pause when I use the window Brian is working in");
-    field(ui, "Where Brian works");
-    egui::ComboBox::from_id_salt("where_works").selected_text(if e.where_brian_works == "other" { "Always the other screen" } else { "Any screen" }).show_ui(ui, |ui| {
-        ui.selectable_value(&mut e.where_brian_works, "any".to_string(), "Any screen");
-        ui.selectable_value(&mut e.where_brian_works, "other".to_string(), "Always the other screen");
-    });
-    label_muted(ui, "Any screen: Brian uses the screen where an app is already open, or one with room. It never covers your window or a full-screen video, and never takes your keyboard.");
-    ui.add_space(S1);
-    field(ui, "Which brain looks at the screen");
-    let (engine_name, engine_note) = match e.vision_engine.as_str() {
-        "local" => ("On this computer", "Nothing is sent to Google, not even your voice. It needs the local model installed and uses the graphics card, so it is slower. If a task gets stuck, Brian stops and tells you."),
-        "gemini_then_local" => ("Gemini, with this computer as backup (recommended)", "Brian uses Gemini. If Gemini is busy or offline, the next steps use the local model for 2 minutes, then Brian goes back to Gemini. Needs the local model installed."),
-        _ => ("Gemini", "Brian sends screenshots to Google Gemini over the internet. This is the fastest. In this mode nothing is ever kept on this computer's graphics card."),
-    };
-    egui::ComboBox::from_id_salt("vision_engine").selected_text(engine_name).show_ui(ui, |ui| {
-        ui.selectable_value(&mut e.vision_engine, "gemini_then_local".to_string(), "Gemini, with this computer as backup (recommended)");
-        ui.selectable_value(&mut e.vision_engine, "gemini".to_string(), "Gemini");
-        ui.selectable_value(&mut e.vision_engine, "local".to_string(), "On this computer");
-    });
-    label_muted(ui, engine_note);
-    ui.checkbox(&mut e.smart_when_stuck, "Use a stronger free model for a moment when a step keeps failing");
-    label_muted(ui, "What Brian remembers is on the Memory page.");
-    ui.add_space(S2);
-    if button(ui, "Quit Brian", Btn::Secondary, Some(Icon::Cross), true, None).clicked() {
-        acts.push(SAct::Quit);
-    }
-    label_muted(ui, "Closing the window (X) hides Brian to the star icon near the clock; it keeps running. Right-click that icon, or use Quit here, to end Brian.");
 }
 
 /// Settings > Rules. Only clicks here can switch off, edit or remove a rule (a `RuleUi` token is needed).
@@ -1428,60 +1094,6 @@ fn spoken_replies(ui: &mut Ui, c: &mut SettingsCtx, acts: &mut Vec<SAct>) {
     }
 }
 
-fn permissions(ui: &mut Ui, c: &mut SettingsCtx, acts: &mut Vec<SAct>) {
-    label_muted(ui, "What Brian may do without asking: delete, send, buy, sign in or out, run commands.");
-    let opts = [
-        (PermMode::Ask, "Ask every time", "Every risky action asks first, every time."),
-        (PermMode::Remember, "Ask once", "Asks the first time. Once you allow it, the same kind of action on the same site or app is not asked again."),
-        (PermMode::Bypass, "Bypass permissions", "Never asks. Risky actions run right away."),
-    ];
-    for (m, label, desc) in opts {
-        if ui.radio(c.live_mode == m, RichText::new(label).size(15.0)).clicked() && c.live_mode != m {
-            acts.push(if m == PermMode::Bypass { SAct::RequestBypass } else { SAct::SetMode(m) });
-        }
-        egui::Frame::new().inner_margin(egui::Margin { left: 26, right: 0, top: 0, bottom: 6 }).show(ui, |ui| {
-            ui.add(egui::Label::new(RichText::new(desc).size(13.0).color(MUTED())).wrap());
-        });
-    }
-    if c.bypass_confirm {
-        card(RAISED(), Stroke::new(1.5, WARNING())).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                let (r, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
-                icon(ui.painter(), Icon::Warn, r.center(), 10.0, WARNING());
-                ui.add(egui::Label::new(RichText::new("Brian will delete, send, buy and run commands without asking. Esc still stops it.").color(WARNING())).wrap());
-            });
-            ui.horizontal(|ui| {
-                if button(ui, "Turn on", Btn::Primary, None, true, Some(100.0)).clicked() {
-                    acts.push(SAct::ConfirmBypass);
-                }
-                if button(ui, "Cancel", Btn::Secondary, None, true, Some(100.0)).clicked() {
-                    acts.push(SAct::CancelBypass);
-                }
-            });
-        });
-    }
-    ui.add_space(S2);
-    ui.label(RichText::new("Allowed permissions").size(16.0).strong());
-    label_muted(ui, "Changing this list is only possible with the mouse, never by voice.");
-    if c.allowed.is_empty() {
-        label_muted(ui, "None yet. Allowing a risky action in \"Ask once\" mode adds it here.");
-    }
-    for (i, a) in c.allowed.iter().enumerate() {
-        ui.horizontal(|ui| {
-            ui.add(egui::Label::new(a.describe()).wrap());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if button(ui, "Remove", Btn::Secondary, None, true, Some(84.0)).clicked() {
-                    acts.push(SAct::RemoveAllowed(i));
-                }
-            });
-        });
-    }
-    if !c.allowed.is_empty() && button(ui, "Clear all", Btn::Secondary, None, true, None).clicked() {
-        acts.push(SAct::ClearAllowed);
-    }
-}
-
 fn bubble_section(ui: &mut Ui, c: &mut SettingsCtx, acts: &mut Vec<SAct>) {
     if ui.checkbox(c.bubble_on, "Show the floating Brian bubble").changed() {
         acts.push(SAct::BubbleToggled);
@@ -1542,7 +1154,8 @@ fn advanced(ui: &mut Ui, c: &mut SettingsCtx, acts: &mut Vec<SAct>) {
         crate::routines::save_to(&crate::routines::path(), &[]);
     }
     ui.add_space(S1);
-    egui::Grid::new("adv").num_columns(2).spacing([S3, S2]).show(ui, |ui| {
+    let col = ui.available_width() * 0.55; // long labels wrap in a narrow window
+    egui::Grid::new("adv").num_columns(2).max_col_width(col).spacing([S3, S2]).show(ui, |ui| {
         let mut num = |ui: &mut Ui, l: &str, w: egui::DragValue| {
             ui.label(l);
             ui.add(w);
@@ -1640,6 +1253,14 @@ mod tests {
             assert!(ratio(Color32::WHITE, fill) >= 4.5, "white on {fill:?} = {}", ratio(Color32::WHITE, fill));
         }
         assert!(ratio(ACCENT(), BG()) >= 3.0, "focus ring / accent graphics against the background");
+        assert!(ratio(ON_PRIMARY(), PRIMARY()) >= 4.5 && ratio(ON_PRIMARY(), PRIMARY_HOVER()) >= 4.5);
+        for t in [crate::style::Tone::Lavender, crate::style::Tone::Mint, crate::style::Tone::Peach, crate::style::Tone::Rose] {
+            let (bg, fg) = t.colors();
+            assert!(ratio(fg, bg) >= 4.5, "light={light} {t:?} pill = {}", ratio(fg, bg));
+        }
+        for bg in [TILE(), PILL()] {
+            assert!(ratio(TEXT(), bg) >= 4.5 && ratio(MUTED(), bg) >= 4.5, "light={light} {bg:?}");
+        }
         }
         pal::set_light(true);
     }
@@ -1744,108 +1365,13 @@ mod plain_tests {
     }
 }
 
-/// The one line that replaces the old buttons: how to talk, and the live state while the key is held.
-fn talk_line(ui: &mut Ui, v: &MainView, acts: &mut Vec<UiAct>) {
-    let stroke = Stroke::new(1.0, if v.recording { RECORD() } else { BORDER() });
-    card(if v.recording { RAISED() } else { PANEL() }, stroke).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            let (r, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
-            icon(ui.painter(), if v.recording { Icon::Ear } else { Icon::Mic }, r.center(), 11.0, if v.recording { RECORD() } else { ACCENT() });
-            ui.vertical(|ui| {
-                if v.recording {
-                    ui.label(RichText::new("Listening. Release to send").size(16.0).strong());
-                } else if v.waiting_answer && v.standby {
-                    ui.label(RichText::new("Say \"Brian, allow it\" or \"deny\"").size(16.0).strong());
-                } else if v.waiting_answer {
-                    ui.label(RichText::new(format!("Hold {} and say yes, allow it or deny", v.ptt)).size(16.0).strong());
-                } else if v.standby {
-                    ui.label(RichText::new("Listening").size(16.0).strong());
-                } else {
-                    ui.label(RichText::new(talk_prompt(v.ptt)).size(16.0).strong());
-                }
-                let sub = if v.recording {
-                    "Speak now.".to_string()
-                } else if v.waiting_answer {
-                    "Your answer goes to the question below.".to_string()
-                } else if v.standby {
-                    "Say \"Brian\" and then what you want.".to_string()
-                } else {
-                    "Double-click the bubble to start and stop talking.".to_string()
-                };
-                ui.label(RichText::new(sub).size(13.0).color(MUTED()));
-            });
-        });
-        if v.recording {
-            let w = ui.available_width();
-            meter(ui, v.level, w, true);
-        }
-        let (label, ic) = if v.standby { ("End listening", Icon::MicOff) } else { ("Start listening", Icon::Ear) };
-        if button(ui, label, Btn::Secondary, Some(ic), true, None).clicked() {
-            acts.push(UiAct::ToggleListening);
-        }
-    });
-}
-
 /// "Hold F9 and speak" with the user's real key.
 pub fn talk_prompt(key: &str) -> String {
     format!("Hold {key} and speak")
 }
 
-/// Settings > General > "Talk key": shows the key; click, press the new one. Applies and saves at once.
-pub fn talk_key_row(ui: &mut Ui, pick: PickView, talk_label: &str, pick_msg: Option<(bool, &str)>, acts: &mut Vec<SAct>) {
-    field(ui, "Talk key");
-    match pick {
-        PickView::Idle | PickView::Capturing => {
-            let capturing = pick == PickView::Capturing;
-            ui.horizontal(|ui| {
-                let label = if capturing { "Press any key\u{2026}".to_string() } else { talk_label.to_string() };
-                let r = button(ui, &label, if capturing { Btn::Primary } else { Btn::Secondary }, Some(Icon::Mic), true, Some(190.0));
-                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("rect_talk_key"), r.rect));
-                if r.clicked() {
-                    acts.push(if capturing { SAct::TalkCancel } else { SAct::TalkCapture });
-                } else if capturing && ui.input(|i| i.pointer.any_pressed()) && !r.hovered() {
-                    acts.push(SAct::TalkCancel); // clicking elsewhere cancels
-                }
-                let is_default = talk_label == "F9";
-                if button(ui, "Reset to F9", Btn::Quiet, None, !capturing && !is_default, None).clicked() {
-                    acts.push(SAct::TalkReset);
-                }
-            });
-            if capturing {
-                label_muted(ui, "Press a key or a combination such as Ctrl+Shift+F9. Esc cancels.");
-            } else {
-                label_muted(ui, &format!("Hold {} and speak. Esc stops a running task.", talk_label));
-            }
-        }
-        PickView::Warn(k) => {
-            card(RAISED(), Stroke::new(1.5, WARNING())).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
-                    icon(ui.painter(), Icon::Warn, r.center(), 9.0, WARNING());
-                    ui.label(RichText::new(format!("Use {k} as the talk key?")).strong().color(WARNING()));
-                });
-                ui.add(egui::Label::new(RichText::new(crate::hotkey::WARNING_TEXT).color(TEXT())).wrap());
-                ui.horizontal(|ui| {
-                    if button(ui, "Use it anyway", Btn::Primary, Some(Icon::Check), true, Some(150.0)).clicked() {
-                        acts.push(SAct::TalkWarnYes);
-                    }
-                    if button(ui, "Cancel", Btn::Secondary, Some(Icon::Cross), true, Some(110.0)).clicked() {
-                        acts.push(SAct::TalkWarnNo);
-                    }
-                });
-            });
-        }
-    }
-    if let Some((ok, m)) = pick_msg {
-        ui.add(egui::Label::new(RichText::new(m).size(13.0).color(if ok { SUCCESS() } else { WARNING() })).wrap());
-    }
-    ui.add_space(S1);
-}
-
 /// What Brian says, in the main window (used when the bubble is off).
-fn say_card(ui: &mut Ui, kind: crate::speech::BoxKind, text: &str) {
+pub(crate) fn say_card(ui: &mut Ui, kind: crate::speech::BoxKind, text: &str) {
     use crate::speech::BoxKind as K;
     let (ic, col) = match kind {
         K::Error => (Icon::Cross, ERROR()),
@@ -1854,8 +1380,7 @@ fn say_card(ui: &mut Ui, kind: crate::speech::BoxKind, text: &str) {
         K::Progress => (Icon::Dots, MUTED()),
         K::Say => (Icon::Speaker, ACCENT()),
     };
-    card(PANEL(), Stroke::new(1.0, BORDER())).show(ui, |ui| {
-        ui.set_width(ui.available_width());
+    crate::style::card(ui, |ui| {
         ui.horizontal_top(|ui| {
             let (r, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
             icon(ui.painter(), ic, Pos2::new(r.center().x, r.top() + 11.0), 9.0, col);

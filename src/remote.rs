@@ -1028,7 +1028,7 @@ mod l_wired_tests {
         assert!(include_str!("ui.rs").contains("tray::set_status") && include_str!("ui.rs").contains("onboarding_screen"));
         assert!(include_str!("agent.rs").contains("s.routines_on") && include_str!("agent.rs").contains("look: window="));
         assert!(include_str!("view.rs").contains("Forget all routines") && include_str!("view.rs").contains("Copy last job log"));
-        assert!(include_str!("pages.rs").contains("Details of the last job"));
+        assert!(include_str!("settings_rows.rs").contains("Technical details of the last job"));
     }
 }
 
@@ -1041,7 +1041,7 @@ mod after24_wired_tests {
         assert!(include_str!("perms.rs").contains("job_active()"), "decide asks for phone jobs");
         let ui = include_str!("ui.rs");
         assert!(ui.contains("start_in_background") && ui.contains("set_pending") && ui.contains("end_job()") && ui.contains("RemoteAct::Rename"));
-        assert!(include_str!("pages.rs").contains("circle_filled") && include_str!("pages.rs").contains("From the phone"));
+        assert!(include_str!("activity.rs").contains("From the phone"));
         assert!(include_str!("remote_page.html").contains("clearInterval(timer)") && include_str!("remote_page.html").contains("/api/voice"));
         assert!(include_str!("remote.rs").contains("frame-ancestors 'none'"));
     }

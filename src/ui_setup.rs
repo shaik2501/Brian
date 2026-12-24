@@ -9,6 +9,11 @@ use crate::stt::CheckError;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[path = "first_run.rs"]
+mod first_run;
+#[path = "setup_page.rs"]
+mod setup_page;
+
 const MIC_SECS: u64 = 6;
 pub(super) const BUSY: &str = "Brian is working on a job. Wait for it to finish or press Stop, then change this.";
 
@@ -116,6 +121,12 @@ enum Msg {
 
 #[derive(Default)]
 pub(super) struct SetupUi {
+    /// cards of the Setup page the user opened or closed against what they do by themselves
+    flipped: std::collections::HashSet<usize>,
+    /// the Voice card's button was pressed: the app opens Settings > Voice
+    pub(super) want_voice: bool,
+    /// whether the step on screen had passed at the last frame
+    was_done: Option<(Step, bool)>,
     backend: Arc<Backend>,
     /// the settings changed: the app has to take them over
     pub(super) saved: bool,
@@ -178,6 +189,8 @@ pub(super) struct Row {
 }
 
 enum Act {
+    OpenVoice,
+    Flip(usize),
     Open2(usize),
     CheckRow(usize),
     CheckAll,
@@ -299,11 +312,8 @@ fn download_list(ui: &mut egui::Ui, list: &[&Component], go: &str, info: &Info, 
 }
 
 fn download_progress(ui: &mut egui::Ui, d: &Download, acts: &mut Vec<Act>) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width().min(420.0), 8.0), egui::Sense::hover());
-    let p = ui.painter();
-    p.rect_filled(rect, 4.0, BORDER());
     let f = if d.total > 0 { (d.done as f32 / d.total as f32).clamp(0.0, 1.0) } else { 0.0 };
-    p.rect_filled(Rect::from_min_size(rect.min, Vec2::new(rect.width() * f, rect.height())), 4.0, ACCENT());
+    crate::style::progress(ui, f, ACCENT());
     text(ui, &progress_text(d));
     if small_button(ui, "Cancel", !d.unpacking) {
         acts.push(Act::Cancel);
@@ -506,7 +516,31 @@ fn heading(step: Step) -> &'static str {
     }
 }
 
+fn content(ui: &mut egui::Ui, s: &mut SetupUi, info: &Info, step: Step, acts: &mut Vec<Act>) {
+    match step {
+        Step::Key => key_step(ui, s, info, acts),
+        Step::Speech => {
+            text(ui, "Brian turns your voice into text on this computer, with Whisper.");
+            if info.reopened {
+                speech_choice(ui, s, info, acts);
+            }
+            install_part(ui, s, step, &s.speech_missing, &s.speech, info, acts);
+        }
+        Step::Mic => mic_step(ui, s, info, acts),
+        Step::Vad => {
+            text(ui, "Hands-free listening lets you say \"Brian\" instead of pressing a key. It needs a small voice detector.");
+            install_part(ui, s, step, &s.vad_missing, &s.vad, info, acts);
+        }
+        Step::Extras => extras_step(ui, s, info, acts),
+        Step::Ready => ready_step(ui, info),
+    }
+}
+
+/// The first run as the column of steps; a step opened again from the Setup page on its own.
 fn draw(ui: &mut egui::Ui, s: &mut SetupUi, info: &Info) -> Vec<Act> {
+    if !s.reopened {
+        return first_run::draw(ui, s, info);
+    }
     let mut acts = Vec::new();
     // a short window gives its height to the step, not to the title
     let tall = ui.available_height() >= 520.0;
@@ -530,9 +564,7 @@ fn draw(ui: &mut egui::Ui, s: &mut SetupUi, info: &Info) -> Vec<Act> {
     steps_line(ui, s.step, info, &mut acts);
     ui.separator();
     let step = s.step;
-    // a step opened again from the Setup page has its Close button and no first-run buttons
-    let footer = if s.reopened { 0.0 } else { 48.0 };
-    let h = (ui.available_height() - footer).max(100.0);
+    let h = ui.available_height().max(100.0);
     ui.scope(|ui| {
         // a bar that stays in sight when there is more below
         ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
@@ -543,99 +575,8 @@ fn draw(ui: &mut egui::Ui, s: &mut SetupUi, info: &Info) -> Vec<Act> {
         if let Some(l) = &info.line {
             status(ui, l);
         }
-        match step {
-            Step::Key => key_step(ui, s, info, &mut acts),
-            Step::Speech => {
-                text(ui, "Brian turns your voice into text on this computer, with Whisper.");
-                if info.reopened {
-                    speech_choice(ui, s, info, &mut acts);
-                }
-                install_part(ui, s, step, &s.speech_missing, &s.speech, info, &mut acts);
-            }
-            Step::Mic => mic_step(ui, s, info, &mut acts),
-            Step::Vad => {
-                text(ui, "Hands-free listening lets you say \"Brian\" instead of pressing a key. It needs a small voice detector.");
-                install_part(ui, s, step, &s.vad_missing, &s.vad, info, &mut acts);
-            }
-            Step::Extras => extras_step(ui, s, info, &mut acts),
-            Step::Ready => ready_step(ui, info),
-        }
+        content(ui, s, info, step, &mut acts);
     });
-    });
-    if s.reopened {
-        return acts;
-    }
-    ui.add_space(view::S2);
-    ui.horizontal(|ui| {
-        let i = step.index();
-        if view::button(ui, "Back", view::Btn::Secondary, None, i > 0, Some(80.0)).clicked() {
-            acts.push(Act::Go(Step::ALL[i - 1]));
-        }
-        if step == Step::Ready {
-            if view::button(ui, "Start using Brian", view::Btn::Primary, None, info.marks.can_finish(), None).clicked() {
-                acts.push(Act::Finish);
-            }
-        } else {
-            if view::button(ui, "Next", view::Btn::Primary, None, info.marks.done(step), Some(80.0)).clicked() {
-                acts.push(Act::Go(Step::ALL[i + 1]));
-            }
-            if step.id().is_some() && !info.marks.passed[i] && view::button(ui, "Do this later", view::Btn::Quiet, None, true, None).clicked() {
-                acts.push(Act::Later);
-            }
-        }
-    });
-    acts
-}
-
-/// The Setup page once the setup is finished: one row per step, words and a mark.
-fn draw_overview(ui: &mut egui::Ui, s: &SetupUi, info: &Info) -> Vec<Act> {
-    let mut acts = Vec::new();
-    ui.label(RichText::new("Setup").size(22.0).strong());
-    if let Some(n) = s.notice {
-        status(ui, &Check::Failed(n.to_string(), Fix::None));
-    }
-    egui::ScrollArea::vertical().id_salt("setup-overview").auto_shrink([false, false]).show(ui, |ui| {
-        ui.set_width(ui.available_width().min(620.0));
-        ui.spacing_mut().item_spacing.y = view::S2;
-        for (i, row) in info.rows.iter().enumerate() {
-            ui.separator();
-            ui.label(RichText::new(row.name).strong());
-            let words = row.state.words();
-            status(ui, &match row.state {
-                State::Working | State::Noted(_) => Check::Passed(words),
-                State::Attention(_) => Check::Failed(words, Fix::None),
-                State::NotSetUp | State::NotChecked => Check::Later(words),
-            });
-            if let Some(t) = &row.checked {
-                muted(ui, &format!("Checked {t}"));
-            }
-            ui.horizontal_wrapped(|ui| {
-                let change = ["Change key", "Change speech", "Change microphone"].get(i);
-                if row.state == State::NotSetUp {
-                    if small_button(ui, &format!("Set up {}", row.name.to_lowercase()), true) {
-                        acts.push(Act::Open2(i));
-                    }
-                } else {
-                    if i == 2 {
-                        if small_button(ui, "Test microphone", true) {
-                            acts.push(Act::Open2(i));
-                        }
-                    } else if small_button(ui, "Check again", true) {
-                        acts.push(Act::CheckRow(i));
-                    }
-                    if let Some(c) = change {
-                        if small_button(ui, c, true) {
-                            acts.push(Act::Open2(i));
-                        }
-                    }
-                }
-            });
-        }
-        ui.separator();
-        if view::button(ui, "Check all", view::Btn::Primary, None, true, None).clicked() {
-            acts.push(Act::CheckAll);
-        }
-        muted(ui, "Checking the key uses one request. The microphone is tested only when you press Test.");
     });
     acts
 }
@@ -1156,12 +1097,9 @@ impl SetupUi {
         });
     }
 
-    /// The cheap looks only: files and a saved key. Nothing is started and nothing is sent.
     fn look(&self, env: &Env) -> [Option<bool>; 6] {
         let s = env.settings.read().unwrap().clone();
-        let key = s.vision_engine == "local" || s.resolve_api_key().is_some();
-        let speech = setup::speech_plan(&s, &setup::tools_dir(&s), (self.backend.nvidia)()).missing.is_empty();
-        [Some(key), Some(speech), Some(!self.mics.is_empty()), Some(setup::vad_missing().is_empty()), Some(crate::everything::available()), None]
+        look_now(&s, !self.mics.is_empty(), (self.backend.nvidia)())
     }
 
     fn rows(&mut self, env: &Env) -> Vec<Row> {
@@ -1174,15 +1112,22 @@ impl SetupUi {
             }
         };
         let s = env.settings.read().unwrap();
-        record::ROWS
-            .iter()
-            .zip(present)
-            .map(|((id, name), here)| {
-                let e = self.record.get(id);
-                let later = s.setup_later.iter().any(|l| l == id);
-                Row { name, state: record::state(e, here, later, s.onboarded), checked: e.map(|e| e.at.clone()) }
-            })
-            .collect()
+        rows_of(&self.record, present, &s)
+    }
+
+    /// Home's list: the record and the cheap looks only. Nothing is started, sent or recorded.
+    pub(super) fn home_parts(&self, s: &Settings, mics: &[String]) -> Vec<crate::home::Part> {
+        let record = Record::load(&self.backend.record_dir());
+        setup_page::parts(&rows_of(&record, look_now(s, !mics.is_empty(), (self.backend.nvidia)()), s))
+    }
+
+    /// Open one part's card on the Setup page (usize::MAX: just the page).
+    pub(super) fn show_part(&mut self, i: usize, s: &Settings, mics: &[String]) {
+        self.open_page();
+        self.flipped.clear();
+        if self.home_parts(s, mics).iter().any(|p| p.row == i && p.mark != crate::home::Mark::Attention) {
+            self.flipped.insert(i);
+        }
     }
 
     /// The result line of a finished step that is opened again.
@@ -1232,8 +1177,14 @@ impl SetupUi {
         }
         self.pump(env);
         let info = Info { rows: self.rows(env), ..Default::default() };
-        for a in draw_overview(ui, self, &info) {
+        for a in setup_page::draw(ui, self, &info) {
             match a {
+                Act::Flip(i) => {
+                    if !self.flipped.remove(&i) {
+                        self.flipped.insert(i);
+                    }
+                }
+                Act::OpenVoice => self.want_voice = true,
                 Act::Open2(i) => self.open_step(row_step(i)),
                 Act::CheckRow(i) => self.check_row(env, i),
                 Act::CheckAll => {
@@ -1296,6 +1247,15 @@ impl SetupUi {
             } else if !busy {
                 self.resume = false;
             }
+        }
+        // a step that just passed its check folds up and the next one opens
+        if !self.reopened {
+            let done = self.marks(env).done(self.step);
+            if self.was_done == Some((self.step, false)) && done && self.step.index() < Step::Extras.index() {
+                self.step = Step::ALL[self.step.index() + 1];
+                ui.ctx().request_repaint();
+            }
+            self.was_done = Some((self.step, self.marks(env).done(self.step)));
         }
         let info = self.info(env);
         let acts = draw(ui, self, &info);
@@ -1392,10 +1352,33 @@ impl SetupUi {
                 Act::StopMic => self.stop_mic(env),
                 Act::CheckMemory => self.check_memory(env),
                 Act::CheckSearch => self.check_search(),
-                Act::Open2(_) | Act::CheckRow(_) | Act::CheckAll => {}
+                Act::OpenVoice | Act::Flip(_) | Act::Open2(_) | Act::CheckRow(_) | Act::CheckAll => {}
             }
         }
     }
+}
+
+/// The cheap looks only: files and a saved key. Nothing is started and nothing is sent.
+fn look_now(s: &Settings, mic: bool, nvidia: bool) -> [Option<bool>; 6] {
+    let key = s.vision_engine == "local" || s.resolve_api_key().is_some();
+    let speech = setup::speech_plan(s, &setup::tools_dir(s), nvidia).missing.is_empty();
+    [Some(key), Some(speech), Some(mic), Some(setup::vad_missing().is_empty()), Some(crate::everything::available()), None]
+}
+
+/// The six checked parts, then the voice (never "Working": nothing checks it).
+fn rows_of(record: &Record, present: [Option<bool>; 6], s: &Settings) -> Vec<Row> {
+    let mut v: Vec<Row> = record::ROWS
+        .iter()
+        .zip(present)
+        .map(|((id, name), here)| {
+            let e = record.get(id);
+            let later = s.setup_later.iter().any(|l| l == id);
+            Row { name, state: record::state(e, here, later, s.onboarded), checked: e.map(|e| e.at.clone()) }
+        })
+        .collect();
+    let voice = if !s.speak_replies || crate::tts::find(s).is_err() { State::NotSetUp } else { State::NotChecked };
+    v.push(Row { name: "Voice", state: voice, checked: None });
+    v
 }
 
 fn row_step(i: usize) -> Step {
@@ -1477,10 +1460,41 @@ impl BrianApp {
 fn draw_sample(ui: &mut egui::Ui, name: &str) {
     let (mut u, info) = sample(name);
     if name.starts_with("overview") {
-        draw_overview(ui, &u, &info);
+        setup_page::draw(ui, &u, &info);
     } else {
         draw(ui, &mut u, &info);
     }
+}
+
+/// Made-up first-run states for the new-look pictures.
+pub(super) fn newlook_first_run(ui: &mut egui::Ui, name: &str) {
+    let (mut u, mut info) = sample(match name {
+        "first-run-key" => "key-empty",
+        "first-run-speech" => "speech-downloading",
+        "first-run-later" => "mic-empty",
+        _ => "ready-later",
+    });
+    if name == "first-run-later" {
+        info.marks.passed[Step::Speech.index()] = false;
+        info.marks.later[Step::Speech.index()] = true;
+    }
+    if info.marks.passed[Step::Key.index()] {
+        u.key_check = Check::Passed("The key works.".into());
+    }
+    draw(ui, &mut u, &info);
+}
+
+/// The Setup page, all fine or with one problem, for the pictures.
+pub(super) fn newlook_setup(ui: &mut egui::Ui, problem: bool) {
+    let at = || Some("24 Dec 2026, 07:37".to_string());
+    let mut rows: Vec<Row> = record::ROWS.iter().map(|(_, name)| Row { name, state: State::Working, checked: at() }).collect();
+    rows.push(Row { name: "Voice", state: State::NotChecked, checked: None });
+    if problem {
+        rows[1].state = State::Attention(record::reason("runtime"));
+        rows[5].state = State::NotSetUp;
+        rows[5].checked = None;
+    }
+    setup_page::draw(ui, &SetupUi::default(), &Info { rows, ..Default::default() });
 }
 
 fn test_instance() -> bool {
@@ -1509,7 +1523,9 @@ pub(super) fn sample(name: &str) -> (SetupUi, Info) {
             };
             Row { name, state, checked: at.map(String::from) }
         });
-        return (SetupUi::default(), Info { rows: rows.collect(), ..Default::default() });
+        let mut rows: Vec<Row> = rows.collect();
+        rows.push(Row { name: "Voice", state: State::NotChecked, checked: None });
+        return (SetupUi::default(), Info { rows, ..Default::default() });
     }
     let step = match step_name {
         "speech" => Step::Speech,
@@ -1590,7 +1606,7 @@ fn blocked_message() -> String {
 
 /// Every setup state, light and dark, at the usual and the smallest window size: drawn without any window.
 pub(super) fn pictures(dir: &str) -> anyhow::Result<()> {
-    use crate::pages::{self, Page};
+    use crate::pages::Page;
     std::fs::create_dir_all(dir)?;
     let mut r = crate::preview::Renderer::new();
     for (theme, light) in [("light", true), ("dark", false)] {
@@ -1598,15 +1614,11 @@ pub(super) fn pictures(dir: &str) -> anyhow::Result<()> {
         view::apply_theme(&r.ctx);
         for (tag, w, h) in [("wide", 900.0f32, 760.0f32), ("small", 380.0, 480.0)] {
             for name in SAMPLES {
-                let collapsed = pages::collapsed_for(w, false);
-                let side = if collapsed { pages::SIDEBAR_W_COLLAPSED } else { pages::SIDEBAR_W };
+                let collapsed = crate::nav::collapsed_for(w, false);
+                let side = if collapsed { crate::style::SIDEBAR_W_COLLAPSED } else { crate::style::SIDEBAR_W };
                 let img = r.render(w, h, 1.0, |ui| {
-                    egui::Panel::left("sidebar").exact_size(side).resizable(false).frame(egui::Frame::new().fill(PANEL()).stroke(egui::Stroke::new(1.0, BORDER()))).show(ui, |ui| {
-                        pages::sidebar(ui, Page::Setup, collapsed, &("Gemini today: 0 / 500".to_string(), pages::Level::Normal), true);
-                    });
-                    egui::CentralPanel::default().frame(egui::Frame::new().fill(BG()).inner_margin(egui::Margin::same(MARGIN as i8))).show(ui, |ui| {
-                        draw_sample(ui, name);
-                    });
+                    side_panel(ui, side, Page::Setup, collapsed, &("Gemini today: 0 / 500".to_string(), crate::pages::Level::Normal));
+                    page_area().show(ui, |ui| draw_sample(ui, name));
                 });
                 img.save(format!("{dir}/{theme}-{tag}-{name}.png"))?;
             }

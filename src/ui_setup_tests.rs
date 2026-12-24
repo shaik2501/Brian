@@ -257,21 +257,20 @@ fn no_key_in_files(dir: &Path) {
 fn clicking_through_the_whole_setup() {
     let Some((dir, s)) = scenario("clicking_through_the_whole_setup") else { return };
     let mut sc = Screen::new(&dir, s);
-    assert!(!sc.enabled("Next") && !sc.enabled("Check key"));
+    assert!(!sc.enabled("Speech") && !sc.enabled("Check key"), "a later step cannot be opened");
     // a wrong key stays on the first step and nothing is saved
     REJECT.store(true, Ordering::SeqCst);
     sc.type_key(KEY);
     sc.click("Check key");
     sc.wait("Google does not accept this key");
-    assert!(!sc.enabled("Next") && sc.saved(&dir).is_none());
+    assert!(!sc.enabled("Speech") && sc.saved(&dir).is_none());
     REJECT.store(false, Ordering::SeqCst);
     sc.click("Check key");
     sc.wait("The key works.");
     assert_eq!(sc.saved(&dir).unwrap().api_key, KEY);
-    sc.click("Next");
     // speech: install, progress, cancel, install again
     sc.wait("Install will download:");
-    assert!(!sc.enabled("Next"));
+    assert!(!sc.enabled("Microphone"));
     SLOW.store(true, Ordering::SeqCst);
     sc.click("Install");
     sc.wait("Speech model (small English): ");
@@ -279,28 +278,25 @@ fn clicking_through_the_whole_setup() {
     std::thread::sleep(Duration::from_millis(600));
     sc.click("Cancel");
     sc.wait("Cancelled.");
-    assert!(!sc.enabled("Next"));
+    assert!(!sc.enabled("Microphone"));
     SLOW.store(false, Ordering::SeqCst);
     sc.click("Try again");
     sc.wait("Speech recognition works.");
     assert!(RESUMED.load(Ordering::SeqCst) >= 1, "the second Install went on where the first stopped");
-    sc.click("Next");
     // microphone
     sc.wait("Test your microphone");
-    assert!(!sc.enabled("Next"));
+    assert!(!sc.enabled("Hands-free"));
     sc.click("Test");
     sc.click("Stop");
     sc.wait("I heard: \"hello there\"");
-    sc.click("Next");
     // hands-free
     sc.wait("Silero voice detector");
-    assert!(!sc.enabled("Next"));
+    assert!(!sc.enabled("Extras"));
     sc.click("Install");
     sc.wait("Hands-free listening works.");
-    sc.click("Next");
     // extras are skipped
     sc.wait("These are optional.");
-    sc.click("Next");
+    sc.click("Continue");
     assert!(!setup::ready(&sc.saved(&dir).unwrap()), "no command before the last button");
     sc.click("Start using Brian");
     let end = sc.saved(&dir).unwrap();
@@ -321,14 +317,14 @@ fn quitting_in_the_middle_and_opening_again_carries_on() {
     first.type_key(KEY);
     first.click("Check key");
     first.wait("The key works.");
-    first.click("Next");
+    first.wait("Install will download:");
     first.click("Install");
     first.wait("Speech recognition works.");
     let saved = first.saved(&dir).unwrap();
     drop(first);
     let mut again = Screen::new(&dir, saved);
     again.wait("Test your microphone");
-    assert!(!again.enabled("Next"));
+    assert!(!again.enabled("Hands-free"));
     again.click("Speech");
     again.wait("Worked when checked");
 }
@@ -341,12 +337,11 @@ fn every_step_that_can_wait_has_do_this_later() {
     sc.type_key(KEY);
     sc.click("Check key");
     sc.wait("The key works.");
-    sc.click("Next");
     for heading in ["Install speech recognition", "Test your microphone", "Hands-free listening"] {
         sc.wait(heading);
         sc.click("Do this later");
     }
-    sc.click("Next");
+    sc.click("Continue");
     sc.wait("Speech: Not set up");
     sc.click("Start using Brian");
     let end = sc.saved(&dir).unwrap();
