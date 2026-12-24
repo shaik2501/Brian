@@ -50,8 +50,82 @@ impl Sim {
     }
 }
 
-pub fn run(dir: &str) -> anyhow::Result<()> {
+/// `sheet.png` (the looks of hands-free listening, light and dark) and `strip.png` (3 s of quiet listening).
+pub fn standby_sheets(dir: &str) -> anyhow::Result<()> {
     std::fs::create_dir_all(dir)?;
+    let font = crate::overlay::load_font();
+    let u = 1.5f32;
+    let cell = (crate::bubble::WIN * u).ceil() as u32;
+    let lab = 26u32;
+    let settled = |level: f32, secs: f32, reduce: bool| {
+        let mut l = Liquid::new();
+        let mut t = 0.0;
+        while t < secs {
+            l.step(0.004, true, level, reduce);
+            t += 0.004;
+        }
+        l
+    };
+    let mut half = settled(0.0, 1.0, false);
+    half.m = 0.5;
+    let mut working = settled(0.0, 2.6, false);
+    working.turn = 1.4;
+    let looks: Vec<(&str, Option<Liquid>, Look, bool)> = vec![
+        ("quiet listening", Some(settled(0.0, 1.3, false)), Look::default(), false),
+        ("speaking softly", Some(settled(0.25, 1.5, false)), Look { orb: 1.025, ..Default::default() }, false),
+        ("speaking loudly", Some(settled(0.95, 1.8, false)), Look { orb: 1.095, ..Default::default() }, false),
+        ("working, listening", Some(working), Look { look: (2.8, 1.0), ..Default::default() }, false),
+        ("melt halfway", Some(half), Look::default(), false),
+        ("reduced motion", Some(settled(0.0, 1.0, true)), Look::default(), true),
+        ("idle star", None, Look::default(), false),
+    ];
+    let mut cellpm = Pixmap::new(cell, cell).unwrap();
+    let mut tmp = Pixmap::new(cell, cell).unwrap();
+    let mut put = |out: &mut Pixmap, liq: Option<&Liquid>, lk: &Look, reduce: bool, dark: bool, x: u32, y: u32, name: &str| {
+        cellpm.fill(bg(dark));
+        let shape = liq.map(|l| l.shape(0.0, reduce));
+        render_with(&mut tmp, lk, u, shape.as_ref());
+        cellpm.draw_pixmap(0, 0, tmp.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        out.draw_pixmap(x as i32, y as i32, cellpm.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        if let Some(f) = &font {
+            crate::bubble::draw_text(out, f, name, x as f32 + 8.0, (y + cell) as f32 + 4.0, 16.0);
+        }
+    };
+    let grey = Color::from_rgba8(0x3D, 0x3D, 0x3D, 255);
+    let mut sheet = Pixmap::new(cell * looks.len() as u32, (cell + lab) * 2).unwrap();
+    sheet.fill(grey);
+    for (row, dark) in [false, true].into_iter().enumerate() {
+        for (i, (name, liq, lk, reduce)) in looks.iter().enumerate() {
+            put(&mut sheet, liq.as_ref(), lk, *reduce, dark, i as u32 * cell, row as u32 * (cell + lab), name);
+        }
+    }
+    sheet.save_png(format!("{dir}/sheet.png")).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let mut strip = Pixmap::new(cell * 6, (cell + lab) * 2).unwrap();
+    strip.fill(grey);
+    let mut liq = settled(0.0, 1.0, false);
+    for i in 0..12u32 {
+        put(&mut strip, Some(&liq), &Look::default(), false, i >= 6, (i % 6) * cell, (i / 6) * (cell + lab), &format!("quiet {:.2} s", i as f32 * 0.25));
+        for _ in 0..5 {
+            liq.step(0.05, true, 0.0, false);
+        }
+    }
+    strip.save_png(format!("{dir}/strip.png")).map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    /// `BUBBLE_SHEET_DIR=<dir> cargo test -- --ignored standby_sheets_to_a_folder`
+    #[test]
+    #[ignore]
+    fn standby_sheets_to_a_folder() {
+        let dir = std::env::var("BUBBLE_SHEET_DIR").expect("BUBBLE_SHEET_DIR");
+        super::standby_sheets(&dir).unwrap();
+    }
+}
+
+pub fn run(dir: &str) -> anyhow::Result<()> {
+    standby_sheets(dir)?;
     let font = crate::overlay::load_font();
     let label = |out: &mut Pixmap, s: &str, x: f32, y: f32| {
         if let Some(f) = &font {
