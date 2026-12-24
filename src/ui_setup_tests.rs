@@ -445,7 +445,7 @@ fn first_run_has_every_step_in_order_and_no_other_way_out() {
         assert!(!fresh.can_open(*step), "{step:?} cannot be opened before the key");
     }
     assert_eq!(first_run::ring_text(Step::Speech), "2 of 5");
-    for p in [Page::Activity, Page::Setup, Page::Settings, Page::Usage, Page::Remote] {
+    for p in [Page::Activity, Page::Setup, Page::Settings, Page::Usage] {
         assert!(super::super::page_while(true, p) == Page::Home, "no other page during the first run");
         assert!(super::super::page_while(false, p) == p, "a finished setup never sees the first run in the way");
     }

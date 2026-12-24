@@ -220,6 +220,7 @@ impl Emitter {
 
 impl AgentHandle {
     pub fn spawn(settings: Arc<RwLock<Settings>>, ctx_repaint: Box<dyn Fn() + Send + Sync>) -> AgentHandle {
+        crate::keys::install(settings.clone());
         let (cmd_tx, cmd_rx) = mpsc::channel::<Command>();
         let (ev_tx, ev_rx) = mpsc::channel::<AgentEvent>();
         let shared = Arc::new(Shared {
@@ -957,6 +958,7 @@ async fn try_model(mdl: &dyn Model, key: &str, s: &Settings, sh: &Shared, em: &E
     };
     let think = !sh.no_thinking.load(Ordering::SeqCst);
     let r = mdl.generate(key, model, &build_body(s, contents, think, level), s.request_timeout_s, &retry_log).await;
+    say_key_switch(em);
     if let Err(e) = &r {
         let bad_think = think
             && s.thinking != "off"
@@ -971,6 +973,14 @@ async fn try_model(mdl: &dyn Model, key: &str, s: &Settings, sh: &Shared, em: &E
         }
     }
     r
+}
+
+/// A backup key took over during the last request: say so (once).
+fn say_key_switch(em: &Emitter) {
+    if let Some(n) = crate::keys::take_notice() {
+        em.log(n.clone());
+        em.send(AgentEvent::Notice(n));
+    }
 }
 
 async fn call_model(mdl: &dyn Model, key: &str, s: &Settings, sh: &Shared, em: &Emitter, contents: &[Value], level: &str) -> anyhow::Result<Value> {
@@ -5505,7 +5515,9 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
             if let Some(model) = pick_stream_model(s, sh) {
                 let body = build_body(s, &contents, !sh.no_thinking.load(Ordering::SeqCst), &level);
                 let mut failure: Option<anyhow::Error> = None;
-                match gemini::open_reply(&key, &model, &body, s.request_timeout_s).await {
+                let opened = gemini::open_reply(&key, &model, &body, s.request_timeout_s).await;
+                say_key_switch(em);
+                match opened {
                     Err(e) => failure = Some(e),
                     Ok(mut st) => loop {
                         let ev = match st.event().await {

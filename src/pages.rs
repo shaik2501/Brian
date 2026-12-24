@@ -8,18 +8,23 @@ pub enum Page {
     Home,
     Activity,
     Usage,
+    #[cfg(feature = "remote")]
     Remote,
     Setup,
     Settings,
 }
 
 impl Page {
+    #[cfg(feature = "remote")]
     pub const TOP: [Page; 4] = [Page::Home, Page::Activity, Page::Usage, Page::Remote];
+    #[cfg(not(feature = "remote"))]
+    pub const TOP: [Page; 3] = [Page::Home, Page::Activity, Page::Usage];
     pub fn label(&self) -> &'static str {
         match self {
             Page::Home => "Home",
             Page::Activity => "Activity",
             Page::Usage => "Usage",
+            #[cfg(feature = "remote")]
             Page::Remote => "Remote control",
             Page::Setup => "Setup",
             Page::Settings => "Settings",
@@ -30,6 +35,7 @@ impl Page {
             Page::Home => SideIcon::Home,
             Page::Activity => SideIcon::List,
             Page::Usage => SideIcon::Chart,
+            #[cfg(feature = "remote")]
             Page::Remote => SideIcon::Phone,
             Page::Setup => SideIcon::Steps,
             Page::Settings => SideIcon::Base(Icon::Gear),
@@ -289,7 +295,7 @@ mod tests {
     #[test]
     fn every_open_settings_path_lands_on_the_settings_page() {
         assert_eq!(page_for_open_settings(), Page::Settings);
-        assert_eq!(Page::TOP.iter().chain([Page::Setup, Page::Settings].iter()).count(), 6);
+        assert_eq!(Page::TOP.iter().chain([Page::Setup, Page::Settings].iter()).count(), if cfg!(feature = "remote") { 6 } else { 5 });
         assert_eq!(Page::Settings.label(), "Settings");
     }
 }
@@ -316,6 +322,7 @@ mod more_tests {
 
 // ---------------------------------------------------------------- Remote control
 
+#[cfg(feature = "remote")]
 #[derive(Clone, Default)]
 pub struct RemoteView {
     pub running: bool,
@@ -331,6 +338,7 @@ pub struct RemoteView {
     pub remote_job: Option<String>,
 }
 
+#[cfg(feature = "remote")]
 pub enum RemoteAct {
     Toggle(bool),
     NewCode,
@@ -340,6 +348,7 @@ pub enum RemoteAct {
     TurnOff,
 }
 
+#[cfg(feature = "remote")]
 fn qr(ui: &mut Ui, text: &str) {
     let Ok(code) = qrcode::QrCode::new(text.as_bytes()) else {
         label_muted(ui, "Could not draw the code.");
@@ -363,6 +372,7 @@ fn qr(ui: &mut Ui, text: &str) {
     }
 }
 
+#[cfg(feature = "remote")]
 pub fn remote_page(ui: &mut Ui, v: &RemoteView) -> Option<RemoteAct> {
     let mut act = None;
     heading(ui, "Remote control", "Send Brian a command from your phone, on your home Wi-Fi only. Off unless you turn it on.");

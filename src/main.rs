@@ -15,6 +15,10 @@ mod routines;
 mod uicache;
 mod memguard;
 mod memmon;
+#[cfg(feature = "remote")]
+mod remote;
+#[cfg(not(feature = "remote"))]
+#[path = "remote_off.rs"]
 mod remote;
 mod cdp;
 mod ocr;
@@ -26,6 +30,8 @@ mod mcp;
 mod pages;
 mod usage;
 mod history;
+mod export;
+mod keys;
 mod rules;
 mod memory;
 mod apps;

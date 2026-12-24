@@ -212,7 +212,7 @@ static TOUR_SHOT: std::sync::Mutex<Option<std::sync::Arc<egui::ColorImage>>> = s
 pub fn tour_stops() -> Vec<(String, crate::pages::Page, view::Section, bool)> {
     use crate::pages::Page;
     let mut v = vec![("first-run".to_string(), Page::Home, view::Section::General, true), ("home".to_string(), Page::Home, view::Section::General, false)];
-    for p in [Page::Activity, Page::Usage, Page::Remote] {
+    for p in [Page::Activity, Page::Usage, #[cfg(feature = "remote")] Page::Remote] {
         v.push((p.label().to_lowercase().replace(' ', "-"), p, view::Section::General, false));
     }
     for s in view::Section::ALL {
@@ -1459,7 +1459,9 @@ impl BrianApp {
                     self.setup.open_page();
                 }
             }
-            Page::Home | Page::Remote => {}
+            Page::Home => {}
+            #[cfg(feature = "remote")]
+            Page::Remote => {}
         }
         self.page = p;
     }
@@ -1472,6 +1474,7 @@ impl BrianApp {
 
     /// At 80 % of the daily limit: one notice and one short spoken line, once a day.
     /// The Remote control page and the phone link: what the page shows, what the phone asked for.
+    #[cfg(feature = "remote")]
     fn remote_view(&self) -> crate::pages::RemoteView {
         let now = Instant::now();
         crate::remote::with(|s| {
@@ -1499,6 +1502,7 @@ impl BrianApp {
         })
     }
 
+    #[cfg(feature = "remote")]
     fn remote_screen(&mut self, ui: &mut egui::Ui) {
         let v = self.remote_view();
         if v.code.is_some() || v.running {
@@ -1527,6 +1531,7 @@ impl BrianApp {
     }
 
     /// Every frame: publish what the phone may see, then act on what the phone asked (the same paths as the keyboard).
+    #[cfg(feature = "remote")]
     fn remote_tick(&mut self) {
         if !crate::remote::running() {
             return;
@@ -2110,7 +2115,7 @@ impl BrianApp {
                         new.push_to_talk = live.push_to_talk.clone();
                         new.bubble_pos = live.bubble_pos;
                         new.onboarded = live.onboarded;
-                        new.api_key = live.api_key.clone();
+                        crate::keys::keep_live(&mut new, &live);
                         new.tools_dir = live.tools_dir.clone();
                         new.setup_later = live.setup_later.clone();
                         new.setup_mic_ok = live.setup_mic_ok;
@@ -2324,6 +2329,7 @@ impl BrianApp {
         crate::mcp::disconnect_all();
         crate::everything::stop();
         crate::usage::flush();
+        #[cfg(feature = "remote")]
         crate::remote::stop();
         if self.busy {
             // stop the task first so no action is left half done: the agent checks between actions
@@ -2468,6 +2474,7 @@ impl eframe::App for BrianApp {
         }
         self.tick_meter();
         self.usage_alert_tick();
+        #[cfg(feature = "remote")]
         self.remote_tick();
         self.vad_tick();
 
@@ -2516,6 +2523,7 @@ impl eframe::App for BrianApp {
             Page::Settings => self.settings_screen(ui, ctx),
             Page::Activity => self.activity_screen(ui),
             Page::Usage => self.usage_screen(ui),
+            #[cfg(feature = "remote")]
             Page::Remote => self.remote_screen(ui),
             Page::Setup => {
                 self.onboarding_screen(ui);
