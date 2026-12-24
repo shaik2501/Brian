@@ -107,7 +107,6 @@ fn elements(hwnd: isize) -> Vec<(i32, String, IUIAutomationElement)> {
     }
 }
 
-const BUTTON: i32 = 50000;
 const EDIT: i32 = 50004;
 const SLIDER: i32 = 50015;
 
@@ -233,7 +232,7 @@ impl Board for PaintBoard<'_> {
         if !self.paint {
             return Err("unknown app".into());
         }
-        let slider = elements(self.hwnd).into_iter().filter(|x| x.0 == SLIDER && !x.1.to_lowercase().contains("zoom")).max_by_key(|x| x.1.to_lowercase().contains("size")).ok_or("there is no size slider")?.2;
+        let slider = elements(self.hwnd).into_iter().filter(|x| x.0 == SLIDER && !["zoom", "opacity"].iter().any(|w| x.1.to_lowercase().contains(w))).max_by_key(|x| x.1.to_lowercase().contains("size")).ok_or("there is no size slider")?.2;
         unsafe {
             let p = slider.GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId).map_err(|_| "the size slider cannot be set")?;
             let (lo, hi) = (p.CurrentMinimum().unwrap_or(1.0), p.CurrentMaximum().unwrap_or(50.0));
@@ -318,14 +317,26 @@ fn visible_rect(hwnd: isize) -> (i32, i32, i32, i32) {
 
 const USED: &str = "not drawn: the canvas is not empty (or not fully visible), and Brian never draws over a drawing. Ask the user (ask_user) to open a new empty canvas or Paint window; never discard an unsaved drawing";
 
-/// The empty canvas in a picture of the Paint window. `hint`: what UI Automation calls the canvas.
-fn canvas_in(shot: &RgbImage, hint: Option<Rect>) -> Result<Rect, String> {
-    let all = Rect { x: 0, y: shot.height() as i32 / 10, w: shot.width() as i32, h: shot.height() as i32 * 9 / 10 };
-    let white = hint.and_then(|h| draw::largest_white(shot, h)).filter(|r| draw::surround_is_even(shot, *r)).or_else(|| draw::largest_white(shot, all)).ok_or(USED)?;
-    if !draw::surround_is_even(shot, white) {
+/// The part of the canvas to draw on, in a picture of the Paint window: the largest pure white rectangle that is
+/// right of the floating size and opacity sliders and clear of the toolbar, scroll bars and status bar. The canvas
+/// may be larger than the view. Strokes stay inside this rectangle, so nothing that is drawn is ever painted over.
+/// `scale`: the window's display scale.
+fn canvas_in(shot: &RgbImage, scale: f32) -> Result<Rect, String> {
+    let s = |v: f32| (v * scale).round() as i32;
+    let (w, h) = (shot.width() as i32, shot.height() as i32);
+    let within = Rect { x: s(70.0), y: h / 10, w: w - s(70.0) - s(24.0), h: h - h / 10 - s(44.0) };
+    let white = draw::largest_white(shot, within).ok_or(USED)?;
+    // an empty canvas leaves most of the window white; a drawing or an opened picture does not
+    if white.w * 10 < w * 3 || white.h * 10 < h * 4 {
         return Err(USED.into());
     }
-    Ok(Rect { x: white.x + 2, y: white.y + 2, w: white.w - 4, h: white.h - 4 })
+    Ok(Rect { x: white.x + 6, y: white.y + 6, w: white.w - 12, h: white.h - 12 })
+}
+
+/// A new Paint window nothing was done in yet: not a saved or opened picture, and nothing to undo.
+fn untouched(hwnd: isize) -> bool {
+    let title = apps::title_of(HWND(hwnd as *mut _)).to_lowercase();
+    title.starts_with("untitled") && button(hwnd, &|n| n == "undo" || n.starts_with("undo (")).is_none()
 }
 
 /// The empty drawing area (screen pixels) of the window.
@@ -333,15 +344,11 @@ fn find_canvas(hwnd: isize, paint: bool, area: Option<(i32, i32, i32, i32)>) -> 
     let v = visible_rect(hwnd);
     let shot = image::DynamicImage::ImageRgba8(screen::region(v).map_err(|e| e.to_string())?).to_rgb8();
     if paint {
-        let hint = elements(hwnd).iter().find_map(|(_, name, e)| unsafe {
-            let id = e.CurrentAutomationId().map(|b| String::from_utf16_lossy(&b)).unwrap_or_default();
-            if !(name.to_lowercase().contains("canvas") || id.eq_ignore_ascii_case("image")) {
-                return None;
-            }
-            let r = e.CurrentBoundingRectangle().ok()?;
-            Some(Rect { x: r.left - v.0, y: r.top - v.1, w: r.right - r.left, h: r.bottom - r.top }).filter(|r| r.w > 150 && r.h > 150)
-        });
-        let c = canvas_in(&shot, hint)?;
+        if !untouched(hwnd) {
+            return Err(USED.into());
+        }
+        let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(HWND(hwnd as *mut _)) };
+        let c = canvas_in(&shot, (dpi.max(96) as f32) / 96.0)?;
         return Ok(Rect { x: c.x + v.0, y: c.y + v.1, ..c });
     }
     let a = area.ok_or("not drawn: give the empty drawing area of this app as x1, y1, x2, y2")?;

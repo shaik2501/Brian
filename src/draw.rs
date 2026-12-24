@@ -824,34 +824,6 @@ pub fn painted_share(img: &RgbImage, r: Rect) -> (f32, Colour) {
     (other as f32 / pts.len() as f32, main)
 }
 
-/// Is the white rectangle `r` the whole canvas? A canvas lies on one even, not white, surround. A white patch
-/// inside a drawing is bordered by the drawing itself.
-pub fn surround_is_even(img: &RgbImage, r: Rect) -> bool {
-    let out = 7;
-    let sides: [Vec<(i32, i32)>; 4] = [
-        (r.x..r.x + r.w).step_by(3).map(|x| (x, r.y - out)).collect(),
-        (r.x..r.x + r.w).step_by(3).map(|x| (x, r.y + r.h + out)).collect(),
-        (r.y..r.y + r.h).step_by(3).map(|y| (r.x - out, y)).collect(),
-        (r.y..r.y + r.h).step_by(3).map(|y| (r.x + r.w + out, y)).collect(),
-    ];
-    let mut mids: Vec<Colour> = Vec::new();
-    for side in &sides {
-        let px: Vec<Colour> = side.iter().filter(|p| p.0 >= 0 && p.1 >= 0 && p.0 < img.width() as i32 && p.1 < img.height() as i32).map(|p| img.get_pixel(p.0 as u32, p.1 as u32).0).collect();
-        // a side at the very edge of the window: nothing to see there
-        if px.is_empty() {
-            continue;
-        }
-        let mut reds: Vec<Colour> = px.clone();
-        reds.sort_by_key(|c| luma(*c) as u32);
-        let mid = reds[reds.len() / 2];
-        if is_white(mid) || px.iter().filter(|p| close(p, &mid, 8)).count() * 100 < px.len() * 85 {
-            return false;
-        }
-        mids.push(mid);
-    }
-    mids.len() >= 3 && mids.iter().all(|m| close(m, &mids[0], 28))
-}
-
 #[cfg(test)]
 #[path = "draw_tests.rs"]
 pub(crate) mod tests;

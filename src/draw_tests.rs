@@ -222,12 +222,7 @@ fn the_canvas_is_found_by_its_white_and_a_used_one_is_told_apart() {
     let all = Rect { x: 0, y: 0, w: 900, h: 700 };
     let r = largest_white(&window, all).unwrap();
     assert!((r.x - 120).abs() <= 2 && (r.y - 150).abs() <= 2 && (r.w - 660).abs() <= 3 && (r.h - 450).abs() <= 3, "{r:?}");
-    assert!(surround_is_even(&window, r));
     assert_eq!(painted_share(&window, r).0, 0.0);
-    // something is drawn: the largest white patch is bordered by the drawing
     paint_line(&mut window, &[(400, 151), (400, 598)], 14, [200, 0, 0]);
-    paint_line(&mut window, &[(122, 300), (400, 420)], 14, [0, 90, 0]);
-    let patch = largest_white(&window, all).unwrap();
-    assert!(!surround_is_even(&window, patch), "{patch:?}");
     assert!(painted_share(&window, r).0 > 0.01);
 }

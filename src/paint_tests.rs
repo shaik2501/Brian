@@ -45,17 +45,27 @@ fn the_button_is_released_on_stop_interruption_error_and_panic() {
 }
 
 #[test]
-fn the_canvas_of_a_window_picture_is_found_and_a_drawing_is_refused() {
-    let mut w = RgbImage::from_pixel(1000, 800, image::Rgb([232, 234, 240]));
-    for y in 200..700 {
-        for x in 150..850 {
-            w.put_pixel(x, y, image::Rgb([255, 255, 255]));
+fn only_the_free_visible_part_of_a_large_canvas_is_used() {
+    // dark theme, 1920 x 1032, the canvas larger than the view, sliders floating over its left edge
+    let dark = image::Rgb([32, 32, 32]);
+    let mut w = RgbImage::from_pixel(1920, 1032, dark);
+    let fill = |w: &mut RgbImage, x0: u32, x1: u32, y0: u32, y1: u32, c: image::Rgb<u8>| {
+        for y in y0..y1 {
+            for x in x0..x1 {
+                w.put_pixel(x, y, c);
+            }
         }
+    };
+    fill(&mut w, 0, 1905, 175, 966, image::Rgb([255, 255, 255]));
+    fill(&mut w, 12, 52, 244, 604, dark);
+    fill(&mut w, 12, 52, 612, 966, dark);
+    let c = canvas_in(&w, 1.0).unwrap();
+    assert!(c.x >= 70 && c.x < 90 && c.y >= 175 && c.y < 190 && c.x + c.w < 1900 && c.x + c.w > 1870 && c.y + c.h < 966 && c.y + c.h > 940, "{c:?}");
+    // an opened picture or a full drawing leaves no large white part
+    for i in 0..6 {
+        draw::paint_line(&mut w, &[(100, 220 + i * 140), (1880, 260 + i * 140)], 30, [20, 20, 200]);
     }
-    let c = canvas_in(&w, None).unwrap();
-    assert!((c.x - 152).abs() <= 2 && (c.y - 202).abs() <= 2 && c.w > 690 && c.w <= 696 && c.h > 490 && c.h <= 496, "{c:?}");
-    draw::paint_line(&mut w, &[(200, 250), (800, 650)], 8, [20, 20, 200]);
-    assert!(canvas_in(&w, None).is_err());
+    assert!(canvas_in(&w, 1.0).is_err());
 }
 
 #[test]

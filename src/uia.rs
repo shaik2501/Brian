@@ -361,6 +361,8 @@ pub fn dialog_order(flags: &[bool]) -> Vec<usize> {
 
 #[cfg(test)]
 mod dialog_tests {
+    use super::document_editor;
+
     #[test]
     fn notepads_text_area_is_a_field_and_a_web_page_is_not() {
         assert!(document_editor(50030, "RichEditD2DPT"));
