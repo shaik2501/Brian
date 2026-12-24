@@ -584,7 +584,7 @@ fn build_prompt(hint: &[String], names: &[String]) -> String {
 /// What was transcribed lately (memory only), to know that a command was spoken.
 static HEARD: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-fn note_heard(text: &str) {
+pub fn note_heard(text: &str) {
     let w = crate::soundlike::words(text).join(" ");
     if !w.is_empty() {
         let mut h = HEARD.lock().unwrap();

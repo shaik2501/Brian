@@ -120,6 +120,28 @@ pub struct Rules {
     /// those of `text` the user switched off (all are on in a file from before)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub text_off: Vec<String>,
+    /// "Always do" lines: what the user told Brian to do every time, in their words
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub always: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub always_off: Vec<String>,
+    /// the Chrome profile to use whenever a job names none (kept in code)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chrome: Option<ChromeProfile>,
+}
+
+/// A Chrome profile by its folder, with the name it had when it was chosen.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ChromeProfile {
+    pub dir: String,
+    pub name: String,
+}
+
+/// A line that code keeps, not the model: the screen to work on, said without a condition. Returns those words.
+pub fn kept_screen(line: &str) -> Option<&str> {
+    let w = format!(" {} ", crate::soundlike::words(line).join(" "));
+    let conditional = [" when ", " whenever ", " if ", " every time you open ", " for "].iter().any(|p| w.contains(p));
+    (!conditional && crate::screenlock::named(line).is_some()).then_some(line)
 }
 
 /// Only the Settings page can make this: removing, switching off or editing a rule needs it.
@@ -391,6 +413,54 @@ impl Rules {
             if !self.text.contains(&t) {
                 self.text_off.retain(|x| *x != t);
             }
+        }
+    }
+
+    // ---- "Always do". The user may change these by voice; they never allow anything.
+
+    pub fn always_enabled(&self, i: usize) -> bool {
+        self.always.get(i).is_some_and(|t| !self.always_off.contains(t))
+    }
+    pub fn always_on(&self) -> Vec<&str> {
+        self.always.iter().filter(|t| !self.always_off.contains(t)).map(String::as_str).collect()
+    }
+    /// The screen an "Always do" line names, for a command that names none.
+    pub fn screen_words(&self) -> Option<&str> {
+        self.always_on().into_iter().find_map(kept_screen)
+    }
+    /// The lines this one would replace.
+    pub fn replaced_by(&self, line: &str) -> Vec<String> {
+        self.always.iter().filter(|o| crate::standing::contradicts(line, o)).cloned().collect()
+    }
+    pub fn add_always(&mut self, line: &str) {
+        let t: String = line.chars().filter(|c| !c.is_control()).take(300).collect::<String>().trim().to_string();
+        if t.is_empty() {
+            return;
+        }
+        let gone = self.replaced_by(&t);
+        self.always.retain(|x| !gone.contains(x) && *x != t);
+        self.always_off.retain(|x| !gone.contains(x) && *x != t);
+        self.always.push(t);
+    }
+    pub fn remove_always(&mut self, i: usize) {
+        if i < self.always.len() {
+            let t = self.always.remove(i);
+            self.always_off.retain(|x| *x != t);
+        }
+    }
+    pub fn set_always(&mut self, _ui: RuleUi, i: usize, on: bool) {
+        let Some(t) = self.always.get(i).cloned() else { return };
+        self.always_off.retain(|x| *x != t);
+        if !on {
+            self.always_off.push(t);
+        }
+    }
+    pub fn edit_always(&mut self, _ui: RuleUi, i: usize, new: &str) {
+        let new: String = new.chars().filter(|c| !c.is_control()).take(300).collect::<String>().trim().to_string();
+        let Some(old) = self.always.get(i).cloned() else { return };
+        if !new.is_empty() {
+            self.always_off.iter_mut().filter(|x| **x == old).for_each(|x| *x = new.clone());
+            self.always[i] = new;
         }
     }
 

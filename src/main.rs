@@ -85,6 +85,7 @@ mod overlay;
 mod safety;
 mod hearing;
 mod soundlike;
+mod standing;
 mod screen;
 mod settings;
 mod setup;

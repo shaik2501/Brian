@@ -1701,6 +1701,11 @@ fn open_profile(tgt: &mut TargetCtx, sh: &Shared, em: &Emitter, dir: &str, url: 
         return Some(msg.strip_prefix(NO_ANSWER).unwrap_or(&msg).to_string());
     }
     crate::ownwin::job().remember(&mut crate::ownwin::Screen, tgt.hwnd, pre_ids);
+    if tgt.hwnd != 0 {
+        let mut own = PROFILE_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+        own.retain(|w| w.0 != tgt.hwnd);
+        own.push((tgt.hwnd, dir.to_string()));
+    }
     (tgt.hwnd == 0).then(|| "I couldn't open a Chrome window for that profile.".into())
 }
 
@@ -1838,11 +1843,33 @@ fn decide_target(s: &Settings, sh: &Shared, em: &Emitter, cmd: &str, screen_word
     if profile.is_some() {
         scene = target::without_chrome(&scene);
     }
+    // none named: the profile the user told Brian to always use
+    let standing = crate::rules::current();
+    let mut profile = profile;
+    if profile.is_none() && !crate::remote::job_active() {
+        if let Some(saved) = default_profile(profile.as_deref(), cmd, standing.chrome.clone()) {
+            match saved_profile(sh, em, &saved, &mut SavedRules, &crate::profiles::installed()) {
+                Some(dir) => {
+                    em.send(AgentEvent::Notice(format!("Using Chrome as {}, as you always want.", saved.name)));
+                    match own_window_of(&dir) {
+                        // a window Brian opened for this profile: used again, other Chrome windows are left alone
+                        Some(id) => scene.wins.retain(|w| w.app() != "chrome" || w.id == id),
+                        None => {
+                            scene = target::without_chrome(&scene);
+                            profile = Some(dir);
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+    }
     crate::profiles::set_job(profile);
     let prev = Some(sh.last_target.load(Ordering::SeqCst)).filter(|p| *p != 0 && winlist::exists(*p));
     let mut inp = PlanIn { cmd: cmd.to_string(), prev, forced: std::env::var("BRIAN_TARGET_WINDOW").ok().or_else(|| sh.late_forced.lock().unwrap().take()), other_screen: true, any_screen: s.where_brian_works != "other", cover_ok: false, lookup: Some(apps::app_known) };
     // a screen named in the command holds for the whole job (words Brian added after a question do not count)
-    let lock = crate::screenlock::named(screen_words.split("\n\n(").next().unwrap_or("")).and_then(|n| crate::screenlock::resolve(n, &scene.mons, scene.monitor_at(scene.cursor)));
+    // a screen the command names wins; else the one an "Always do" line names
+    let lock = crate::screenlock::named(screen_words.split("\n\n(").next().unwrap_or("")).or_else(|| standing.screen_words().and_then(crate::screenlock::named)).and_then(|n| crate::screenlock::resolve(n, &scene.mons, scene.monitor_at(scene.cursor)));
     crate::screenlock::set(lock.map(|l| (l.index, scene.mons[l.index], l.name)));
     if let Some(l) = lock {
         crate::runlog::line(&format!("staying on the {} (monitor {})", l.name, l.index + 1));
@@ -2069,6 +2096,202 @@ fn heard_hints(sh: &Shared, said: &str, choices: &[String], elems: &[uia::Elem],
         add_guess(sh, &heard, &real);
     }
     text
+}
+
+/// The windows Brian opened for a Chrome profile (window, profile folder): a window's profile never changes.
+static PROFILE_WINDOWS: Mutex<Vec<(isize, String)>> = Mutex::new(Vec::new());
+
+fn own_window_of(dir: &str) -> Option<isize> {
+    let own = PROFILE_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+    own.iter().rev().find(|w| w.1 == dir && winlist::exists(w.0) && apps::exe_of(windows::Win32::Foundation::HWND(w.0 as *mut _)).eq_ignore_ascii_case("chrome.exe")).map(|w| w.0)
+}
+
+/// The profile the user said to always use, for a job that needs Chrome. One the command names wins for that job.
+fn default_profile(named: Option<&str>, command: &str, saved: Option<crate::rules::ChromeProfile>) -> Option<crate::rules::ChromeProfile> {
+    saved.filter(|_| named.is_none() && crate::standing::wants_chrome(command))
+}
+
+/// The saved profile, when this action would need a Chrome window that isn't there yet.
+fn chrome_needed(action: &Action, tgt: &TargetCtx, command: &str) -> Option<crate::rules::ChromeProfile> {
+    if crate::profiles::job().is_some() || crate::standing::stays_here(command) || crate::remote::job_active() {
+        return None;
+    }
+    let working = tgt.hwnd != 0 && apps::exe_of(windows::Win32::Foundation::HWND(tgt.hwnd as *mut _)).eq_ignore_ascii_case("chrome.exe");
+    let needs = match action {
+        Action::LaunchApp { name } => name.trim().to_lowercase().trim_end_matches(".exe").ends_with("chrome"),
+        Action::OpenUrl { .. } => !working,
+        _ => false,
+    };
+    needs.then(|| crate::rules::current().chrome).flatten()
+}
+
+/// Where the "Always do" store is: the saved rules, or a test's own file.
+trait Keep {
+    fn rules(&self) -> crate::rules::Rules;
+    fn change(&mut self, f: &mut dyn FnMut(&mut crate::rules::Rules));
+    fn profiles(&self) -> Vec<crate::profiles::Profile> {
+        crate::profiles::installed()
+    }
+}
+
+struct SavedRules;
+
+impl Keep for SavedRules {
+    fn rules(&self) -> crate::rules::Rules {
+        crate::rules::current()
+    }
+    fn change(&mut self, f: &mut dyn FnMut(&mut crate::rules::Rules)) {
+        crate::rules::update(f);
+    }
+}
+
+/// The saved profile's folder. A folder that is gone is said once, and another is asked for.
+fn saved_profile(sh: &Shared, em: &Emitter, saved: &crate::rules::ChromeProfile, keep: &mut dyn Keep, all: &[crate::profiles::Profile]) -> Option<String> {
+    // an unreadable list says nothing about the folder
+    if all.is_empty() || all.iter().any(|p| p.dir == saved.dir) {
+        return Some(saved.dir.clone());
+    }
+    keep.change(&mut |r| r.chrome = None);
+    let gone = format!("The Chrome profile {} that you had me always use is gone.", saved.name);
+    em.send(AgentEvent::Notice(gone.clone()));
+    let labels = crate::profiles::labels(all);
+    let picked = match wait_for_reply(sh, em, &format!("{gone} Which one should I use?"), &labels, QUESTION_WAIT, Duration::from_millis(50)) {
+        Asked::Chosen(i) => all.get(i).cloned(),
+        Asked::Text(t) => crate::profiles::answered(&t, all),
+        _ => None,
+    }?;
+    let ask = format!("Always use {} from now on?", picked.name);
+    let yes_no = ["Yes".to_string(), "No".to_string()];
+    let answer = wait_for_reply(sh, em, &ask, &yes_no, QUESTION_WAIT, Duration::from_millis(50));
+    if said_yes(&answer) {
+        let p = crate::rules::ChromeProfile { dir: picked.dir.clone(), name: picked.name.clone() };
+        keep.change(&mut |r| r.chrome = Some(p.clone()));
+    }
+    Some(picked.dir)
+}
+
+/// A clear yes to "shall I remember this". Anything else saves nothing.
+fn said_yes(a: &Asked) -> bool {
+    match a {
+        Asked::Chosen(i) => *i == 0,
+        Asked::Text(t) => matches!(crate::soundlike::words(t).join(" ").as_str(), "yeah" | "yep" | "right" | "correct" | "thats right" | "yes thats right" | "sure" | "yes please" | "yeah right" | "do it" | "save it" | "yes save it"),
+        _ => false,
+    }
+}
+
+enum Step_ {
+    Not,
+    /// answered here, no model call
+    Done(String),
+    /// saved (or not), and this job from the same sentence is still to do
+    Job(String),
+}
+
+/// A standing instruction in the user's own command: refused, saved after one confirmation, removed or listed.
+fn standing_step(sh: &Shared, em: &Emitter, cmd: &crate::memory::UserCommand, keep: &mut dyn Keep) -> Step_ {
+    use crate::standing::{self, Said};
+    let ask = |q: &str, choices: &[&str]| {
+        let c: Vec<String> = choices.iter().map(|s| s.to_string()).collect();
+        wait_for_reply(sh, em, q, &c, QUESTION_WAIT, Duration::from_millis(50))
+    };
+    match standing::read(cmd) {
+        Said::No => Step_::Not,
+        Said::Refused(why) => Step_::Done(why),
+        Said::List => {
+            let r = keep.rules();
+            let mut all: Vec<String> = r.chrome.iter().map(|c| format!("use the Chrome profile {}", c.name)).collect();
+            all.extend(r.always_on().iter().map(|l| l.to_string()));
+            Step_::Done(if all.is_empty() { "Nothing yet. Say \"always\" and what to do.".into() } else { format!("Here is what I always do: {}.", all.join("; ")) })
+        }
+        Said::ForgetProfile => {
+            let had = keep.rules().chrome;
+            keep.change(&mut |r| r.chrome = None);
+            Step_::Done(had.map_or("I have no Chrome profile saved.".into(), |c| format!("Okay, I no longer always use {}. I'll ask.", c.name)))
+        }
+        Said::Forget(which) => {
+            let r = keep.rules();
+            let hit: Vec<usize> = (0..r.always.len()).filter(|i| standing::fits(&r.always[*i], &which)).collect();
+            match hit.as_slice() {
+                [i] => {
+                    let line = r.always[*i].clone();
+                    keep.change(&mut |r| {
+                        if let Some(i) = r.always.iter().position(|x| *x == line) {
+                            r.remove_always(i);
+                        }
+                    });
+                    Step_::Done(format!("Okay, I removed: {}.", r.always[*i]))
+                }
+                [] => Step_::Done("I found no such line. Say \"what do you always do\" to hear them.".into()),
+                _ => Step_::Done("Several lines fit that. You can delete the one you mean on the Rules page.".into()),
+            }
+        }
+        Said::Line { line, job } => {
+            let all = keep.profiles();
+            let saved = keep.rules().chrome;
+            let said = if standing::about_profile(&line, &all, saved.is_some()) {
+                save_profile(sh, em, keep, &line, &all)
+            } else {
+                let mut names: Vec<String> = all.iter().map(|p| p.name.clone()).collect();
+                names.extend(winlist::installed_apps());
+                let names: Vec<&str> = names.iter().map(String::as_str).filter(|n| crate::hearing::nameable(n)).collect();
+                let line = standing::spell(&line, &names);
+                let old = keep.rules().replaced_by(&line);
+                let replaces = if old.is_empty() { String::new() } else { format!(" This replaces \"{}\".", old.join("\" and \"")) };
+                if said_yes(&ask(&format!("I'll always do this: \"{line}\".{replaces} Right?"), &["Yes", "No"])) {
+                    keep.change(&mut |r| r.add_always(&line));
+                    if crate::rules::kept_screen(&line).is_some() { "Saved. I'll always do that.".to_string() } else { "Saved. I'll try to follow that every time.".to_string() }
+                } else {
+                    "Okay, I didn't save it.".to_string()
+                }
+            };
+            if job.is_empty() {
+                Step_::Done(said)
+            } else {
+                em.send(AgentEvent::Notice(said));
+                Step_::Job(job)
+            }
+        }
+    }
+}
+
+/// Which Chrome profile to always use: found by name or sound, confirmed once with its real name, then kept.
+fn save_profile(sh: &Shared, em: &Emitter, keep: &mut dyn Keep, line: &str, all: &[crate::profiles::Profile]) -> String {
+    let not_saved = || "Okay, I didn't save a Chrome profile.".to_string();
+    if all.is_empty() {
+        return "I can't read Chrome's profiles on this computer, so I didn't save one.".into();
+    }
+    let ask = |q: &str, c: &[String]| wait_for_reply(sh, em, q, c, QUESTION_WAIT, Duration::from_millis(50));
+    let choose = |among: &[crate::profiles::Profile]| {
+        let labels = crate::profiles::labels(among);
+        match ask("Which Chrome profile should I always use?", &labels) {
+            Asked::Chosen(i) => among.get(i).cloned(),
+            Asked::Text(t) => crate::profiles::answered(&t, among),
+            _ => None,
+        }
+    };
+    let found = crate::standing::profiles_in(line, all);
+    let (picked, confirm) = match found.as_slice() {
+        [one] => (Some(one.clone()), true),
+        [] => (choose(all), false),
+        several => (choose(several), false),
+    };
+    let Some(mut picked) = picked else { return not_saved() };
+    if confirm {
+        let names: Vec<String> = all.iter().map(|p| p.name.clone()).collect();
+        let shown = all.iter().position(|p| p.dir == picked.dir).map(|i| crate::soundlike::told_apart(&names)[i].clone()).unwrap_or_else(|| picked.name.clone());
+        let c = ["Yes".to_string(), "No".to_string(), "Choose another".to_string()];
+        match ask(&format!("From now on I'll use {shown} in Chrome. Right?"), &c) {
+            Asked::Chosen(2) => match choose(all) {
+                Some(p) => picked = p,
+                None => return not_saved(),
+            },
+            a if said_yes(&a) => {}
+            _ => return not_saved(),
+        }
+    }
+    let p = crate::rules::ChromeProfile { dir: picked.dir.clone(), name: picked.name.clone() };
+    keep.change(&mut |r| r.chrome = Some(p.clone()));
+    format!("Saved. I'll use {} in Chrome from now on.", picked.name)
 }
 
 /// Ask the user and wait (the way permission cards wait). `limit` is how long to wait for each try. Two options too
@@ -3633,10 +3856,31 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
     crate::remote::begin_job();
     let phone_job = crate::remote::job_active();
     // which window the task works in: decided now, kept for the whole task
+    let mut cmd = cmd;
     let mut user_cmd = match &cmd {
         Command::Text(t) => t.clone(),
         Command::Voice { .. } => String::new(),
     };
+    // "always ...": saved, changed or listed here, from the user's own words only, never from the phone
+    if !phone_job && !user_cmd.trim().is_empty() {
+        let spoken = crate::stt::was_spoken(&user_cmd);
+        let said = crate::memory::UserCommand::from_user_text(&user_cmd);
+        match standing_step(sh, em, &said, &mut SavedRules) {
+            Step_::Not => {}
+            Step_::Done(summary) => {
+                sh.mem_skip.store(true, Ordering::SeqCst);
+                em.send(AgentEvent::Done { summary, steps: 0, total_ms: t0.elapsed().as_millis() });
+                return Ok(());
+            }
+            Step_::Job(job) => {
+                if spoken {
+                    crate::stt::note_heard(&job);
+                }
+                user_cmd = job.clone();
+                cmd = Command::Text(job);
+            }
+        }
+    }
     crate::tools::set_job_command(&user_cmd);
     sh.mem_skip.store(false, Ordering::SeqCst);
     sh.job_steps.lock().unwrap().clear();
@@ -3654,7 +3898,9 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
             crate::memory::Reply::NotMemory => {}
         }
         // "add a rule: never open WhatsApp": a card first; nothing is added without the user's yes
-        if let Some((effect, what, target)) = crate::rules::voice_add(&user_cmd).filter(|_| !phone_job) {
+        // "always ask before sending" is a stricter rule that code keeps: the same card as "add a rule: ..."
+        let tighten = || user_cmd.trim().to_lowercase().starts_with("always ask").then(|| crate::rules::parse(&user_cmd)).flatten();
+        if let Some((effect, what, target)) = crate::rules::voice_add(&user_cmd).or_else(tighten).filter(|_| !phone_job) {
             let rule = crate::rules::Rule { id: 0, enabled: true, effect, what, target: target.clone() };
             sh.mem_skip.store(true, Ordering::SeqCst);
             let summary = match ask_yes_no(sh, em, &format!("New rule: {}? Allow adds it, Deny cancels. (Removing a rule is only possible in Settings.)", rule.shown())) {
@@ -3688,7 +3934,6 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
     let said = if crate::stt::was_spoken(&user_cmd) { user_cmd.clone() } else { String::new() };
     let mut heard_done: Vec<String> = Vec::new();
     // the answer to the question the last job ended on carries that job on
-    let mut cmd = cmd;
     let mut continued = false;
     let mut screen_words: Option<String> = None;
     if !phone_job {
@@ -3739,7 +3984,8 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
         tgt.browser_note.push_str("\n(Brian has already opened Chrome in the profile the user named; its new window is the working window. Do not open Chrome again and do not choose a profile. Do the rest of the request there.)");
     }
     let mut instant_note = tgt.browser_note.clone();
-    let cmd = if let (true, Command::Text(t), true) = (s.instant_commands && !continued, &cmd, tgt.sep_mon.is_none() && crate::profiles::job().is_none()) {
+    let told = crate::rules::current().always_on().iter().any(|l| crate::standing::fits(l, &user_cmd));
+    let cmd = if let (true, Command::Text(t), true) = (s.instant_commands && !continued && !told, &cmd, tgt.sep_mon.is_none() && crate::profiles::job().is_none()) {
         match try_instant(s, sh, em, t, &mut tgt) {
             Instant_::Handled => return Ok(()),
             Instant_::Partial(note, rest) => {
@@ -3815,6 +4061,11 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
     };
     // order: safety (the system text) > the user's rules > the user's command > memory
     let rules_ctx = crate::rules::current().prompt_block();
+    // "Always do" lines go below the command and above memory
+    let mem_ctx = {
+        let standing = crate::rules::current();
+        format!("{}{mem_ctx}", crate::standing::prompt_block(&crate::standing::relevant(&standing.always_on(), &user_text)))
+    };
     // skills: loaded only when the command matches; the connectors they list are offered too
     let all_skills = crate::skills::load_all();
     let matched = crate::skills::matching(&text, &all_skills);
@@ -3829,7 +4080,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
 
     let mut steps = 0u32;
     let mut replay: Option<(Vec<crate::routines::Step>, usize)> = None;
-    if let (true, Command::Text(t)) = (s.routines_on && !continued, &cmd) {
+    if let (true, Command::Text(t)) = (s.routines_on && !continued && !told, &cmd) {
         if let Some(r) = crate::routines::lookup(&crate::routines::load_from(&crate::routines::path()), t) {
             replay = Some((r.steps.clone(), 0));
             sh.replay_used.store(true, Ordering::SeqCst);
@@ -3839,7 +4090,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
     }
     // a fresh typed command that names one thing may need no model reply at all
     let mut planned = match &cmd {
-        Command::Text(t) if !continued && replay.is_none() && (instant_note == tgt.browser_note || instant_note.contains("(0 tabs match")) => plan_from_map(s, sh, em, t, &frame, &tgt),
+        Command::Text(t) if !told && !continued && replay.is_none() && (instant_note == tgt.browser_note || instant_note.contains("(0 tabs match")) => plan_from_map(s, sh, em, t, &frame, &tgt),
         _ => None,
     };
     let mut total_actions = 0u32;
@@ -3855,6 +4106,10 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
     let mut commit_rounds = 0u32;
     // the profile the user chose when asked: only that tile may be pressed on a picker screen
     let mut chosen_profile: Option<String> = sh.late_profile.lock().unwrap().take();
+    // Chrome's own "who is using" screen is answered with the saved profile, unless the command names another
+    if chosen_profile.is_none() && crate::profiles::job().is_none() && elems.iter().any(|e| e.name.to_lowercase().contains("using chrome")) {
+        chosen_profile = crate::rules::current().chrome.map(|c| c.name).filter(|_| !phone_job);
+    }
     // what the user answered to questions about which profile, in this job only (never an answer to anything else)
     let mut profile_answers: Vec<String> = Vec::new();
     let mut pin_asked = false;
@@ -4391,6 +4646,36 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                         step_problem = true;
                     }
                     continue;
+                }
+                // a Chrome window is about to be needed and none was named: the saved profile's window, opened by Brian
+                if let Some(saved) = chrome_needed(&action, &tgt, &user_text) {
+                    if let Some(dir) = saved_profile(sh, em, &saved, &mut SavedRules, &crate::profiles::installed()) {
+                        let url = match &action {
+                            Action::OpenUrl { url, .. } => Some(url.clone()),
+                            _ => None,
+                        };
+                        if !rule_gate(sh, em, &rule_acts(&action, 0, None), &action.describe(), step, steps, t0) {
+                            return Ok(());
+                        }
+                        crate::profiles::set_job(Some(dir.clone()));
+                        // a window already open for this profile is used again; an address then opens in it as usual
+                        let reused = own_window_of(&dir);
+                        let opened = match reused {
+                            Some(id) => take_window(&mut tgt, sh, em, id, winlist::scene()),
+                            None => open_profile(&mut tgt, sh, em, &dir, url.as_deref()),
+                        };
+                        if let Some(msg) = opened {
+                            em.send(AgentEvent::Done { summary: msg.strip_prefix(NO_ANSWER).unwrap_or(&msg).to_string(), steps, total_ms: t0.elapsed().as_millis() });
+                            return Ok(());
+                        }
+                        em.send(AgentEvent::Action { step, desc: format!("{}Opened Chrome as {}, as you always want", plain::PLAIN_MARK, saved.name), ok: true, ms: 0 });
+                        if reused.is_none() || url.is_none() {
+                            responses.push(fr(name, &format!("Done: Brian opened Chrome in the profile '{}', which the user told it to always use{}. Its window is the working window; do not choose a profile. Look at the next screenshot.", saved.name, url.map_or(String::new(), |u| format!(", at {u}"))), None));
+                            step_changed = true;
+                            abort_rest = true;
+                            continue;
+                        }
+                    }
                 }
                 // the user's rules come first for what is decided by the action alone (an app, a site, files)
                 if matches!(action, Action::OpenUrl { .. } | Action::LaunchApp { .. }) {
@@ -6271,7 +6556,7 @@ mod model_tests {
         }
     }
 
-    fn harness() -> (Settings, Shared, Emitter, std::sync::mpsc::Receiver<AgentEvent>) {
+    pub(super) fn harness() -> (Settings, Shared, Emitter, std::sync::mpsc::Receiver<AgentEvent>) {
         let mut s = Settings::default();
         s.model = "test-main".into();
         s.fallback_models = vec!["test-fallback".into()];
@@ -6839,6 +7124,10 @@ pub fn focus_selftest(base: &Settings) -> i32 {
 fn aid_of(e: &uia::Elem) -> String {
     unsafe { e.el.CurrentAutomationId().map(|b| String::from_utf16_lossy(&b)).unwrap_or_default() }
 }
+
+#[cfg(test)]
+#[path = "agent_standing_tests.rs"]
+mod standing_flow_tests;
 
 #[cfg(test)]
 mod pending_tests {

@@ -1,6 +1,7 @@
 //! Settings > Rules. Only clicks here can switch off, edit or delete a rule (a `RuleUi` token is needed).
 //! `show` draws a copy of the rules and returns what was clicked; `apply` makes that change.
-use crate::rules::{self, Effect, Rule, RuleUi, Rules, What};
+use crate::profiles::{self, Profile};
+use crate::rules::{self, ChromeProfile, Effect, Rule, RuleUi, Rules, What};
 use crate::settings_parts as parts;
 use crate::style::{self, pal::*, Btn, Tone};
 use egui::{RichText, Ui};
@@ -10,6 +11,8 @@ use egui::{RichText, Ui};
 pub enum Which {
     Kept(u64),
     Tried(usize),
+    /// an "Always do" line by its place
+    Always(usize),
 }
 
 #[derive(Debug, PartialEq)]
@@ -19,7 +22,10 @@ pub enum Change {
     Switch(Which, bool),
     Edit(u64, Effect, What, String),
     EditText(usize, String),
+    EditAlways(usize, String),
     Delete(Which),
+    /// the Chrome profile always used; None = ask me
+    Profile(Option<ChromeProfile>),
 }
 
 /// The page's state: what is typed, what is open, a delete waiting for its confirmation.
@@ -41,11 +47,13 @@ pub struct RulesUi {
     pub technical: bool,
     /// made-up rules for tests and pictures; None shows and changes the saved ones
     pub sample: Option<Rules>,
+    /// Chrome's profiles, read once when the page is first shown (made-up ones for tests)
+    pub profiles: Option<Vec<Profile>>,
 }
 
 impl Default for RulesUi {
     fn default() -> RulesUi {
-        RulesUi { effect: Effect::Never, what: What::Open, target: String::new(), editing: None, confirm_delete: None, text: String::new(), pending: None, test: String::new(), selected: None, text_edit: None, builder: false, trying: false, technical: false, sample: None }
+        RulesUi { effect: Effect::Never, what: What::Open, target: String::new(), editing: None, confirm_delete: None, text: String::new(), pending: None, test: String::new(), selected: None, text_edit: None, builder: false, trying: false, technical: false, sample: None, profiles: None }
     }
 }
 
@@ -83,6 +91,10 @@ pub fn apply(r: &mut Rules, c: Change) {
         Change::EditText(i, t) => r.edit_text(tok, i, &t),
         Change::Delete(Which::Kept(id)) => r.remove(tok, id),
         Change::Delete(Which::Tried(i)) => r.remove_text(tok, i),
+        Change::Switch(Which::Always(i), on) => r.set_always(tok, i, on),
+        Change::Delete(Which::Always(i)) => r.remove_always(i),
+        Change::EditAlways(i, t) => r.edit_always(tok, i, &t),
+        Change::Profile(p) => r.chrome = p,
     }
 }
 
@@ -104,6 +116,8 @@ fn have(cur: &Rules, p: &rules::Preview, words: &str) -> bool {
 
 pub fn show(ui: &mut Ui, cur: &Rules, st: &mut RulesUi) -> Vec<Change> {
     let mut out = Vec::new();
+    always(ui, cur, st, &mut out);
+    ui.add_space(style::S4);
     style::muted(ui, "Rules make Brian stricter. Only you can change them, here.");
     ui.add_space(style::S2);
     tell(ui, cur, st, &mut out);
@@ -207,6 +221,41 @@ fn tell(ui: &mut Ui, cur: &Rules, st: &mut RulesUi, out: &mut Vec<Change>) {
     });
 }
 
+/// What Brian does every time: the Chrome profile, then the lines the user said.
+fn always(ui: &mut Ui, cur: &Rules, st: &mut RulesUi, out: &mut Vec<Change>) {
+    parts::head(ui, "Always do");
+    let all = st.profiles.get_or_insert_with(profiles::installed).clone();
+    // names that differ only in capitals are told apart by that; the same name twice as in the profile question
+    let names: Vec<String> = all.iter().map(|p| p.name.clone()).collect();
+    let labels: Vec<String> = crate::soundlike::told_apart(&names).into_iter().zip(profiles::labels(&all)).zip(&names).map(|((cased, label), name)| if cased != *name { cased } else { label }).collect();
+    let saved = cur.chrome.as_ref();
+    let at = saved.and_then(|c| all.iter().position(|p| p.dir == c.dir));
+    let shown = match (saved, at) {
+        (None, _) => "Ask me".to_string(),
+        (Some(_), Some(i)) => labels[i].clone(),
+        (Some(c), None) => format!("{} (gone)", c.name),
+    };
+    let hint = if saved.is_some() { "Brian always does this, unless you name another." } else { "Used whenever you don't name another one." };
+    style::row(ui, "Chrome profile", hint, style::FIELD_W, |ui| {
+        style::dropdown(ui, "always_profile", &shown, style::FIELD_W - style::S6, |ui| {
+            if ui.selectable_label(saved.is_none(), "Ask me").clicked() {
+                out.push(Change::Profile(None));
+            }
+            for (i, p) in all.iter().enumerate() {
+                if ui.selectable_label(at == Some(i), &labels[i]).clicked() {
+                    out.push(Change::Profile(Some(ChromeProfile { dir: p.dir.clone(), name: p.name.clone() })));
+                }
+            }
+        });
+    });
+    if cur.always.is_empty() {
+        style::muted(ui, "Say \"always\" and what to do, such as \"always play music in Spotify\".");
+    }
+    for (i, t) in cur.always.iter().enumerate() {
+        rule_row(ui, st, Which::Always(i), t, cur.always_enabled(i), None, out);
+    }
+}
+
 fn rule_row(ui: &mut Ui, st: &mut RulesUi, which: Which, words: &str, on: bool, rule: Option<&Rule>, out: &mut Vec<Change>) {
     let open = st.selected == Some(which);
     ui.add_space(style::S2);
@@ -221,20 +270,25 @@ fn rule_row(ui: &mut Ui, st: &mut RulesUi, which: Which, words: &str, on: bool, 
                 st.confirm_delete = None;
                 st.text_edit = None;
             }
-            match rule {
-                Some(_) => style::pill(ui, "Always kept", Tone::Lavender),
-                None => style::pill(ui, "Tries to follow", Tone::Neutral),
+            match (which, rule) {
+                (Which::Always(_), _) if rules::kept_screen(words).is_some() => style::pill(ui, "Brian always does this", Tone::Lavender),
+                (Which::Always(_), _) => style::pill(ui, "Brian tries to follow this", Tone::Neutral),
+                (_, Some(_)) => style::pill(ui, "Always kept", Tone::Lavender),
+                (_, None) => style::pill(ui, "Tries to follow", Tone::Neutral),
             };
             if !open {
                 return;
             }
-            if let (Which::Tried(i), Some((j, new))) = (which, st.text_edit.as_mut()) {
+            if let (Which::Tried(i) | Which::Always(i), Some((j, new))) = (which, st.text_edit.as_mut()) {
                 if i == *j {
                     parts::input(ui, "", new, "The rule in your words", 1, false);
                     let new = new.clone();
                     ui.horizontal(|ui| {
                         if style::button(ui, "Save", Btn::Primary, None, !new.trim().is_empty(), None).clicked() {
-                            out.push(Change::EditText(i, new.clone()));
+                            out.push(match which {
+                                Which::Always(_) => Change::EditAlways(i, new.clone()),
+                                _ => Change::EditText(i, new.clone()),
+                            });
                             st.text_edit = None;
                         }
                         if style::button(ui, "Cancel", Btn::Secondary, None, true, None).clicked() {
@@ -268,7 +322,7 @@ fn rule_row(ui: &mut Ui, st: &mut RulesUi, which: Which, words: &str, on: bool, 
                             st.what = r.what;
                             st.target = r.target.clone();
                         }
-                        (Which::Tried(i), None) => st.text_edit = Some((i, words.to_string())),
+                        (Which::Tried(i) | Which::Always(i), None) => st.text_edit = Some((i, words.to_string())),
                         _ => {}
                     }
                 }
