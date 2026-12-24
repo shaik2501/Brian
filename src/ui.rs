@@ -27,6 +27,9 @@ mod voicing;
 mod listening;
 #[path = "ui_setup.rs"]
 mod setup_screen;
+#[cfg(test)]
+#[path = "ui_settings_tests.rs"]
+mod settings_tests;
 
 pub fn run(settings: Settings, instance: crate::single::Instance) -> anyhow::Result<()> {
     let icon = {
@@ -2089,6 +2092,17 @@ impl BrianApp {
                     *self.settings.write().unwrap() = new;
                     self.notice = Some((said, None, Instant::now()));
                 }
+                SAct::SectionChanged => {
+                    let mut new = self.settings.read().unwrap().clone();
+                    crate::settings_bubble::apply(&self.edit, &mut new);
+                    let said = match new.save() {
+                        Ok(()) => "Saved".to_string(),
+                        Err(e) => format!("Could not save: {e}"),
+                    };
+                    self.agent.apply_settings(&new);
+                    *self.settings.write().unwrap() = new;
+                    self.notice = Some((said, None, Instant::now()));
+                }
                 SAct::Close => {
                     self.cancel_pick("");
                     self.page = crate::pages::Page::Home;
@@ -2155,7 +2169,10 @@ impl BrianApp {
                     self.edit.allowed.clear();
                     *self.settings.write().unwrap() = s;
                 }
-                SAct::VoiceChanged => self.apply_voice_now(),
+                SAct::VoiceChanged => {
+                    self.apply_voice_now();
+                    self.notice = Some(("Saved".into(), None, Instant::now()));
+                }
                 SAct::PlaySample => self.play_sample(),
                 SAct::ShowSetup => self.go_page(crate::pages::Page::Setup),
                 SAct::ChangeKey => self.change_key(),
@@ -2192,7 +2209,10 @@ impl BrianApp {
                     self.show_cursor = cursor;
                     self.overlay.set_enabled(cursor);
                 }
-                SAct::BubbleToggled => self.set_bubble(bub, None),
+                SAct::BubbleToggled => {
+                    self.set_bubble(bub, None);
+                    self.notice = Some(("Saved".into(), None, Instant::now()));
+                }
                 SAct::TalkCapture => self.begin_pick(),
                 SAct::TalkCancel => self.cancel_pick("Cancelled. Your talk key is unchanged."),
                 SAct::TalkReset => self.reset_talk_key(),

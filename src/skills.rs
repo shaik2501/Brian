@@ -15,6 +15,8 @@ pub struct Skill {
     /// which kinds of memory it reads (facts, places, preferences, howtos); empty = none
     pub memories: Vec<String>,
     pub body: String,
+    /// switched off by the user: listed, never loaded (a file without the line is on)
+    pub off: bool,
 }
 
 pub fn dir() -> PathBuf {
@@ -39,6 +41,7 @@ pub fn parse(file_stem: &str, text: &str) -> Skill {
                     if let Some((k, v)) = line.split_once(':') {
                         match k.trim().to_lowercase().as_str() {
                             "name" => s.name = v.trim().to_string(),
+                            "off" => s.off = v.trim() == "yes",
                             "triggers" | "trigger" => s.triggers = list_field(v),
                             "connectors" => s.connectors = list_field(v),
                             "memories" | "memory" => s.memories = list_field(v),
@@ -63,7 +66,7 @@ pub fn file_name(name: &str) -> String {
 }
 
 pub fn to_text(s: &Skill) -> String {
-    format!("---\nname: {}\ntriggers: {}\nconnectors: {}\nmemories: {}\n---\n{}\n", s.name, s.triggers.join(", "), s.connectors.join(", "), s.memories.join(", "), s.body)
+    format!("---\nname: {}\ntriggers: {}\nconnectors: {}\nmemories: {}\n{}---\n{}\n", s.name, s.triggers.join(", "), s.connectors.join(", "), s.memories.join(", "), if s.off { "off: yes\n" } else { "" }, s.body)
 }
 
 pub fn load_all_from(d: &std::path::Path) -> Vec<Skill> {
@@ -99,6 +102,7 @@ pub fn delete_from(d: &std::path::Path, name: &str) {
 pub fn matching<'a>(command: &str, all: &'a [Skill]) -> Vec<&'a Skill> {
     let c = format!(" {} ", command.to_lowercase().split(|ch: char| !ch.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" "));
     all.iter()
+        .filter(|s| !s.off)
         .filter(|s| {
             std::iter::once(s.name.to_lowercase()).chain(s.triggers.iter().cloned()).any(|k| {
                 let k: String = k.split(|ch: char| !ch.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
