@@ -732,3 +732,73 @@ mod redirect_tests {
         assert!(j.already_open("Next", &["Subject"], "write a mail").is_none());
     }
 }
+
+/// Steps in a row in which nothing was carried out (or nothing changed): a new instruction at this many ...
+pub const TELL_AFTER: u32 = 3;
+/// ... and the job stops at this many.
+pub const STOP_AFTER: u32 = 6;
+
+/// Is a function result one that says "nothing was done"? A reply from the user is not.
+pub fn refused_result(result: &str) -> bool {
+    ["not ", "not:", "refused", "rejected", "error"].iter().any(|p| result.starts_with(p)) && !result.contains("the user replied")
+}
+
+/// The count after a step. `actions` = actions carried out, `waits` = how many of them were waits, `refused` = calls
+/// that were not carried out. A wait or a question to the user alone leaves the count as it is.
+pub fn count_step(count: u32, changed: bool, actions: u32, waits: u32, refused: bool) -> u32 {
+    if changed {
+        0
+    } else if actions > waits || refused {
+        count + 1
+    } else {
+        count
+    }
+}
+
+/// The instruction added to the next round once the count reaches `TELL_AFTER`.
+pub fn stuck_instruction(count: u32, refused: &[String]) -> Option<String> {
+    if count < TELL_AFTER {
+        return None;
+    }
+    let what = if refused.is_empty() { String::new() } else { format!(" Not carried out: {}.", refused.join(" | ")) };
+    Some(format!("\nWARNING: the last {count} steps did nothing.{what} Do not send any of those again. Do something different now: pick a control from the element list below and use click_element with its id, press Tab to move between fields, type into the field that has the focus, press Escape to close an overlay, or call ask_user, or call done with an unfinished_reason. After {STOP_AFTER} such steps the job stops."))
+}
+
+/// What the user is told when the job stops.
+pub fn stuck_summary(count: u32, target: &str) -> String {
+    let t = target.trim();
+    let what = if t.is_empty() { "finish this".to_string() } else { format!("get \"{}\" to work", t.chars().take(80).collect::<String>()) };
+    format!("I stopped because {count} tries in a row did nothing: I couldn't {what}. The rest is not done.")
+}
+
+#[cfg(test)]
+mod no_progress_tests {
+    use super::*;
+
+    #[test]
+    fn refusals_of_any_kind_are_counted_and_waits_and_questions_are_not() {
+        let mut n = 0;
+        for r in ["not clicked: several controls match that name", "rejected: the screen has not changed", "refused: that would operate Brian's own window"] {
+            assert!(refused_result(r));
+            n = count_step(n, false, 0, 0, refused_result(r));
+        }
+        assert_eq!(n, TELL_AFTER);
+        assert!(!refused_result("The user answered: yes"));
+        assert!(!refused_result("not pressed: the user replied: the other one"));
+        assert_eq!(count_step(n, false, 1, 1, false), n, "a wait");
+        assert_eq!(count_step(n, false, 0, 0, false), n, "a question");
+        assert_eq!(count_step(n, false, 1, 0, false), n + 1, "an action without effect");
+        assert_eq!(count_step(n, true, 1, 0, true), 0);
+    }
+
+    #[test]
+    fn three_get_a_different_instruction_and_six_stop_honestly() {
+        let refused = vec!["not clicked: several controls match that name: Compose".to_string()];
+        assert!(stuck_instruction(2, &refused).is_none());
+        let t = stuck_instruction(3, &refused).unwrap();
+        assert!(t.contains("several controls") && t.contains("element list") && t.contains("click_element"), "{t}");
+        let s = stuck_summary(6, "Subject field");
+        assert!(s.contains("couldn't") && s.contains("Subject field") && s.contains("not done"), "{s}");
+        assert!(stuck_summary(6, "").contains("couldn't finish"));
+    }
+}

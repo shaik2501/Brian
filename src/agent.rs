@@ -3739,6 +3739,8 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
     let mut play_rejected = false;
     let mut recent_acts: Vec<crate::clickguard::ActionEvt> = Vec::new();
     let mut clicks = crate::clickguard::ClickJob::default();
+    // what was not carried out since the screen last changed, for the instruction at 3 such steps
+    let mut refused: Vec<String> = Vec::new();
     let mut state_rounds = 0u32;
     let mut commit_unchanged: Option<String> = None;
     let mut commit_rounds = 0u32;
@@ -4042,6 +4044,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
         let mut settle_total: u128 = 0;
         let mut step_changed = false;
         let mut step_actions = 0u32;
+        let mut step_waits = 0u32;
         let mut step_problem = false;
         let mut actions_ms: u128 = 0;
         let mut step_lines: Vec<String> = Vec::new();
@@ -4157,6 +4160,11 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                     },
                     a => a,
                 };
+                if let Action::Click { target, .. } = &action {
+                    if !target.trim().is_empty() {
+                        last_target = target.clone();
+                    }
+                }
                 // a click by coordinates that names a listed control but lands outside it: click the control instead
                 let missed: Option<crate::clickguard::ClickPlan> = match (&action, direct) {
                     (Action::Click { x, y, button, count, target }, None) if button == "left" && *count == 1 && !target.trim().is_empty() => {
@@ -5338,6 +5346,9 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                 }
                 fg0 = foreground();
                 step_actions += 1;
+                if matches!(action, Action::Wait { .. } | Action::WaitReply { .. }) {
+                    step_waits += 1;
+                }
                 if ok {
                     // a save / send / submit press that changed nothing: done is not accepted right after it
                     match (&commit_lbl, changed) {
@@ -5647,6 +5658,11 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                 contents.push(json!({"role": "model", "parts": [{"text": "(no output)"}]}));
             }
             strip_old_media(&mut contents);
+            streak += 1;
+            if streak >= crate::clickguard::STOP_AFTER {
+                em.send(AgentEvent::Done { summary: crate::clickguard::stuck_summary(streak, &last_target), steps, total_ms: t0.elapsed().as_millis() });
+                return Ok(());
+            }
             contents.push(json!({"role": "user", "parts": [{"text": "You must respond with function calls. Continue the task, or call done / ask_user."}]}));
             continue;
         }
@@ -5704,11 +5720,24 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
             }
         }
         prev_step_changed = step_changed;
-        if step_actions > 0 {
-            if step_changed { streak = 0 } else { streak += 1 }
+        // one count for every step that did nothing, whatever the reason
+        let mut refused_now = false;
+        for r in &responses {
+            let text = r["functionResponse"]["response"]["result"].as_str().unwrap_or("");
+            if crate::clickguard::refused_result(text) {
+                refused_now = true;
+                refused.push(brain::clean(text, 200));
+            }
         }
-        if streak >= 6 {
-            em.send(AgentEvent::Done { summary: format!("Stuck: {last_target}; stopped to avoid looping"), steps, total_ms: t0.elapsed().as_millis() });
+        streak = crate::clickguard::count_step(streak, step_changed, step_actions, step_waits, refused_now || step_problem);
+        if streak == 0 {
+            refused.clear();
+        } else {
+            let extra = refused.len().saturating_sub(4);
+            refused.drain(..extra);
+        }
+        if streak >= crate::clickguard::STOP_AFTER {
+            em.send(AgentEvent::Done { summary: crate::clickguard::stuck_summary(streak, &last_target), steps, total_ms: t0.elapsed().as_millis() });
             return Ok(());
         }
         escalate_next = step_problem || streak >= 2;
@@ -5747,7 +5776,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
         strip_old_media(&mut contents);
         let mut up = responses;
         up.push(image_part(&frame));
-        let warn = if streak >= 3 { format!("\nWARNING: the last {streak} steps changed nothing on screen. Stop repeating. Press Escape to close overlays, wait for loading, scroll, click a different part of the target (e.g. the thumbnail instead of the title), use keyboard navigation, or open the target URL directly with open_url.") } else { String::new() };
+        let warn = crate::clickguard::stuck_instruction(streak, &refused).unwrap_or_default();
         sess.set_page(&apps::foreground_info().0);
         let round_notes = sess.round_text();
         up.push(json!({"text": format!("{}\n{} Step {}.{warn}{etext}{round_notes}", fg_line(&tgt), screen_line(sel, &frame), step + 1)}));
