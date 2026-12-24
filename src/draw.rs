@@ -55,16 +55,17 @@ impl Plan {
 // ---- pacing: the drawing code waits exactly these times, so the estimate is made from them ----
 
 /// Distance between two mouse points of one stroke (screen pixels).
-pub const POINT_PX: i32 = 12;
+pub const POINT_PX: i32 = 100;
 /// Wait after each mouse point.
-pub const POINT_MS: u64 = 3;
+pub const POINT_MS: u64 = 2;
 /// Waits around the button press and release of one stroke, together.
-pub const STROKE_MS: u64 = 12;
+pub const STROKE_MS: u64 = 20;
 /// Choosing an exact colour in Paint's dialog, and checking the layer afterwards.
-pub const COLOUR_MS: u64 = 3000;
+pub const COLOUR_MS: u64 = 1800;
 pub const WIDTH_MS: u64 = 400;
-/// The longest the drawing itself may take.
+/// The longest the drawing itself may take; `ACCURATE_MS` when the user asks for it to be as accurate as possible.
 pub const BUDGET_MS: u64 = 170_000;
+pub const ACCURATE_MS: u64 = 290_000;
 
 pub fn stroke_ms(s: &Stroke) -> u64 {
     let points: i32 = s.pts.windows(2).map(|w| ((w[1].0 - w[0].0).abs().max((w[1].1 - w[0].1).abs()) + POINT_PX - 1) / POINT_PX).sum();
@@ -590,7 +591,7 @@ fn trace(mut mask: Vec<bool>, w: usize, h: usize, shortest: usize) -> Vec<Stroke
                 chain.reverse();
             }
             if chain.len() >= shortest {
-                out.push(Stroke { pts: simplify(&chain, 1.0) });
+                out.extend(simplify(&chain, 1.0).windows(2).map(|s| Stroke { pts: s.to_vec() }));
             }
         }
     }
@@ -607,7 +608,8 @@ struct Detail {
     widths: [f32; 3],
 }
 
-const LEVELS: [Detail; 5] = [
+const LEVELS: [Detail; 6] = [
+    Detail { colours: 18, speck: 5, widths: [20.0, 7.0, 2.6] },
     Detail { colours: 14, speck: 10, widths: [22.0, 9.0, 3.0] },
     Detail { colours: 12, speck: 18, widths: [24.0, 10.0, 3.5] },
     Detail { colours: 12, speck: 36, widths: [26.0, 11.0, 4.5] },

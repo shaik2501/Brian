@@ -71,7 +71,7 @@ fn the_picture_is_drawn_and_lost_strokes_are_drawn_again() {
     let pic = portrait(300, 440);
     let mut f = Fake::new(900, 620);
     f.lose = 17;
-    let r = draw_on(&mut f, (900, 620), &pic, Style::Colour);
+    let r = draw_on(&mut f, (900, 620), &pic, Style::Colour, draw::BUDGET_MS);
     println!("DRAW run: ssim {:.3} dE {:.1}, {} strokes, {} redone", r.score.ssim, r.score.delta_e, r.strokes, r.redone);
     assert_eq!(r.halt, None, "{:?}", r.notes);
     assert!(r.redone > 0 && r.score.ssim > 0.75, "{}", r.score.ssim);
@@ -85,7 +85,7 @@ fn a_moved_window_or_stop_ends_it_and_says_so() {
     for h in [Halt::Stopped, Halt::Changed("the window moved".into())] {
         let mut f = Fake::new(700, 500);
         f.halt_after = Some((40, h.clone()));
-        let r = draw_on(&mut f, (700, 500), &portrait(200, 290), Style::Colour);
+        let r = draw_on(&mut f, (700, 500), &portrait(200, 290), Style::Colour, draw::BUDGET_MS);
         assert_eq!(r.halt, Some(h));
         assert_eq!(f.count, 40, "no stroke after it");
         assert!(r.words().starts_with("NOT finished"));
@@ -96,7 +96,7 @@ fn a_moved_window_or_stop_ends_it_and_says_so() {
 fn without_exact_colours_it_is_a_sketch_and_says_so() {
     let mut f = Fake::new(700, 500);
     f.exact_fails = true;
-    let r = draw_on(&mut f, (700, 500), &portrait(200, 290), Style::Colour);
+    let r = draw_on(&mut f, (700, 500), &portrait(200, 290), Style::Colour, draw::BUDGET_MS);
     // the palette still works for black, so colour goes on with the palette
     assert_eq!(r.halt, None);
     assert!(r.words().contains("palette"), "{}", r.words());

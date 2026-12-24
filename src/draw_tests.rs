@@ -150,6 +150,7 @@ fn run(name: &str, img: &RgbImage, style: Style, least: f32, most_de: f32) {
     println!("DRAW {name}: {}x{} ssim {:.3} dE {:.1} drawing {:.0} s, {} strokes, {} colours (planned in {:.1} s)", img.width(), img.height(), s.ssim, s.delta_e, p.est_ms as f32 / 1000.0, p.strokes(), p.layers.len(), t.elapsed().as_secs_f32());
     sheet(name, img, &p.expect);
     assert!(inside(&p), "{name}: a stroke leaves the picture");
+    assert!(p.layers.iter().flat_map(|l| &l.passes).flat_map(|x| &x.strokes).all(|s| s.pts.len() == 2), "{name}: only straight strokes");
     assert!(p.est_ms <= BUDGET_MS, "{name}: {} ms", p.est_ms);
     assert!(replay(&p) == p.expect, "{name}: the expected canvas is what the strokes paint");
     assert!(s.ssim >= least && s.delta_e <= most_de, "{name}: ssim {} dE {}", s.ssim, s.delta_e);

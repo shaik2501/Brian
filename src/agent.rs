@@ -5009,6 +5009,10 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                         };
                         let ok = taken.is_ok();
                         em.send(AgentEvent::Action { step, desc: desc.clone(), ok, ms: 0 });
+                        crate::runlog::line(&match &taken {
+                            Ok(p) => format!("remember_picture ok: {}x{}", p.width(), p.height()),
+                            Err(e) => format!("remember_picture refused: {e}"),
+                        });
                         let text = match taken {
                             Ok(p) => {
                                 let t = format!("remembered a picture of {}x{} pixels (in memory only). Now open the drawing app with an empty canvas (launch_app paint) and call draw_picture", p.width(), p.height());
@@ -5025,11 +5029,13 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                     }
                     Action::DrawPicture { sketch, area } => {
                         let Some(picture) = remembered.as_ref() else {
+                            crate::runlog::line("draw_picture refused: no picture or no working window");
                             responses.push(fr(name, "error: no picture is remembered. Call remember_picture on it first", None));
                             step_problem = true;
                             continue;
                         };
                         if tgt.hwnd == 0 {
+                            crate::runlog::line("draw_picture refused: no picture or no working window");
                             responses.push(fr(name, "error: there is no working window. Open the drawing app first (launch_app paint)", None));
                             step_problem = true;
                             continue;
@@ -5066,6 +5072,8 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                                     (a.0, a.1, b.0, b.1)
                                 });
                                 let style = if *sketch { crate::draw::Style::Sketch } else { crate::draw::Style::Colour };
+                                let asked = sess.user_text.to_lowercase();
+                                let budget = if asked.contains("accura") || asked.contains("detail") { crate::draw::ACCURATE_MS } else { crate::draw::BUDGET_MS };
                                 let mut gate = || {
                                     // the user at the mouse or keyboard: wait for a quiet moment, as before any real click
                                     wait_for_gap(sh, em);
@@ -5075,7 +5083,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                                         UserGate::Corrected => Err(crate::draw_run::Halt::NewInstruction),
                                     }
                                 };
-                                crate::paint::draw_in(tgt.hwnd, picture, style, area, &|| stopped(sh), &mut gate, &mut |p| em.send(AgentEvent::Status(format!("Drawing: {p}%"))))
+                                crate::paint::draw_in(tgt.hwnd, picture, style, area, budget, &|| stopped(sh), &mut gate, &mut |p| em.send(AgentEvent::Status(format!("Drawing: {p}%"))))
                             }
                         };
                         // drawing is not thinking time: it stays outside the job's time limit
@@ -5091,7 +5099,10 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                                 let ok = rep.halt.is_none();
                                 (rep.words(), ok)
                             }
-                            Err(e) => (e, false),
+                            Err(e) => {
+                                crate::runlog::line(&format!("draw_picture refused: {e}"));
+                                (e, false)
+                            }
                         };
                         em.send(AgentEvent::Action { step, desc: desc.clone(), ok, ms: started.elapsed().as_millis() });
                         step_actions += 1;

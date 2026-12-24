@@ -69,6 +69,31 @@ fn only_the_free_visible_part_of_a_large_canvas_is_used() {
 }
 
 #[test]
+fn a_dialogs_blue_button_is_seen_and_the_canvas_takes_the_pictures_shape() {
+    let before = RgbImage::from_pixel(1000, 800, image::Rgb([32, 32, 32]));
+    let mut open = before.clone();
+    let mut fill = |x0: u32, x1: u32, y0: u32, y1: u32, c: [u8; 3]| {
+        for y in y0..y1 {
+            for x in x0..x1 {
+                open.put_pixel(x, y, image::Rgb(c));
+            }
+        }
+    };
+    // a colour square (too large), the OK button with its letters, a grey Cancel
+    fill(200, 460, 100, 360, [40, 60, 250]);
+    fill(200, 494, 660, 692, [76, 194, 255]);
+    fill(335, 360, 668, 684, [0, 0, 0]);
+    fill(506, 800, 660, 692, [60, 60, 60]);
+    let p = accent_button(&before, &open, 1.0).unwrap();
+    assert!((p.0 - 346).abs() <= 3 && (p.1 - 676).abs() <= 3, "{p:?}");
+    assert!(accent_button(&before, &before, 1.0).is_none());
+    let view = Rect { x: 76, y: 181, w: 1823, h: 841 };
+    assert_eq!(wanted_size((300, 440), view, 1.0), (570, 840));
+    let wide = wanted_size((1600, 600), view, 1.0);
+    assert!(wide.0 == 1700 && wide.1 == 630, "{wide:?}");
+}
+
+#[test]
 fn palette_names_match_both_spellings() {
     assert_eq!(plain_name("Gray-50%"), plain_name("Grey 50%"));
     assert_eq!(nearest_palette([10, 5, 5]).0, "Black");
@@ -130,7 +155,7 @@ fn live_paint() {
     apps::activate_quiet(HWND(hwnd as *mut _));
     sleep(Duration::from_millis(2500));
     let picture = crate::draw::tests::portrait(300, 440);
-    let report = draw_in(hwnd, &picture, Style::Colour, None, &|| false, &mut || Ok(()), &mut |p| println!("Drawing: {p}%")).expect("a canvas");
+    let report = draw_in(hwnd, &picture, Style::Colour, None, draw::BUDGET_MS, &|| false, &mut || Ok(()), &mut |p| println!("Drawing: {p}%")).expect("a canvas");
     println!("{}\nredone {}", report.words(), report.redone);
     assert_eq!(report.halt, None);
     assert!(report.score.ssim > 0.6, "ssim {}", report.score.ssim);

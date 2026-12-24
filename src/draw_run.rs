@@ -40,6 +40,10 @@ pub trait Board {
     fn capture(&mut self) -> Result<RgbImage, Halt>;
     fn undo(&mut self) -> Result<(), Halt>;
     fn progress(&mut self, percent: u32);
+    /// Screen pixels per unit of brush size, when the app tells it without a test stroke.
+    fn known_scale(&self) -> Option<f32> {
+        None
+    }
 }
 
 pub struct Report {
@@ -126,6 +130,9 @@ fn calibrate(b: &mut dyn Board, size: (i32, i32), notes: &mut Vec<String>) -> Re
             continue;
         }
         if b.set_size(PROBE).is_ok() {
+            if let Some(k) = b.known_scale() {
+                return Ok(Width::PerUnit(k));
+            }
             let t = probe(b, size)?;
             if t >= 8 {
                 return Ok(Width::PerUnit(t as f32 / PROBE as f32));
@@ -184,6 +191,7 @@ struct Run<'a> {
     drawn: usize,
     redone: usize,
     started: Instant,
+    budget: u64,
 }
 
 impl Run<'_> {
@@ -194,7 +202,7 @@ impl Run<'_> {
             if pts.iter().any(|p| p.0 < 0 || p.1 < 0 || p.0 >= self.canvas.0 || p.1 >= self.canvas.1) {
                 return Err(Halt::Failed("a stroke would have left the canvas".into()));
             }
-            if self.started.elapsed().as_millis() as u64 > draw::BUDGET_MS * 3 / 2 {
+            if self.started.elapsed().as_millis() as u64 > self.budget * 3 / 2 {
                 return Err(Halt::Failed("the drawing took too long".into()));
             }
             self.b.ready()?;
@@ -228,7 +236,7 @@ impl Run<'_> {
 }
 
 /// Draw `picture` on the empty canvas of `size` pixels.
-pub fn draw_on(b: &mut dyn Board, size: (i32, i32), picture: &RgbImage, style: Style) -> Report {
+pub fn draw_on(b: &mut dyn Board, size: (i32, i32), picture: &RgbImage, style: Style, budget: u64) -> Report {
     let started = Instant::now();
     let place = draw::fit(picture.dimensions(), Rect { x: 0, y: 0, w: size.0, h: size.1 });
     let target = draw::resize(picture, place.w as u32, place.h as u32);
@@ -247,8 +255,8 @@ pub fn draw_on(b: &mut dyn Board, size: (i32, i32), picture: &RgbImage, style: S
             style = Style::Sketch;
         }
         let brush = |want: f32| width.px(want);
-        let plan = draw::plan(&target, style, draw::BUDGET_MS, &brush);
-        let mut run = Run { b: &mut *b, canvas: size, off: (place.x, place.y), width, done_ms: 0, total_ms: plan.layers.iter().flat_map(|l| &l.passes).flat_map(|p| &p.strokes).map(draw::stroke_ms).sum(), shown: 0, drawn: 0, redone: 0, started };
+        let plan = draw::plan(&target, style, budget, &brush);
+        let mut run = Run { b: &mut *b, canvas: size, off: (place.x, place.y), width, done_ms: 0, total_ms: plan.layers.iter().flat_map(|l| &l.passes).flat_map(|p| &p.strokes).map(draw::stroke_ms).sum(), shown: 0, drawn: 0, redone: 0, started, budget };
         let mut expect = draw::blank(size.0 as u32, size.1 as u32);
         let mut palette = false;
         let result = (|| -> Result<(), Halt> {
