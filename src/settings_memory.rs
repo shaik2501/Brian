@@ -114,12 +114,33 @@ fn edit_delete(ui: &mut Ui) -> (bool, bool) {
     (edit, del)
 }
 
+/// "all 3 facts (note)", or "the only fact".
+fn counted(n: usize, one: &str, note: &str) -> String {
+    let mut words = one.splitn(2, ' ');
+    let (noun, rest) = (words.next().unwrap_or(one), words.next().map_or(String::new(), |r| format!(" {r}")));
+    let mut s = if n == 1 { format!("the only {noun}{rest}") } else { format!("all {n} {noun}s{rest}") };
+    if !note.is_empty() {
+        s.push_str(&format!(" ({note})"));
+    }
+    s
+}
+
+/// "once" for one, else "3 times".
+fn times(n: u32) -> String {
+    if n == 1 { "once".into() } else { format!("{n} times") }
+}
+
+/// The line of a closed entry that has steps; nothing when there are none to count.
+fn steps_line(n: usize) -> String {
+    if n == 0 { String::new() } else { crate::pages::plural(n as u64, "step") }
+}
+
 /// "Delete all" at the bottom of a list, with a confirm step.
-fn delete_all(ui: &mut Ui, st: &mut MemUi, kind: Kind, label: &str, acts: &mut Vec<SAct>) {
+fn delete_all(ui: &mut Ui, st: &mut MemUi, kind: Kind, label: &str, what: &str, acts: &mut Vec<SAct>) {
     ui.add_space(style::S4);
     style::hline(ui);
     if st.confirm_all == Some(kind) {
-        parts::warn(ui, "Delete everything in this list? This cannot be undone.");
+        parts::warn(ui, &format!("Delete {what}? This cannot be undone."));
         ui.horizontal_wrapped(|ui| {
             if style::button(ui, "Cancel", Btn::Secondary, None, true, None).clicked() {
                 st.confirm_all = None;
@@ -160,8 +181,9 @@ fn page(ui: &mut Ui, mem: &MemView, st: &mut MemUi, on: bool, acts: &mut Vec<SAc
     let counts = [mem.facts.iter().map(|g| g.current.len()).sum(), mem.episodes.len(), mem.howtos.len() + routines.len(), mem.short.len(), mem.archived.len()];
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = style::S1;
+        // tighter than the usual capsule, so the five fit on one line at the smallest usual window
         for (i, name) in TABS.iter().enumerate() {
-            if style::capsule(ui, name, Some(counts[i]), st.tab == i).clicked() {
+            if style::capsule_tight(ui, name, Some(counts[i]), st.tab == i).clicked() {
                 st.tab = i;
                 st.confirm_all = None;
             }
@@ -190,11 +212,17 @@ fn page(ui: &mut Ui, mem: &MemView, st: &mut MemUi, on: bool, acts: &mut Vec<SAc
             style::empty_state(ui, "Nothing yet", line);
         }
     }
-    if counts[st.tab] > 0 {
+    // not while searching: it would look as if only what was found goes
+    if q.is_empty() && counts[st.tab] > 0 {
         match st.tab {
-            0 => delete_all(ui, st, Kind::Facts, "Delete all facts", acts),
-            1 => delete_all(ui, st, Kind::Episodes, "Delete all of what you did", acts),
-            2 if !mem.howtos.is_empty() => delete_all(ui, st, Kind::HowTos, "Delete all how-tos", acts),
+            0 => {
+                // every fact goes: the current, the earlier and the archived ones
+                let n = mem.facts.iter().map(|g| g.current.len() + g.history.len()).sum::<usize>() + mem.archived.len();
+                let what = counted(n, "fact", "including earlier and archived ones");
+                delete_all(ui, st, Kind::Facts, "Delete all facts", &what, acts)
+            }
+            1 => delete_all(ui, st, Kind::Episodes, "Delete all of what you did", &counted(mem.episodes.len(), "thing you did", ""), acts),
+            2 if !mem.howtos.is_empty() => delete_all(ui, st, Kind::HowTos, "Delete all how-tos", &counted(mem.howtos.len(), "how-to", "saved routines stay"), acts),
             3 => {
                 ui.add_space(style::S4);
                 style::hline(ui);
@@ -292,14 +320,14 @@ fn howtos(ui: &mut Ui, mem: &MemView, routines: &[crate::routines::Routine], st:
         }
         n += 1;
         let open = st.open.contains(&(st.tab, h.id));
-        if parts::entry(ui, &h.name, &crate::pages::plural(h.steps.len() as u64, "step"), open, |ui| {
+        if parts::entry(ui, &h.name, &steps_line(h.steps.len()), open, |ui| {
             if edit_box(ui, st, Kind::HowTos, h.id, ("Name", "Steps, one on each line"), acts) {
                 return;
             }
             for (i, s) in h.steps.iter().enumerate() {
                 style::body(ui, &format!("{}. {s}", i + 1));
             }
-            style::muted(ui, &format!("Worked {} times, failed {} times", h.success, h.failure));
+            style::muted(ui, &format!("Worked {}, failed {}", times(h.success), times(h.failure)));
             let (ed, del) = edit_delete(ui);
             if ed {
                 st.edit = Some((Kind::HowTos, h.id, h.name.clone(), steps.clone()));
@@ -321,8 +349,8 @@ fn howtos(ui: &mut Ui, mem: &MemView, routines: &[crate::routines::Routine], st:
         // routines have no number of their own: counted down from the top so they never meet a how-to's
         let id = u64::MAX - i as u64;
         let open = st.open.contains(&(st.tab, id));
-        if parts::entry(ui, &clip(&r.command, 90), &crate::pages::plural(r.steps.len() as u64, "step"), open, |ui| {
-            style::muted(ui, &format!("Worked {} times, failed {} times. A routine that fails twice in a row is dropped.", r.ok, r.fails));
+        if parts::entry(ui, &clip(&r.command, 90), &steps_line(r.steps.len()), open, |ui| {
+            style::muted(ui, &format!("Worked {}, failed {}. A routine that fails twice in a row is dropped.", times(r.ok), times(r.fails)));
             if style::button(ui, "Delete", Btn::Danger, None, true, None).clicked() {
                 acts.push(SAct::RoutineDelete(r.key.clone()));
             }

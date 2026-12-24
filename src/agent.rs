@@ -2581,7 +2581,7 @@ fn rule_gate(sh: &Shared, em: &Emitter, acts: &[crate::rules::Act], desc: &str, 
             em.send(AgentEvent::Done { summary: format!("I can't do that: your rule \"{r}\"."), steps, total_ms: t0.elapsed().as_millis() });
             false
         }
-        Verdict::Ask(r) => match ask_yes_no(sh, em, &format!("Your rule says: {r}. Go ahead?")) {
+        Verdict::Ask(r) => match ask_yes_no(sh, em, &format!("Your rule says: {}. Go ahead?", crate::rules::readable(&r))) {
             Some(true) => true,
             Some(false) => {
                 denied_done(em, steps, t0, "Okay, I didn't do that, because of your rule.");
@@ -3548,12 +3548,12 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
         if let Some((effect, what, target)) = crate::rules::voice_add(&user_cmd).filter(|_| !phone_job) {
             let rule = crate::rules::Rule { id: 0, enabled: true, effect, what, target: target.clone() };
             sh.mem_skip.store(true, Ordering::SeqCst);
-            let summary = match ask_yes_no(sh, em, &format!("New rule: {}? Allow adds it, Deny cancels. (Removing a rule is only possible in Settings.)", rule.text())) {
+            let summary = match ask_yes_no(sh, em, &format!("New rule: {}? Allow adds it, Deny cancels. (Removing a rule is only possible in Settings.)", rule.shown())) {
                 Some(true) => {
                     crate::rules::update(|r| {
                         r.add(effect, what, &target);
                     });
-                    format!("Added the rule: {}.", rule.text())
+                    format!("Added the rule: {}.", rule.shown())
                 }
                 _ => "Okay, no rule was added.".to_string(),
             };
@@ -4006,7 +4006,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                 }
                 crate::rules::Verdict::Ask(r) if !cloud_asked => {
                     cloud_asked = true;
-                    match ask_yes_no(sh, em, &format!("Your rule says: {r}. Send this screen to the cloud model?")) {
+                    match ask_yes_no(sh, em, &format!("Your rule says: {}. Send this screen to the cloud model?", crate::rules::readable(&r))) {
                         Some(true) => {}
                         Some(false) => {
                             denied_done(em, steps, t0, "Okay, I didn't send the screen to the cloud model, because of your rule.");

@@ -38,6 +38,8 @@ pub struct ConnUi {
     confirm_remove: Option<String>,
     key_edit: HashMap<String, String>,
     msg: String,
+    /// the review has just opened: bring it into view
+    pub scroll_review: bool,
 }
 
 thread_local! {
@@ -173,14 +175,17 @@ fn list(ui: &mut Ui, st: &mut ConnUi) {
         }
     }
 
-    parts::head(ui, "Add a connector");
-    let has = |st: &ConnUi, id: &str| st.store.connectors.iter().any(|c| c.id == id);
-    for (name, line, id) in [("Firecrawl", "Reads and searches web pages. Needs your own key.", "firecrawl"), ("Windows-MCP", "Extra Windows tools. The powerful ones start off.", "windows_mcp")] {
-        let added = has(st, id);
+    // only the ready-made ones that are not there yet
+    let ready: Vec<_> = [("Firecrawl", "Reads and searches web pages. Needs your own key.", "firecrawl"), ("Windows-MCP", "Extra Windows tools. The powerful ones start off.", "windows_mcp")].into_iter().filter(|r| !st.store.connectors.iter().any(|c| c.id == r.2)).collect();
+    if !ready.is_empty() {
+        parts::head(ui, "Add a connector");
+    }
+    for (name, line, id) in ready {
         style::row(ui, name, line, style::FIELD_W / 2.0, |ui| {
-            if style::button(ui, if added { "Added" } else { "Add" }, Btn::Secondary, None, !added, None).clicked() {
+            if style::button(ui, "Add", Btn::Secondary, None, true, None).clicked() {
                 let c = if id == "firecrawl" { mcp::preset_firecrawl() } else { mcp::preset_windows_mcp() };
                 st.pending = Some((c, None));
+                st.scroll_review = true;
             }
         });
     }
@@ -226,6 +231,7 @@ fn form(ui: &mut Ui, st: &mut ConnUi) {
         };
         let key = if st.key.trim().is_empty() { None } else { Some(st.key.trim().to_string()) };
         st.pending = Some((c, key));
+        st.scroll_review = true;
     }
     review(ui, st);
 }
@@ -234,7 +240,7 @@ fn form(ui: &mut Ui, st: &mut ConnUi) {
 fn review(ui: &mut Ui, st: &mut ConnUi) {
     let Some((c, key)) = st.pending.clone() else { return };
     ui.add_space(style::S3);
-    style::tile(ui, |ui| {
+    let card = ui.scope(|ui| style::tile(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.add(egui::Label::new(style::strong(ui, format!("Add \"{}\"?", c.name), style::T_CARD)).wrap());
         if c.kind == Kind::Stdio {
@@ -251,11 +257,6 @@ fn review(ui: &mut Ui, st: &mut ConnUi) {
         }
         ui.horizontal(|ui| {
             let r = style::button(ui, "Yes, add it", Btn::Primary, None, !exists && !c.id.is_empty(), None);
-            // the review can open below the fold
-            if ui.data_mut(|d| d.get_temp::<String>(egui::Id::new("reviewed"))) != Some(c.id.clone()) {
-                r.scroll_to_me(None);
-                ui.data_mut(|d| d.insert_temp(egui::Id::new("reviewed"), c.id.clone()));
-            }
             if r.clicked() {
                 let mut c = c.clone();
                 if let Some(k) = &key {
@@ -274,10 +275,15 @@ fn review(ui: &mut Ui, st: &mut ConnUi) {
             }
             if style::button(ui, "Cancel", Btn::Secondary, None, true, None).clicked() {
                 st.pending = None;
-                ui.data_mut(|d| d.remove::<String>(egui::Id::new("reviewed")));
             }
         });
-    });
+    }));
+    // it can open below the fold; a card taller than the view shows its top
+    if st.scroll_review {
+        st.scroll_review = false;
+        let tall = card.response.rect.height() > ui.clip_rect().height();
+        card.response.scroll_to_me(tall.then_some(egui::Align::Min));
+    }
 }
 
 fn perm_words(p: Perm) -> &'static str {
@@ -304,7 +310,8 @@ fn open(ui: &mut Ui, st: &mut ConnUi, id: &str) {
     let mut remove = false;
     let (state, col) = status_text(st, &c);
     ui.add(egui::Label::new(RichText::new(state).size(style::T_MUTED).color(col)).wrap());
-    style::muted(ui, &format!("{}  -  {}", if c.kind == Kind::Http { c.url.clone() } else { c.command_line() }, c.privacy));
+    style::muted(ui, &if c.kind == Kind::Http { c.url.clone() } else { c.command_line() });
+    style::muted(ui, &c.privacy);
     style::muted(ui, &match c.last_used {
         Some(t) => format!("Last used {}", crate::history::when(t, crate::memory::Now::system().tz_min)),
         None => "Not used yet".into(),

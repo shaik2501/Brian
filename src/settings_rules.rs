@@ -86,18 +86,34 @@ pub fn apply(r: &mut Rules, c: Change) {
     }
 }
 
+/// Is this rule already in the list? The same thing whatever the capitals or an ".exe".
+fn have_kept(cur: &Rules, effect: Effect, what: What, target: &str, but: Option<u64>) -> bool {
+    let norm = |t: &str| {
+        let t = t.trim().to_lowercase();
+        t.strip_suffix(".exe").unwrap_or(&t).to_string()
+    };
+    cur.rules.iter().any(|r| Some(r.id) != but && r.effect == effect && r.what == what && norm(&r.target) == norm(target))
+}
+
+fn have(cur: &Rules, p: &rules::Preview, words: &str) -> bool {
+    match &p.rule {
+        Some((e, w, t)) => have_kept(cur, *e, *w, t, None),
+        None => cur.text.iter().any(|x| x.trim().to_lowercase() == words.trim().to_lowercase()),
+    }
+}
+
 pub fn show(ui: &mut Ui, cur: &Rules, st: &mut RulesUi) -> Vec<Change> {
     let mut out = Vec::new();
     style::muted(ui, "Rules make Brian stricter. Only you can change them, here.");
     ui.add_space(style::S2);
-    tell(ui, st, &mut out);
+    tell(ui, cur, st, &mut out);
 
     parts::head(ui, "Your rules");
     if cur.rules.is_empty() && cur.text.is_empty() {
         style::muted(ui, "No rules yet. Write one above, or say \"add a rule: never open WhatsApp\".");
     }
     for r in &cur.rules {
-        rule_row(ui, st, Which::Kept(r.id), &r.text(), r.enabled, Some(r), &mut out);
+        rule_row(ui, st, Which::Kept(r.id), &r.shown(), r.enabled, Some(r), &mut out);
     }
     for (i, t) in cur.text.iter().enumerate() {
         rule_row(ui, st, Which::Tried(i), t, cur.text_enabled(i), None, &mut out);
@@ -112,7 +128,7 @@ pub fn show(ui: &mut Ui, cur: &Rules, st: &mut RulesUi) -> Vec<Change> {
         }
     }
     if st.builder {
-        builder(ui, st, &mut out);
+        builder(ui, cur, st, &mut out);
     }
     style::row(ui, "Try a command against your rules", "", style::FIELD_W / 2.0, |ui| {
         if style::link(ui, if st.trying { "Close" } else { "Open" }).clicked() {
@@ -137,7 +153,7 @@ pub fn show(ui: &mut Ui, cur: &Rules, st: &mut RulesUi) -> Vec<Change> {
 }
 
 /// One box, then what Brian would do with those words before they are saved.
-fn tell(ui: &mut Ui, st: &mut RulesUi, out: &mut Vec<Change>) {
+fn tell(ui: &mut Ui, cur: &Rules, st: &mut RulesUi, out: &mut Vec<Change>) {
     let before = st.text.clone();
     let mut add = false;
     ui.add(egui::Label::new(style::strong(ui, "Tell Brian a rule", style::T_BODY)).wrap());
@@ -164,8 +180,16 @@ fn tell(ui: &mut Ui, st: &mut RulesUi, out: &mut Vec<Change>) {
     let Some(t) = st.pending.clone() else { return };
     let p = rules::preview(&t);
     ui.add_space(style::S2);
+    let known = have(cur, &p, &t);
     style::tile(ui, |ui| {
         ui.set_width(ui.available_width());
+        if known {
+            style::body(ui, "You already have this rule.");
+            if style::button(ui, "Cancel", Btn::Secondary, None, true, None).clicked() {
+                st.pending = None;
+            }
+            return;
+        }
         style::body(ui, &p.line);
         ui.horizontal(|ui| {
             if style::button(ui, "Add rule", Btn::Primary, None, true, None).clicked() {
@@ -261,7 +285,7 @@ fn rule_row(ui: &mut Ui, st: &mut RulesUi, which: Which, words: &str, on: bool, 
     style::hline(ui);
 }
 
-fn builder(ui: &mut Ui, st: &mut RulesUi, out: &mut Vec<Change>) {
+fn builder(ui: &mut Ui, cur: &Rules, st: &mut RulesUi, out: &mut Vec<Change>) {
     style::tile(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.add(egui::Label::new(style::strong(ui, if st.editing.is_some() { "Edit the rule" } else { "New rule" }, style::T_BODY)));
@@ -285,8 +309,13 @@ fn builder(ui: &mut Ui, st: &mut RulesUi, out: &mut Vec<Change>) {
             ui.horizontal(pick);
         }
         parts::input(ui, "", &mut st.target, st.what.where_hint(), 1, false);
+        let known = have_kept(cur, st.effect, st.what, &st.target, st.editing) && (!st.target.trim().is_empty() || st.editing.is_none() && st.what != What::Goto && st.what != What::Files);
+        if known {
+            style::muted(ui, "You already have this rule.");
+        }
         ui.horizontal(|ui| {
-            let ok = st.what == What::Goto && !st.target.trim().is_empty() || st.what != What::Goto && (st.what != What::Files || !st.target.trim().is_empty());
+            let filled = st.what == What::Goto && !st.target.trim().is_empty() || st.what != What::Goto && (st.what != What::Files || !st.target.trim().is_empty());
+            let ok = !known && filled;
             if style::button(ui, if st.editing.is_some() { "Save the rule" } else { "Add the rule" }, Btn::Primary, None, ok, None).clicked() {
                 let (e, w, t) = (st.effect, st.what, st.target.clone());
                 out.push(match st.editing.take() {

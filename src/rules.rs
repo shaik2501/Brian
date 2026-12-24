@@ -68,6 +68,10 @@ pub struct Rule {
 }
 
 impl Rule {
+    pub fn shown(&self) -> String {
+        readable(&self.text())
+    }
+
     pub fn text(&self) -> String {
         let t = self.target.trim();
         let any = t.is_empty();
@@ -93,6 +97,17 @@ impl Rule {
             Effect::Ask => format!("Always ask before {}", if body.starts_with("click in any") { "any click".to_string() } else { body }),
         }
     }
+}
+
+/// A rule's sentence as it is shown or said: "Always ask before sending", not "... before send". Display only.
+pub fn readable(sentence: &str) -> String {
+    let Some(rest) = sentence.strip_prefix("Always ask before ") else { return sentence.to_string() };
+    for (verb, ing) in [("open ", "opening "), ("click in ", "clicking in "), ("type in ", "typing in "), ("go to ", "going to "), ("send or submit ", "sending or submitting "), ("send screenshots ", "sending screenshots "), ("buy or pay", "buying or paying"), ("change files ", "changing files "), ("use ", "using ")] {
+        if let Some(x) = rest.strip_prefix(verb) {
+            return format!("Always ask before {ing}{x}");
+        }
+    }
+    sentence.to_string()
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -300,7 +315,7 @@ impl Rules {
         for r in self.rules.iter().filter(|r| r.enabled) {
             let one = Rules { rules: vec![r.clone()], ..Default::default() };
             if !one.explain(command).is_empty() {
-                if r.effect == Effect::Never { stop.push(r.text()) } else { ask.push(r.text()) }
+                if r.effect == Effect::Never { stop.push(r.shown()) } else { ask.push(r.shown()) }
             }
         }
         let mut s = if !stop.is_empty() {
@@ -548,7 +563,7 @@ pub fn preview(text: &str) -> Preview {
         (e, w, as_typed.unwrap_or(t))
     });
     let line = match &rule {
-        Some((e, w, t)) => format!("{}. Brian can't break this rule.", Rule { id: 0, enabled: true, effect: *e, what: *w, target: t.clone() }.text()),
+        Some((e, w, t)) => format!("{}. Brian can't break this rule.", Rule { id: 0, enabled: true, effect: *e, what: *w, target: t.clone() }.shown()),
         None => "Brian will try to follow this, but can't promise.".into(),
     };
     Preview { rule, line }

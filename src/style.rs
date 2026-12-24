@@ -347,13 +347,22 @@ pub fn pill(ui: &mut Ui, label: &str, tone: Tone) -> Response {
 
 /// A capsule tab with an optional count.
 pub fn capsule(ui: &mut Ui, label: &str, count: Option<usize>, chosen: bool) -> Response {
+    capsule_padded(ui, label, count, chosen, S3, "  ")
+}
+
+/// A capsule with less air, for a row of many.
+pub fn capsule_tight(ui: &mut Ui, label: &str, count: Option<usize>, chosen: bool) -> Response {
+    capsule_padded(ui, label, count, chosen, S2, " ")
+}
+
+fn capsule_padded(ui: &mut Ui, label: &str, count: Option<usize>, chosen: bool, pad: f32, between: &str) -> Response {
     let text = match count {
-        Some(n) => format!("{label}  {n}"),
+        Some(n) => format!("{label}{between}{n}"),
         None => label.to_string(),
     };
     let fg = if chosen { ON_PRIMARY() } else { TEXT() };
     let galley = ui.painter().layout_no_wrap(text, regular(T_BODY), fg);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(galley.size().x + 2.0 * S3, BUTTON_H - S1), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(galley.size().x + 2.0 * pad, BUTTON_H - S1), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, chosen, label));
     let p = ui.painter();
     let round = rect.height() / 2.0;

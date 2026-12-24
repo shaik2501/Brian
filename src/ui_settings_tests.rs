@@ -179,6 +179,7 @@ fn every_memory_action_is_on_the_page() {
     assert_eq!(p.took(), [SAct::MemDeleteEntity(2)]);
     p.click("Delete all facts");
     assert!(p.took().is_empty(), "asks first");
+    assert!(p.shows("Delete all 5 facts (including earlier and archived ones)?"), "{:?}", p.texts());
     p.click("Yes, delete all");
     assert_eq!(p.took(), [SAct::MemDeleteAll(Kind::Facts)]);
     // what you did
@@ -194,7 +195,9 @@ fn every_memory_action_is_on_the_page() {
     assert_eq!(p.took(), [SAct::MemDeleteAll(Kind::Episodes)]);
     // how-tos and routines
     p.click("How-tos");
+    assert!(!p.shows("0 steps"), "a routine with no known count shows none");
     p.click_nth("More details", 0);
+    assert!(p.shows("Worked 3 times, failed once"));
     p.click("Edit");
     p.click("Save");
     assert_eq!(p.took(), [SAct::MemEditHowTo(31, "Zebra invoice".into(), vec!["Open the folder".into(), "Attach the newest file".into()])]);
@@ -223,6 +226,10 @@ fn every_memory_action_is_on_the_page() {
     p.frame(vec![]);
     p.frame(vec![]);
     assert!(p.shows("Zebra Editor") && !p.shows("Zebra Sam"));
+    assert!(p.find("Delete all facts").is_empty(), "not while searching");
+    p.click("Short-term");
+    assert!(p.find("Forget recent tasks").is_empty());
+    p.click("Facts");
     p.s.mem_ui.query = "nothing like this".into();
     p.frame(vec![]);
     p.frame(vec![]);
@@ -299,6 +306,42 @@ fn rules_are_switched_edited_deleted_and_tried_from_the_list() {
     assert!(r.rules.len() == 1 && !r.rules[0].enabled);
 }
 
+#[test]
+fn ask_rules_read_as_sentences_and_a_rule_is_not_added_twice() {
+    for (what, target, said) in [
+        (What::Send, "", "Always ask before sending or submitting anything"),
+        (What::Open, "Word", "Always ask before opening Word"),
+        (What::Click, "", "Always ask before any click"),
+        (What::Click, "Word", "Always ask before clicking in Word"),
+        (What::Type, "", "Always ask before typing in any app"),
+        (What::Goto, "example.com", "Always ask before going to example.com"),
+        (What::Pay, "", "Always ask before buying or paying"),
+        (What::Files, "", "Always ask before changing files in any folder"),
+        (What::Cloud, "", "Always ask before sending screenshots to the cloud model"),
+        (What::Tool, "firecrawl", "Always ask before using firecrawl"),
+    ] {
+        let mut r = Rules::default();
+        r.add(Effect::Ask, what, target);
+        assert_eq!(r.rules[0].shown(), said);
+        assert_eq!(crate::answer::verb_for(&r.rules[0].shown()), crate::answer::verb_for(&r.rules[0].text()), "spoken answers are taken as before");
+    }
+    let mut p = Page::new(Section::Rules);
+    for words in ["never open whatsapp", "Ask before sending anything", "always use the second screen for videos"] {
+        p.s.rules_ui.text = words.into();
+        p.s.rules_ui.pending = Some(words.into());
+        p.frame(vec![]);
+        p.frame(vec![]);
+        assert!(p.shows("You already have this rule."), "{words}");
+        assert!(p.find("Add rule").is_empty(), "{words}");
+    }
+    p.s.rules_ui.builder = true;
+    p.s.rules_ui.target = "whatsapp".into();
+    p.frame(vec![]);
+    p.frame(vec![]);
+    p.click("Add the rule");
+    assert_eq!(p.s.rules_ui.sample, Some(rules()));
+}
+
 fn with_connectors() {
     conn::ST.with(|s| {
         let mut c = conn::ConnUi::default();
@@ -332,6 +375,7 @@ fn connectors_are_listed_opened_reviewed_and_removed() {
     assert!(!w.enabled && w.perms.get("PowerShell") == Some(&Perm::Off), "powerful tools start off");
     let mut p = Page::new(Section::Connectors);
     assert!(p.shows("Off, 1 tool") && p.shows("2 tools known"));
+    assert!(!p.shows("Add a connector") && p.find("Add").is_empty() && p.shows("Add another one"), "both are there already");
     p.click("Windows-MCP on");
     assert!(store().connectors[1].enabled);
     p.click("Open Windows-MCP");
@@ -345,7 +389,8 @@ fn connectors_are_listed_opened_reviewed_and_removed() {
     p.click("Trust this connector's read-only hint");
     assert!(store().connectors[0].trust_read_only);
     p.click("Back");
-    // Windows-MCP again: reviewed before it is added
+    // Windows-MCP again: only it is offered, and reviewed before it is added
+    assert!(p.shows("Add a connector") && p.find("Add").len() == 1);
     p.click("Add");
     assert!(p.shows("Brian will run this program") && store().connectors.len() == 1);
     p.click("Cancel");
@@ -538,7 +583,7 @@ fn settings_pictures() {
                     "connectors-review" => conn::ST.with(|c| {
                         let mut c = c.borrow_mut();
                         c.store = mcp::Store::default();
-                        c.pending = Some((mcp::preset_windows_mcp(), None));
+                        (c.pending, c.scroll_review) = (Some((mcp::preset_windows_mcp(), None)), true);
                     }),
                     "skills-empty" => sk::ST.with(|k| k.borrow_mut().dir = Some(skill_dir.join("none"))),
                     "skills-open" => sk::ST.with(|k| k.borrow_mut().view = sk::View::Open("Invoices".into())),
