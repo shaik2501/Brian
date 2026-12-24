@@ -116,7 +116,7 @@ struct Job {
 enum Msg {
     Key(u32, KeyCheck, String),
     /// the check of one saved key
-    KeyAt(u64, KeyCheck),
+    KeyAt(u64, KeyCheck, bool),
     Local(Result<(), String>),
     Speech(Result<(String, String), CheckError>),
     Vad(Result<(), String>),
@@ -730,7 +730,7 @@ impl SetupUi {
                 if let Some(key) = crate::keys::value(&s, *id) {
                     let id = *id;
                     self.keys_ui.said = Some((id, Check::Busy("Checking the key".into())));
-                    self.send(env, move || Msg::KeyAt(id, setup::check_key(&key, &s.model)));
+                    self.send(env, move || Msg::KeyAt(id, setup::check_key(&key, &s.model), false));
                 }
             }
             Act::KeyRename(id, name) => {
@@ -741,35 +741,19 @@ impl SetupUi {
                     Err(e) => self.keys_ui.said = Some((*id, Check::Failed(e, Fix::None))),
                 }
             }
-            Act::KeyUse(id) | Act::KeyRemove(_, Some(id)) if !self.refused(env) => {
-                let remove = match a {
-                    Act::KeyRemove(gone, _) => Some(*gone),
-                    _ => None,
-                };
-                let mut r = Ok(());
-                let mut state = None;
-                self.save_settings(env, |s| {
-                    r = match remove {
-                        Some(gone) => crate::keys::remove(s, gone, Some(*id)),
-                        None => crate::keys::use_key(s, *id),
-                    };
-                    state = crate::keys::rows(s).into_iter().find(|k| k.in_use).map(|k| k.state);
-                });
-                self.keys_ui = Default::default();
-                self.key_check = Check::Idle;
-                match r {
-                    // what is known about the key now in use, never what was known about the last one
-                    Ok(()) => match state {
-                        Some(crate::keys::KeyState::Works) => self.note("key", record::OK),
-                        Some(crate::keys::KeyState::Refused) => self.note("key", "wrong-key"),
-                        _ => {
-                            let d = self.backend.record_dir();
-                            self.record.forget(&d, "key");
-                        }
-                    },
-                    Err(e) => self.keys_ui.said = Some((*id, Check::Failed(e, Fix::None))),
+            Act::KeyUse(id) if !self.refused(env) => {
+                let settings = env.settings.read().unwrap().clone();
+                let refused = crate::keys::rows(&settings).iter().any(|k| k.id == *id && k.state == crate::keys::KeyState::Refused);
+                match crate::keys::value(&settings, *id).filter(|_| refused) {
+                    Some(key) => {
+                        let id = *id;
+                        self.keys_ui.said = Some((id, Check::Busy("Checking the key".into())));
+                        self.send(env, move || Msg::KeyAt(id, setup::check_key(&key, &settings.model), true));
+                    }
+                    None => self.switch_key(env, *id, None),
                 }
             }
+            Act::KeyRemove(gone, Some(next)) if !self.refused(env) => self.switch_key(env, *next, Some(*gone)),
             Act::KeyRemove(id, None) if !self.refused(env) => {
                 let mut r = Ok(());
                 self.save_settings(env, |s| r = crate::keys::remove(s, *id, None));
@@ -782,6 +766,33 @@ impl SetupUi {
             _ => return false,
         }
         true
+    }
+
+    /// Make `id` the key in use, removing `remove` with it if asked.
+    fn switch_key(&mut self, env: &Env, id: u64, remove: Option<u64>) {
+        let mut r = Ok(());
+        let mut state = None;
+        self.save_settings(env, |s| {
+            r = match remove {
+                Some(gone) => crate::keys::remove(s, gone, Some(id)),
+                None => crate::keys::use_key(s, id),
+            };
+            state = crate::keys::rows(s).into_iter().find(|k| k.in_use).map(|k| k.state);
+        });
+        self.keys_ui = Default::default();
+        self.key_check = Check::Idle;
+        match r {
+            // what is known about the key now in use, never what was known about the last one
+            Ok(()) => match state {
+                Some(crate::keys::KeyState::Works) => self.note("key", record::OK),
+                Some(crate::keys::KeyState::Refused) => self.note("key", "wrong-key"),
+                _ => {
+                    let d = self.backend.record_dir();
+                    self.record.forget(&d, "key");
+                }
+            },
+            Err(e) => self.keys_ui.said = Some((id, Check::Failed(e, Fix::None))),
+        }
     }
 
     fn check_local(&mut self, env: &Env) {
@@ -991,7 +1002,7 @@ impl SetupUi {
                         self.keys_ui = Default::default();
                     }
                 }
-                Msg::KeyAt(id, k) => {
+                Msg::KeyAt(id, k, then_use) => {
                     let now = crate::memory::Now::system().unix;
                     let mut in_use = false;
                     self.save_settings(env, |s| {
@@ -1003,7 +1014,12 @@ impl SetupUi {
                         self.note("key", key_word(&k));
                         self.key_check = said.clone();
                     }
-                    self.keys_ui.said = Some((id, said));
+                    self.keys_ui.said = Some((id, said.clone()));
+                    // "Use this key" on a refused one: only now that it passes
+                    if then_use && k.passed() && !self.refused(env) {
+                        self.switch_key(env, id, None);
+                        self.keys_ui.said = Some((id, said));
+                    }
                 }
                 Msg::Local(Ok(())) => {
                     self.key_check = Check::Passed("The local model is ready.".into());

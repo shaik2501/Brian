@@ -64,9 +64,12 @@ fn one(ui: &mut egui::Ui, s: &mut SetupUi, info: &Info, k: &KeyRow, acts: &mut V
             });
         } else if s.keys_ui.removing == Some(k.id) {
             if k.in_use {
-                style::body(ui, &format!("Remove \"{}\"? It is the key in use: choose which key Brian uses instead.", k.name));
+                // a refused key is offered only when there is nothing else
+                let good = info.keys.iter().any(|o| o.id != k.id && o.state != KeyState::Refused);
+                let only = if good { "" } else { " Google refused every other saved key." };
+                style::body(ui, &format!("Remove \"{}\"? It is the key in use: choose which key Brian uses instead.{only}", k.name));
                 ui.horizontal_wrapped(|ui| {
-                    for o in info.keys.iter().filter(|o| o.id != k.id) {
+                    for o in info.keys.iter().filter(|o| o.id != k.id && (!good || o.state != KeyState::Refused)) {
                         if style::button(ui, &format!("Use {} and remove", o.name), Btn::Danger, None, true, None).clicked() {
                             acts.push(Act::KeyRemove(k.id, Some(o.id)));
                         }
@@ -147,5 +150,7 @@ pub(super) fn draw(ui: &mut egui::Ui, s: &mut SetupUi, info: &Info, acts: &mut V
         acts.push(Act::KeyAddOpen);
     }
     status(ui, &s.key_check);
-    style::muted(ui, keys::BACKUP_NOTE);
+    if !info.keys.is_empty() {
+        style::muted(ui, keys::BACKUP_NOTE);
+    }
 }

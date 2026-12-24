@@ -521,3 +521,54 @@ fn the_voice_says_working_only_after_its_own_check() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_refused_key_is_not_offered_and_is_checked_before_use() {
+    let Some((dir, mut s)) = scenario("a_refused_key_is_not_offered_and_is_checked_before_use") else { return };
+    s.onboarded = true;
+    s.api_key = OLD_KEY.into();
+    crate::keys::normalize(&mut s);
+    let spare = crate::keys::add(&mut s, "Spare", KEY).unwrap();
+    let third = crate::keys::add(&mut s, "Third", "pretend-only-key-ccccccccccccccccccccccccZZz3").unwrap();
+    crate::keys::record_check(&mut s, spare, &crate::setup::KeyCheck::WrongKey, 5);
+    let mut sc = Screen::new(&dir, s);
+    sc.page = true;
+    sc.frame(vec![]);
+    let key = |sc: &Screen| sc.env.settings.read().unwrap().api_key.clone();
+    sc.click("Change key");
+    sc.click_nth("Remove", 0);
+    sc.wait("choose which key Brian uses instead");
+    assert!(sc.button("Use Third and remove").is_some() && sc.button("Use Spare and remove").is_none());
+    assert!(!sc.text().contains("refused every other"));
+    sc.click("Keep it");
+    // Google still refuses it: it does not become the key in use
+    REJECT.store(true, Ordering::SeqCst);
+    sc.click_nth("Use this key", 0);
+    sc.wait("Google does not accept this key");
+    assert_eq!(key(&sc), OLD_KEY);
+    REJECT.store(false, Ordering::SeqCst);
+    sc.click_nth("Use this key", 0);
+    sc.wait("The key works.");
+    assert_eq!(key(&sc), KEY);
+    // only refused ones left: the question says so
+    {
+        let mut live = sc.env.settings.write().unwrap();
+        let main = crate::keys::rows(&live)[0].id;
+        crate::keys::record_check(&mut live, main, &crate::setup::KeyCheck::WrongKey, 6);
+        crate::keys::record_check(&mut live, third, &crate::setup::KeyCheck::WrongKey, 6);
+    }
+    sc.click_nth("Remove", 1);
+    sc.wait("Google refused every other saved key.");
+}
+
+#[test]
+fn the_backup_note_waits_for_a_saved_key() {
+    let dir = std::env::temp_dir().join(format!("brian-backup-note-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sc = Screen::new(&dir, Settings::default());
+    assert!(!sc.text().contains(crate::keys::BACKUP_NOTE));
+    let mut s = Settings { api_key: "made-up-key-AAAA1111".into(), ..Default::default() };
+    crate::keys::normalize(&mut s);
+    assert!(Screen::new(&dir, s).text().contains(crate::keys::BACKUP_NOTE));
+    let _ = std::fs::remove_dir_all(&dir);
+}
