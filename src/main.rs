@@ -63,6 +63,7 @@ mod brain;
 mod chatjob;
 mod fields;
 mod guard;
+mod helpers;
 mod keyflow;
 mod local;
 mod perms;
@@ -331,6 +332,7 @@ fn main() -> anyhow::Result<()> {
         }
     };
     install_session_end_logger();
+    helpers::clean_up_at_start(&settings);
     apps::start_foreground_tracker();
     if tour_dir.is_none() {
         stt::start(&settings);

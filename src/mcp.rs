@@ -308,6 +308,7 @@ impl Client {
                     cmd.env("API_KEY", k);
                 }
                 let mut child = cmd.spawn().map_err(|e| anyhow!("could not start {}: {e}", c.command))?;
+                crate::helpers::tie(&child, &c.command);
                 let stdin = child.stdin.take().ok_or_else(|| anyhow!("no stdin"))?;
                 let stdout = child.stdout.take().ok_or_else(|| anyhow!("no stdout"))?;
                 let pending: Pending = Arc::new(Mutex::new(HashMap::new()));

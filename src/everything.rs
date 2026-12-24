@@ -114,7 +114,7 @@ fn ensure_running(s: &mut State) -> bool {
     }
     let mut c = Command::new(dir().join("everything.exe"));
     hidden(c.arg("-startup").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()));
-    if c.spawn().is_err() {
+    if c.spawn().map(|child| crate::helpers::tie(&child, "everything.exe")).is_err() {
         s.failed_until = Some(Instant::now() + Duration::from_secs(300));
         return false;
     }
