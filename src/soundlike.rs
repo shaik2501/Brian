@@ -277,10 +277,46 @@ pub fn best(query: &str, candidates: &[&str], min: f32) -> Best {
 /// "all small", "small letters", "lowercase" -> Some(true); "capital", "big letters", "uppercase" -> Some(false).
 pub fn case_word(text: &str) -> Option<bool> {
     let w = words(text);
-    let has = |x: &[&str]| w.iter().any(|t| x.contains(&t.as_str()));
-    let lower = has(&["small", "lowercase"]) || w.windows(2).any(|p| p[0] == "lower" && p[1] == "case");
-    let upper = has(&["capital", "capitals", "uppercase", "big"]) || w.windows(2).any(|p| p[0] == "upper" && p[1] == "case");
-    (lower != upper).then_some(lower)
+    let mut said: Option<bool> = None;
+    for i in 0..w.len() {
+        let next = w.get(i + 1).map(String::as_str);
+        let lower = match w[i].as_str() {
+            "small" | "lowercase" => true,
+            "lower" if next == Some("case") => true,
+            "capital" | "capitals" | "uppercase" | "big" => false,
+            "upper" if next == Some("case") => false,
+            _ => continue,
+        };
+        // "not the capital one" means the small one
+        let meant = lower != w[i.saturating_sub(3)..i].iter().any(|t| t == "not");
+        if said.is_some_and(|s| s != meant) {
+            return None;
+        }
+        said = Some(meant);
+    }
+    said
+}
+
+/// An answer that does nothing but tell two names apart: "the one with all small" (Some(Some(true))), "not the small
+/// one" (Some(Some(false))), "no, the other one" (Some(None)). Any other word ("the small window") makes it none.
+pub fn twin_answer(text: &str) -> Option<Option<bool>> {
+    const ONLY: &[&str] = &["the", "one", "that", "is", "it", "its", "with", "all", "in", "letters", "letter", "please", "no", "not", "other", "small", "lowercase", "lower", "case", "capital", "capitals", "uppercase", "upper", "big", "i", "want", "meant", "mean", "use", "choose", "pick", "take", "go", "profile", "account", "um", "uh", "written", "spelt", "spelled", "and", "but"];
+    let w = words(text);
+    if w.is_empty() || !w.iter().all(|t| t.chars().count() == 1 || ONLY.contains(&t.as_str())) {
+        return None;
+    }
+    let has = |x: &str| w.iter().any(|t| t == x);
+    match case_word(text) {
+        Some(lower) => Some(Some(lower)),
+        None if has("other") && !has("not") => Some(None),
+        None => None,
+    }
+}
+
+/// The names that have a twin differing only in capitals, and among them those of the asked case.
+pub fn twins_of_case(names: &[&str], lower: bool) -> (bool, Vec<usize>) {
+    let twins: Vec<usize> = (0..names.len()).filter(|i| (0..names.len()).any(|j| j != *i && same_name(names[*i], names[j]) && names[*i] != names[j])).collect();
+    (!twins.is_empty(), twins.into_iter().filter(|i| small(names[*i]) == lower).collect())
 }
 
 /// The words that only tell the case: taken out before names are compared.

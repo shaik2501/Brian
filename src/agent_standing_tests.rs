@@ -89,6 +89,11 @@ fn two_names_differing_in_capitals_are_asked_and_no_means_no() {
     assert_eq!(k.rules().chrome.unwrap().dir, "Profile 2");
     done(step(&mut k, "use Devlin from now on", &["yes"]).0);
     assert_eq!(k.rules().chrome.unwrap().dir, "Profile 3");
+    // "the other one" of the offered twin, said at the confirmation
+    for (command, answer, want) in [("always use the marlow finch profile with all small", "no, the other one", "Profile 2"), ("always use the marlow finch profile with all small", "not the small one", "Profile 2"), ("always use the marlow finch profile with capital M", "the lowercase one please", "Profile 1")] {
+        done(step(&mut k, command, &[answer]).0);
+        assert_eq!(k.rules().chrome.unwrap().dir, want, "{answer}");
+    }
     // another one chosen at the confirmation
     done(step(&mut k, "from now on use Devlin in Chrome", &["Choose another", "Profile with all small"]).0);
     // with a job in the same sentence the job is left to do

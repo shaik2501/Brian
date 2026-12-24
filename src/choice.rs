@@ -90,6 +90,22 @@ pub fn classify_how(text: &str, choices: &[String]) -> (Reply, bool) {
     if toks.len() <= 4 && CANCEL.iter().any(|c| key == *c || key.starts_with(&format!("{c} "))) {
         return (Reply::Cancel, false);
     }
+    // only which of two twins: the one of that case, when the whole list has exactly one such
+    match soundlike::twin_answer(text) {
+        // "the other one" says which only to who knows what was just offered
+        Some(None) => return free(),
+        Some(Some(lower)) => {
+            let shown: Vec<&str> = names.iter().map(|n| bare(n)).collect();
+            let (any, fits) = soundlike::twins_of_case(&shown, lower);
+            if any {
+                return match fits.as_slice() {
+                    [one] => (Reply::Choice(*one), false),
+                    _ => free(),
+                };
+            }
+        }
+        None => {}
+    }
     let core: Vec<String> = toks.iter().filter(|t| !FILLER.contains(&t.as_str())).cloned().collect();
     if core.is_empty() {
         return free();
@@ -174,6 +190,45 @@ pub fn asks_for_secret(names: &[&str]) -> bool {
 pub fn ask_again_line(choices: &[String], close: &[usize]) -> String {
     let names: Vec<&str> = close.iter().filter_map(|i| choices.get(*i)).map(|s| s.as_str()).collect();
     format!("I wasn't sure which one you meant: {}. Please say or tap one.", names.join(" or "))
+}
+
+#[cfg(test)]
+mod twin_answer_tests {
+    use super::*;
+
+    #[test]
+    fn natural_ways_of_telling_twins_apart() {
+        let small = ["the one with all small", "the one that is all small letters", "the small one", "the lowercase one please", "not the capital one", "not the big one", "the lower case one", "all small"];
+        let big = ["the one with the capital M", "with the big letters", "the capital one", "not the small one", "no, the uppercase one", "capital M please"];
+        for (a, b) in [("marlow finch", "Marlow Finch"), ("Marlow Finch", "marlow finch")] {
+            let at = |want: &str, list: &[&str]| list.iter().position(|n| *n == want).unwrap();
+            for list in [vec![a, b], vec!["Devlin", a, "Orvin", b], vec!["Devlin", a, b]] {
+                let c: Vec<String> = list.iter().map(|s| s.to_string()).collect();
+                for t in small {
+                    assert_eq!(classify(t, &c), Reply::Choice(at("marlow finch", &list)), "{t} {list:?}");
+                }
+                for t in big {
+                    assert_eq!(classify(t, &c), Reply::Choice(at("Marlow Finch", &list)), "{t} {list:?}");
+                }
+            }
+        }
+        // as the save question lists them
+        let labels = ["marlow finch (no colour) number 1".to_string(), "Marlow Finch (no colour) number 2".to_string()];
+        assert_eq!(classify("the small one", &labels), Reply::Choice(0));
+    }
+
+    #[test]
+    fn what_must_not_pick_a_twin() {
+        let c: Vec<String> = ["marlow finch", "Marlow Finch", "Devlin"].iter().map(|s| s.to_string()).collect();
+        for t in ["a small video", "the small window", "open the big folder", "small screen please", "the capital of France", "play the lowercase song", "no, the other one", "the other one", "small and capital"] {
+            assert!(!matches!(classify(t, &c), Reply::Choice(_)), "{t}: {:?}", classify(t, &c));
+        }
+        // two pairs of twins: which pair is not said
+        let two: Vec<String> = ["robin", "Robin", "devlin", "Devlin"].iter().map(|s| s.to_string()).collect();
+        assert!(!matches!(classify("the small one", &two), Reply::Choice(_)));
+        // no twins: nothing to tell apart
+        assert!(!matches!(classify("the small one", &["Ivy".to_string(), "Nook".to_string()]), Reply::Choice(_)));
+    }
 }
 
 #[cfg(test)]

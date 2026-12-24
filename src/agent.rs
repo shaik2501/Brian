@@ -2197,6 +2197,18 @@ fn saved_profile(sh: &Shared, em: &Emitter, saved: &crate::rules::ChromeProfile,
     Some(picked.dir)
 }
 
+/// The profile meant by an answer that only tells twins apart, when `offered` has exactly one twin.
+fn other_twin(answer: &str, offered: &crate::profiles::Profile, all: &[crate::profiles::Profile]) -> Option<crate::profiles::Profile> {
+    let says = crate::soundlike::twin_answer(answer)?;
+    let twins: Vec<&crate::profiles::Profile> = all.iter().filter(|p| crate::soundlike::same_name(&p.name, &offered.name)).collect();
+    let [a, b] = twins[..] else { return None };
+    let other = if a.dir == offered.dir { b } else { a };
+    match says {
+        None => Some(other.clone()),
+        Some(lower) => twins.iter().find(|p| p.name.starts_with(char::is_lowercase) == lower).map(|p| (*p).clone()),
+    }
+}
+
 /// A clear yes to "shall I remember this". Anything else saves nothing.
 fn said_yes(a: &Asked) -> bool {
     match a {
@@ -2313,6 +2325,11 @@ fn save_profile(sh: &Shared, em: &Emitter, keep: &mut dyn Keep, line: &str, all:
                 None => return not_saved(),
             },
             a if said_yes(&a) => {}
+            // "no, the other one", "not the capital one": the twin of the one offered
+            Asked::Text(t) => match other_twin(&t, &picked, all) {
+                Some(p) => picked = p,
+                None => return not_saved(),
+            },
             _ => return not_saved(),
         }
     }
