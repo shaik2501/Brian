@@ -383,7 +383,7 @@ fn key_step(ui: &mut egui::Ui, s: &mut SetupUi, info: &Info, acts: &mut Vec<Act>
         if view::button(ui, "Check key", view::Btn::Primary, None, can, None).clicked() || (enter && can) {
             acts.push(Act::CheckKey);
         }
-        ui.checkbox(&mut s.show_key, "Show");
+        show_toggle(ui, &mut s.show_key);
         if info.reopened && small_button(ui, "Cancel", true) {
             acts.push(Act::CancelKey);
         }
@@ -401,6 +401,14 @@ fn key_step(ui: &mut egui::Ui, s: &mut SetupUi, info: &Info, acts: &mut Vec<Act>
         if small_button(ui, "Check local model", !s.key_check.busy()) {
             acts.push(Act::CheckLocal);
         }
+    }
+}
+
+/// "Show" beside a key field.
+fn show_toggle(ui: &mut egui::Ui, on: &mut bool) {
+    crate::style::toggle(ui, on, "Show", true);
+    if ui.add(egui::Label::new("Show").sense(egui::Sense::click())).clicked() {
+        *on = !*on;
     }
 }
 
@@ -423,13 +431,17 @@ fn speech_choice(ui: &mut egui::Ui, s: &SetupUi, info: &Info, acts: &mut Vec<Act
     }
 }
 
-fn mic_step(ui: &mut egui::Ui, s: &SetupUi, info: &Info, acts: &mut Vec<Act>) {
+/// `later`: draw "Do this later" beside the step's button.
+fn mic_step(ui: &mut egui::Ui, s: &SetupUi, info: &Info, acts: &mut Vec<Act>, later: &mut bool) {
     text(ui, "Pick a microphone, press Test and say a few words. Brian shows what it heard. The recording stays on this computer and is thrown away.");
     if info.mics.is_empty() {
         status(ui, &Check::Failed("No microphone was found. Plug one in, or do this later and type your commands.".into(), Fix::None));
-        if small_button(ui, "Check again", true) {
-            acts.push(Act::Recheck);
-        }
+        ui.horizontal(|ui| {
+            if small_button(ui, "Check again", true) {
+                acts.push(Act::Recheck);
+            }
+            later_button(ui, later, acts);
+        });
         return;
     }
     let cur = if info.mic.is_empty() { "Default microphone".to_string() } else { info.mic.clone() };
@@ -444,18 +456,27 @@ fn mic_step(ui: &mut egui::Ui, s: &SetupUi, info: &Info, acts: &mut Vec<Act>) {
             }
         }
     });
-    if s.recording.is_some() {
-        if view::button(ui, "Stop", view::Btn::Primary, Some(view::Icon::Square), true, Some(96.0)).clicked() {
-            acts.push(Act::StopMic);
+    ui.horizontal(|ui| {
+        if s.recording.is_some() {
+            if view::button(ui, "Stop", view::Btn::Primary, Some(view::Icon::Square), true, Some(96.0)).clicked() {
+                acts.push(Act::StopMic);
+            }
+        } else if view::button(ui, "Test", view::Btn::Primary, Some(view::Icon::Mic), !s.mic.busy(), Some(96.0)).clicked() {
+            acts.push(Act::TestMic);
         }
-    } else if view::button(ui, "Test", view::Btn::Primary, Some(view::Icon::Mic), !s.mic.busy(), Some(96.0)).clicked() {
-        acts.push(Act::TestMic);
-    }
+        later_button(ui, later, acts);
+    });
     status(ui, &s.mic);
     if let Check::Failed(_, Fix::MicPrivacy) = s.mic {
         if small_button(ui, "Open microphone settings", true) {
             acts.push(Act::Open("ms-settings:privacy-microphone"));
         }
+    }
+}
+
+fn later_button(ui: &mut egui::Ui, later: &bool, acts: &mut Vec<Act>) {
+    if *later && small_button(ui, "Do this later", true) {
+        acts.push(Act::Later);
     }
 }
 
@@ -526,7 +547,7 @@ fn content(ui: &mut egui::Ui, s: &mut SetupUi, info: &Info, step: Step, acts: &m
             }
             install_part(ui, s, step, &s.speech_missing, &s.speech, info, acts);
         }
-        Step::Mic => mic_step(ui, s, info, acts),
+        Step::Mic => mic_step(ui, s, info, acts, &mut false),
         Step::Vad => {
             text(ui, "Hands-free listening lets you say \"Brian\" instead of pressing a key. It needs a small voice detector.");
             install_part(ui, s, step, &s.vad_missing, &s.vad, info, acts);

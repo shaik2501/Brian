@@ -441,10 +441,14 @@ fn first_run_has_every_step_in_order_and_no_other_way_out() {
     let fresh = Marks::default();
     assert_eq!(first_run::look(Step::Key, Step::Key, &fresh), first_run::Look::Now);
     for step in &Step::ALL[1..] {
-        assert_eq!(first_run::look(*step, Step::Key, &fresh), first_run::Look::Later, "{step:?}");
+        assert_eq!(first_run::look(*step, Step::Key, &fresh), first_run::Look::Ahead, "{step:?}");
         assert!(!fresh.can_open(*step), "{step:?} cannot be opened before the key");
     }
-    assert_eq!(first_run::ring_text(Step::Speech), "2 of 5");
+    assert_eq!(first_run::ring_text(Step::Key, &fresh), "0 of 5 done");
+    let mut one = Marks::default();
+    one.passed[Step::Key.index()] = true;
+    one.later[Step::Speech.index()] = true;
+    assert_eq!(first_run::ring_text(Step::Mic, &one), "1 of 5 done", "a skipped step is not a finished one");
     for p in [Page::Activity, Page::Setup, Page::Settings] {
         assert!(super::super::page_while(true, p) == Page::Home, "no other page during the first run");
         assert!(super::super::page_while(false, p) == p, "a finished setup never sees the first run in the way");

@@ -17,15 +17,22 @@ fn plain(step: Step) -> &'static str {
 /// The steps the ring counts: every one but Ready.
 const COUNTED: usize = 5;
 
-pub(super) fn ring_text(step: Step) -> String {
-    format!("{} of {COUNTED}", (step.index() + 1).min(COUNTED))
+/// How many steps are finished: passed checks, and Extras once Ready is reached. A skipped one is not.
+pub(super) fn finished(current: Step, marks: &Marks) -> usize {
+    Step::ALL.iter().take(COUNTED).filter(|s| look(**s, current, marks) == Look::Done).count()
+}
+
+pub(super) fn ring_text(current: Step, marks: &Marks) -> String {
+    format!("{} of {COUNTED} done", finished(current, marks))
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Look {
     Done,
     Now,
-    Later,
+    /// not reached yet
+    Ahead,
+    /// left with "Do this later"
     Skipped,
 }
 
@@ -40,7 +47,17 @@ pub(super) fn look(step: Step, current: Step, marks: &Marks) -> Look {
     } else if step == Step::Extras && current == Step::Ready {
         Look::Done
     } else {
-        Look::Later
+        Look::Ahead
+    }
+}
+
+/// The word at the right of a step's card: nothing for a step not reached, but the one that comes next.
+fn state_word(step: Step, current: Step, look: Look) -> &'static str {
+    match look {
+        Look::Done => "Done",
+        Look::Skipped => "Skipped for now",
+        Look::Ahead if step.index() == current.index() + 1 => "Next up",
+        Look::Now | Look::Ahead => "",
     }
 }
 
@@ -69,7 +86,7 @@ fn head(ui: &mut egui::Ui, s: &SetupUi, step: Step, look: Look, can_open: bool) 
         Look::Done => result(s, step).unwrap_or(plain(step)),
         _ => plain(step),
     };
-    let grey = look == Look::Later;
+    let grey = look == Look::Ahead;
     let p = ui.painter();
     if resp.has_focus() || (open && resp.hovered()) {
         p.rect_filled(rect, style::R_TILE, TILE());
@@ -85,12 +102,7 @@ fn head(ui: &mut egui::Ui, s: &SetupUi, step: Step, look: Look, can_open: bool) 
             p.text(c, egui::Align2::CENTER_CENTER, (step.index() + 1).to_string(), style::semi(ui, style::T_BODY), col);
         }
     }
-    let word = match look {
-        Look::Done => "Done",
-        Look::Skipped => "Do this later",
-        Look::Now => "",
-        Look::Later => "Later",
-    };
+    let word = state_word(step, s.step, look);
     let x = rect.left() + style::S6 * 2.0;
     let word = ui.painter().layout_no_wrap(word.to_string(), style::regular(style::T_MUTED), if look == Look::Done { SUCCESS() } else { MUTED() });
     let width = rect.right() - style::S3 - word.size().x - style::S3 - x;
@@ -116,7 +128,7 @@ fn head(ui: &mut egui::Ui, s: &SetupUi, step: Step, look: Look, can_open: bool) 
 pub(super) fn draw(ui: &mut egui::Ui, s: &mut SetupUi, info: &Info) -> Vec<Act> {
     let mut acts = Vec::new();
     let current = s.step;
-    egui::ScrollArea::vertical().id_salt("first-run").auto_shrink([false, false]).show(ui, |ui| {
+    egui::ScrollArea::vertical().id_salt("first-run").animated(false).auto_shrink([false, false]).show(ui, |ui| {
         let w = ui.available_width().min(style::COLUMN_W);
         let side = (ui.available_width() - w) / 2.0;
         ui.add_space(style::S1);
@@ -132,9 +144,11 @@ pub(super) fn draw(ui: &mut egui::Ui, s: &mut SetupUi, info: &Info) -> Vec<Act> 
                     ui.allocate_ui(Vec2::new(room, style::ICON_CIRCLE), |ui| {
                         ui.set_width(room);
                         style::heading(ui, "Let's set up Brian. It takes a few minutes.", style::T_SECTION);
+                        style::muted(ui, &ring_text(current, &info.marks));
                     });
-                    let done = current.index().min(COUNTED);
-                    style::ring(ui, done as f32 / COUNTED as f32, ACCENT(), &ring_text(current), style::ICON_CIRCLE + style::S3).widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, ring_text(current)));
+                    let done = finished(current, &info.marks);
+                    let says = ring_text(current, &info.marks);
+                    style::ring(ui, done as f32 / COUNTED as f32, ACCENT(), &done.to_string(), style::ICON_CIRCLE + style::S3).widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, says.clone()));
                 });
                 if let Some(n) = s.notice {
                     status(ui, &Check::Failed(n.to_string(), Fix::None));
@@ -168,13 +182,25 @@ fn step_body(ui: &mut egui::Ui, s: &mut SetupUi, info: &Info, acts: &mut Vec<Act
     if let Some(l) = &info.line {
         status(ui, l);
     }
-    // the last button is above the list, so it is in view without scrolling
-    if step == Step::Ready && style::button(ui, "Start using Brian", Btn::Primary, None, info.marks.can_finish(), None).clicked() {
-        acts.push(Act::Finish);
+    // the last button is above the list
+    let mut main = None;
+    if step == Step::Ready {
+        let r = style::button(ui, "Start using Brian", Btn::Primary, None, info.marks.can_finish(), None);
+        if r.clicked() {
+            acts.push(Act::Finish);
+        }
+        main = Some(r.rect);
     }
-    content(ui, s, info, step, acts);
     let i = step.index();
-    ui.horizontal(|ui| {
+    let skippable = step.id().is_some() && !info.marks.passed[i];
+    // the microphone's Test button has "Do this later" beside it
+    let mut later = step == Step::Mic && skippable;
+    if step == Step::Mic {
+        mic_step(ui, s, info, acts, &mut later);
+    } else {
+        content(ui, s, info, step, acts);
+    }
+    let row = ui.horizontal(|ui| {
         match step {
             Step::Ready => {}
             Step::Extras => {
@@ -188,10 +214,18 @@ fn step_body(ui: &mut egui::Ui, s: &mut SetupUi, info: &Info, acts: &mut Vec<Act
                         acts.push(Act::Go(Step::ALL[i + 1]));
                     }
                 }
-                if step.id().is_some() && !info.marks.passed[i] && style::button(ui, "Do this later", Btn::Secondary, None, true, None).clicked() {
+                if skippable && step != Step::Mic && style::button(ui, "Do this later", Btn::Secondary, None, true, None).clicked() {
                     acts.push(Act::Later);
                 }
             }
         }
     });
+    // a newly opened step: its button comes into view on a small window
+    let shown = egui::Id::new("first_run_shown");
+    if ui.data_mut(|d| d.get_temp::<usize>(shown)) != Some(i) {
+        ui.data_mut(|d| d.insert_temp(shown, i));
+        let target = main.unwrap_or(row.response.rect).expand(style::S3);
+        ui.scroll_to_rect(target, None);
+        ui.ctx().request_repaint();
+    }
 }
