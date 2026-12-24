@@ -74,7 +74,7 @@ If a speech program says Windows is missing a runtime, the setup offers Microsof
 
 **Push to talk.** Hold **F9**, speak, then let go. You can change the key in Settings, General, "Talk key".
 
-**Hands-free listening.** Needs Whisper, the Silero VAD file and ONNX Runtime. Press **Start listening**, or tap F9 twice.
+**Hands-free listening.** Needs Whisper, the Silero VAD file and ONNX Runtime. Press **Start listening**, or tap F9 twice. While it is on, the bubble is a liquid bubble that ripples when you speak; the star comes back when listening ends.
 
 - Start each command with "Brian". For example, "Brian, open Notepad."
 - If Brian asks a question, you can usually answer without the name.

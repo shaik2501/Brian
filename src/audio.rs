@@ -424,6 +424,13 @@ impl Recorder {
 
 /// A microphone stream of its own for listening without the key: only the last second and a half is ever in memory,
 /// and it does not disturb the talk key's recordings.
+/// How loud the hands-free stream is right now (RMS), as f32 bits. One number for the bubble; no sound is kept.
+static STREAM_LEVEL: AtomicU32 = AtomicU32::new(0);
+
+pub fn listening_level() -> f32 {
+    f32::from_bits(STREAM_LEVEL.load(Ordering::Relaxed))
+}
+
 pub struct Stream16k {
     engine: Engine,
     cursor: u64,
@@ -439,8 +446,10 @@ impl Stream16k {
     /// The sound since the last call, at 16 kHz; None when the stream has failed.
     pub fn read(&mut self) -> Option<Vec<f32>> {
         if self.engine.shared.failed.load(Ordering::SeqCst) {
+            STREAM_LEVEL.store(0, Ordering::Relaxed);
             return None;
         }
+        STREAM_LEVEL.store(self.engine.shared.level.load(Ordering::Relaxed), Ordering::Relaxed);
         let b = self.engine.shared.buf.lock().unwrap();
         let from = (self.cursor.saturating_sub(b.base) as usize).min(b.samples.len());
         let part = b.samples[from..].to_vec();
@@ -452,6 +461,7 @@ impl Stream16k {
 
 impl Drop for Stream16k {
     fn drop(&mut self) {
+        STREAM_LEVEL.store(0, Ordering::Relaxed);
         let _ = self.engine.stop_tx.send(());
     }
 }

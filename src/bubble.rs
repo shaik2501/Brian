@@ -8,14 +8,14 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use tiny_skia::{
-    Color, FillRule, GradientStop, LinearGradient, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapPaint,
+    Color, FillRule, FilterQuality, GradientStop, LinearGradient, LineCap, LineJoin, Paint, PathBuilder, Pattern, Pixmap, PixmapPaint,
     Point, RadialGradient, SpreadMode, Stroke, Transform,
 };
 use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW, MonitorFromPoint, ReleaseDC,
-    SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
+    SelectObject, HDC, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
     HBITMAP, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -214,22 +214,53 @@ pub struct Look {
     pub sq: (f32, f32),  // squash scale
     pub alpha: f32,
     pub scale: f32, // whole-logo scale about the centre
-    pub mic: f32,   // ring shown while listening without the key (0 = none)
 }
 
 impl Default for Look {
     fn default() -> Self {
-        Look { t: 1.0, rot: 0.0, orb: 1.0, eye_h: 1.0, blink: 0.0, happy: false, look: (0.0, 0.0), off: (0.0, 0.0), sq: (1.0, 1.0), alpha: 1.0, scale: 1.0, mic: 0.0 }
+        Look { t: 1.0, rot: 0.0, orb: 1.0, eye_h: 1.0, blink: 0.0, happy: false, look: (0.0, 0.0), off: (0.0, 0.0), sq: (1.0, 1.0), alpha: 1.0, scale: 1.0 }
     }
 }
 
 /// Everything the idle picture and its place depend on, in steps too small to see: equal keys, nothing to redraw.
-fn frame_key(l: &Look, pos: (i32, i32), alpha: f32) -> [i32; 17] {
+/// `liquid` is `still_liquid` of the liquid bubble that does not move by itself (0 = the star).
+fn frame_key(l: &Look, pos: (i32, i32), alpha: f32, liquid: i32) -> [i32; 17] {
     let q = |v: f32, steps: f32| (v * steps).round() as i32;
     [
         q(l.t, 1000.0), q(l.rot, 10.0), q(l.orb, 500.0), q(l.eye_h, 500.0), q(l.blink, 100.0), l.happy as i32, q(l.look.0, 10.0), q(l.look.1, 10.0),
-        q(l.off.0, 10.0), q(l.off.1, 10.0), q(l.sq.0, 500.0), q(l.sq.1, 500.0), q(l.scale, 1000.0), q(l.mic, 64.0), q(alpha, 255.0), pos.0, pos.1,
+        q(l.off.0, 10.0), q(l.off.1, 10.0), q(l.sq.0, 500.0), q(l.sq.1, 500.0), q(l.scale, 1000.0), liquid, q(alpha, 255.0), pos.0, pos.1,
     ]
+}
+
+// ---- how often a frame is drawn ----
+
+/// About 60 frames a second: something moves quickly.
+const FAST_MS: u64 = 15;
+/// The liquid bubble while it is quiet: a slow ripple, drawn about 16 times a second (listening can last hours).
+const QUIET_MS: u64 = 60;
+/// Mic level (after the noise gate) from which someone is speaking.
+const SPEECH: f32 = 0.06;
+
+/// Time from one frame to the next. `lively`: melting, speech, a job, a drag, a blink or another short animation.
+fn frame_ms(liquid: bool, lively: bool) -> u64 {
+    if liquid && !lively { QUIET_MS } else { FAST_MS }
+}
+
+/// The hands-free stream's RMS as the bubble's level: the talk key's gain, with the hum of a quiet room cut off.
+fn standby_level(rms: f32) -> f32 {
+    ((rms * 4.0 - 0.04) / 0.96).clamp(0.0, 1.0)
+}
+
+/// What can change the picture of a liquid bubble that stands still (Windows animations off).
+fn still_liquid(level: f32) -> i32 {
+    1 + (level.clamp(0.0, 1.0) * 64.0).round() as i32
+}
+
+/// Sleep, but come back at once for a mouse message, so clicks and dragging stay quick at a low frame rate.
+unsafe fn wait_ms(ms: u64) {
+    unsafe {
+        MsgWaitForMultipleObjects(None, false, ms as u32, QS_ALLINPUT);
+    }
 }
 
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
@@ -306,11 +337,110 @@ pub(crate) fn star_path(r: f32, q: f32, rot_deg: f32) -> tiny_skia::Path {
     pb.finish().unwrap()
 }
 
+/// How far (logical px) the outline may move before the blob's cached shadow is drawn again.
+const SHADOW_SLACK: f32 = 1.5;
+
+/// The soft shadow under `path`: stacked translucent strokes, offset downward (no glow).
+fn draw_shadow(pm: &mut Pixmap, path: &tiny_skia::Path, base: Transform, a: f32) {
+    let sh_c = [0x1B, 0x1E, 0x42];
+    let off = Transform::from_translate(0.0, 5.0).post_concat(base);
+    for i in 0..5 {
+        let w = 3.0 + i as f32 * 4.0;
+        let st = Stroke { width: w, line_join: LineJoin::Round, ..Default::default() };
+        pm.stroke_path(path, &paint(sh_c, 0.045 * a), &st, off, None);
+    }
+    pm.fill_path(path, &paint(sh_c, 0.10 * a), FillRule::Winding, off, None);
+}
+
+/// The body of the star and the blob: white (top-left) to slate (bottom-right), `g` from the centre.
+fn body_gradient(g: f32, a: f32) -> Option<tiny_skia::Shader<'static>> {
+    let stops = vec![
+        GradientStop::new(0.0, col([0xFF, 0xFF, 0xFF], a)),
+        GradientStop::new(0.35, col([0xC9, 0xCB, 0xE0], a)),
+        GradientStop::new(0.60, col([0x6A, 0x6E, 0x98], a)),
+        GradientStop::new(1.0, col([0x4A, 0x4F, 0x7C], a)),
+    ];
+    LinearGradient::new(Point::from_xy(-g, -g), Point::from_xy(g, g), stops, SpreadMode::Pad, Transform::identity())
+}
+
+/// The soft blue tint low in the liquid.
+fn tint_gradient(at: Point, a: f32) -> Option<tiny_skia::Shader<'static>> {
+    let stops = vec![GradientStop::new(0.0, col([0x86, 0xAC, 0xF6], 0.20 * a)), GradientStop::new(1.0, col([0x86, 0xAC, 0xF6], 0.0))];
+    RadialGradient::new(at, 0.0, at, 40.0, stops, SpreadMode::Pad, Transform::identity())
+}
+
+/// The orb with its own shadow, without the eyes.
+fn draw_orb(pm: &mut Pixmap, orr: f32, base: Transform, a: f32) {
+    let orb_off = Transform::from_translate(0.0, 3.0).post_concat(base);
+    let orb_path = PathBuilder::from_circle(0.0, 0.0, orr).unwrap();
+    for i in 0..4 {
+        let st = Stroke { width: 2.0 + i as f32 * 4.0, ..Default::default() };
+        pm.stroke_path(&orb_path, &paint([0x14, 0x24, 0x6E], 0.05 * a), &st, orb_off, None);
+    }
+    let stops = vec![
+        GradientStop::new(0.0, col([0xF6, 0xFA, 0xFF], a)),
+        GradientStop::new(0.38, col([0x86, 0xAC, 0xF6], a)),
+        GradientStop::new(1.0, col([0x4C, 0x7D, 0xEB], a)),
+    ];
+    let hl = Point::from_xy(-orr * 0.18, -orr * 0.24);
+    if let Some(sh) = RadialGradient::new(hl, 0.0, Point::from_xy(0.0, 0.0), orr * 1.12, stops, SpreadMode::Pad, Transform::identity()) {
+        let mut p = Paint::default();
+        p.shader = sh;
+        p.anti_alias = true;
+        pm.fill_path(&orb_path, &p, FillRule::Winding, base, None);
+    }
+}
+
+/// Parts of the settled blob that stay the same from frame to frame, drawn once: listening lasts for hours.
+struct Layers {
+    size: u32,
+    u: f32,
+    /// the shadow of the blob as it was at `shadow_of`, as large as the window
+    shadow: Pixmap,
+    shadow_of: Vec<f32>,
+    /// the orb and its shadow, a small square around the centre
+    orb: Pixmap,
+    /// the body colours and the low tint, as large as the window
+    skin: Pixmap,
+}
+
+thread_local! {
+    static LAYERS: std::cell::RefCell<Option<Layers>> = const { std::cell::RefCell::new(None) };
+}
+
+fn with_layers(size: u32, u: f32, f: impl FnOnce(&mut Layers)) {
+    LAYERS.with(|cell| {
+        let mut cell = cell.borrow_mut();
+        if !cell.as_ref().is_some_and(|l| l.size == size && l.u == u) {
+            let c = size as f32 / 2.0;
+            let shadow = Pixmap::new(size, size).unwrap();
+            // an even number of pixels more or less than the window, so the square sits exactly on the centre
+            let side = ((2.0 * (ORB_R + 12.0) * u).ceil() as u32 / 2) * 2 + size % 2;
+            let mut orb = Pixmap::new(side, side).unwrap();
+            let o = side as f32 / 2.0;
+            draw_orb(&mut orb, ORB_R, Transform::from_scale(u, u).post_translate(o, o), 1.0);
+            let mut skin = Pixmap::new(size, size).unwrap();
+            let to_window = Transform::from_scale(u, u).post_translate(c, c);
+            let all = tiny_skia::Rect::from_xywh(-c / u, -c / u, size as f32 / u, size as f32 / u).unwrap();
+            for shader in [body_gradient(star_radius_full() * 0.62, 1.0), tint_gradient(Point::from_xy(0.0, 30.0), 1.0)].into_iter().flatten() {
+                skin.fill_rect(all, &Paint { shader, ..Default::default() }, to_window, None);
+            }
+            *cell = Some(Layers { size, u, shadow, shadow_of: Vec::new(), orb, skin });
+        }
+        f(cell.as_mut().unwrap());
+    });
+}
+
+/// Tip radius of the fully open star, which sizes the body gradient.
+fn star_radius_full() -> f32 {
+    STAR_FULL * 1.2
+}
+
 pub fn render(pm: &mut Pixmap, lk: &Look, u: f32) {
     render_with(pm, lk, u, None)
 }
 
-/// `shape`: the liquid outline while the talk key is held (or melting back); None draws the star.
+/// `shape`: the liquid outline while the talk key is held or Brian listens (or melting back); None draws the star.
 pub fn render_with(pm: &mut Pixmap, lk: &Look, u: f32, shape: Option<&crate::liquid::Shape>) {
     pm.fill(Color::TRANSPARENT);
     let s = pm.width() as f32;
@@ -339,94 +469,90 @@ pub fn render_with(pm: &mut Pixmap, lk: &Look, u: f32, shape: Option<&crate::liq
     let face = shape.map_or((0.0, 0.0), |s| s.face);
     let a = lk.alpha;
 
-    // listening without the key: a quiet ring that only changes its strength, never its place
-    if lk.mic > 0.0 {
-        let ring = PathBuilder::from_circle(0.0, 0.0, r + 10.0).unwrap();
-        pm.stroke_path(&ring, &paint([0xFF, 0xFF, 0xFF], 0.75 * lk.mic * a), &Stroke { width: 5.5, ..Default::default() }, base, None);
-        pm.stroke_path(&ring, &paint([0x4C, 0x7D, 0xEB], lk.mic * a), &Stroke { width: 2.6, ..Default::default() }, base, None);
+    // (nearly) a resting blob, not moved or scaled: its shadow and orb are copied, not drawn again
+    let settled = liquid_path.is_some() && mm > 0.94;
+    let plain = lk.scale == 1.0 && lk.sq == (1.0, 1.0) && lk.off == (0.0, 0.0) && a >= 1.0;
+    if let (Some(s), true) = (shape, settled && plain) {
+        // the quiet outline creeps: its soft shadow is drawn again only when it is 1.5 px behind
+        with_layers(pm.width(), u, |l| {
+            if l.shadow_of.len() != s.radii.len() || l.shadow_of.iter().zip(&s.radii).any(|(a, b)| (a - b).abs() > SHADOW_SLACK) {
+                l.shadow.fill(Color::TRANSPARENT);
+                let c = l.size as f32 / 2.0;
+                draw_shadow(&mut l.shadow, &star, Transform::from_scale(u, u).post_translate(c, c), 1.0);
+                l.shadow_of.clone_from(&s.radii);
+            }
+            pm.data_mut().copy_from_slice(l.shadow.data());
+        });
+    } else {
+        draw_shadow(pm, &star, base, a);
     }
-
-    // tinted shadow under the star (no glow): stacked translucent strokes, offset downward
-    let sh_c = [0x1B, 0x1E, 0x42];
-    let off = Transform::from_translate(0.0, 5.0).post_concat(base);
-    for i in 0..5 {
-        let w = 3.0 + i as f32 * 4.0;
-        let st = Stroke { width: w, line_join: LineJoin::Round, ..Default::default() };
-        pm.stroke_path(&star, &paint(sh_c, 0.045 * a), &st, off, None);
-    }
-    pm.fill_path(&star, &paint(sh_c, 0.10 * a), FillRule::Winding, off, None);
 
     // star body: white (top-left) to slate (bottom-right)
     let g = r * 0.62;
-    let stops = vec![
-        GradientStop::new(0.0, col([0xFF, 0xFF, 0xFF], a)),
-        GradientStop::new(0.35, col([0xC9, 0xCB, 0xE0], a)),
-        GradientStop::new(0.60, col([0x6A, 0x6E, 0x98], a)),
-        GradientStop::new(1.0, col([0x4A, 0x4F, 0x7C], a)),
-    ];
-    if let Some(sh) = LinearGradient::new(Point::from_xy(-g, -g), Point::from_xy(g, g), stops, SpreadMode::Pad, Transform::identity()) {
+    if settled && plain {
+        // the settled blob: the body and the tint low in it are one cached picture, clipped to the outline
+        with_layers(pm.width(), u, |l| {
+            let half = pm.width() as f32 / 2.0;
+            let p = Paint {
+                shader: Pattern::new(l.skin.as_ref(), SpreadMode::Pad, FilterQuality::Nearest, 1.0, Transform::from_translate(-half, -half).post_scale(1.0 / u, 1.0 / u)),
+                anti_alias: true,
+                ..Default::default()
+            };
+            pm.fill_path(&star, &p, FillRule::Winding, base, None);
+        });
+    } else if let Some(sh) = body_gradient(g, a) {
         let mut p = Paint::default();
         p.shader = sh;
         p.anti_alias = true;
         pm.fill_path(&star, &p, FillRule::Winding, base, None);
-        // slightly rounded tips
-        let st = Stroke { width: 2.4, line_join: LineJoin::Round, line_cap: LineCap::Round, ..Default::default() };
-        pm.stroke_path(&star, &p, &st, base, None);
+        // slightly rounded tips (a blob has none, and its rim is drawn below)
+        if !settled {
+            let st = Stroke { width: 2.4, line_join: LineJoin::Round, line_cap: LineCap::Round, ..Default::default() };
+            pm.stroke_path(&star, &p, &st, base, None);
+        }
     }
 
     // glassy liquid: a soft blue tint low in the body, a highlight that drifts slowly, a darker rim
     if let (Some(s), true) = (shape, mm > 0.01) {
         let clock = s.clock;
-        let ang = 0.28 * clock - 2.2;
-        let hp = Point::from_xy(ang.cos() * 17.0 * mm, ang.sin() * 14.0 * mm - 6.0 * mm);
+        // beside the orb, where it can be seen: it swings over the upper left (and turns round during a job)
+        let ang = -2.3 + 0.95 * (0.9 * clock).sin() + s.turn;
+        let far = (33.0 + 3.0 * (0.53 * clock).sin()) * mm;
+        let hp = Point::from_xy(ang.cos() * far, ang.sin() * far);
         let stops = vec![
-            GradientStop::new(0.0, col([0xFF, 0xFF, 0xFF], 0.46 * mm * a)),
-            GradientStop::new(0.55, col([0xF2, 0xF3, 0xFF], 0.12 * mm * a)),
+            GradientStop::new(0.0, col([0xFF, 0xFF, 0xFF], 0.72 * mm * a)),
+            GradientStop::new(0.5, col([0xF2, 0xF3, 0xFF], 0.26 * mm * a)),
             GradientStop::new(1.0, col([0xF2, 0xF3, 0xFF], 0.0)),
         ];
-        if let Some(sh) = RadialGradient::new(hp, 0.0, hp, 34.0, stops, SpreadMode::Pad, Transform::identity()) {
+        if let Some(sh) = RadialGradient::new(hp, 0.0, hp, 21.0, stops, SpreadMode::Pad, Transform::identity()) {
             let mut p = Paint::default();
             p.shader = sh;
             p.anti_alias = true;
             pm.fill_path(&star, &p, FillRule::Winding, base, None);
         }
-        let stops = vec![
-            GradientStop::new(0.0, col([0x86, 0xAC, 0xF6], 0.20 * mm * a)),
-            GradientStop::new(1.0, col([0x86, 0xAC, 0xF6], 0.0)),
-        ];
-        let lp = Point::from_xy(-ang.cos() * 8.0, 30.0);
-        if let Some(sh) = RadialGradient::new(lp, 0.0, lp, 40.0, stops, SpreadMode::Pad, Transform::identity()) {
-            let mut p = Paint::default();
-            p.shader = sh;
-            p.anti_alias = true;
-            pm.fill_path(&star, &p, FillRule::Winding, base, None);
+        if !(settled && plain) {
+            let lp = Point::from_xy(-ang.cos() * 8.0, 30.0);
+            if let Some(sh) = tint_gradient(lp, mm * a) {
+                let p = Paint { shader: sh, anti_alias: true, ..Default::default() };
+                pm.fill_path(&star, &p, FillRule::Winding, base, None);
+            }
         }
-        let st = Stroke { width: 2.0, line_join: LineJoin::Round, ..Default::default() };
-        pm.stroke_path(&star, &paint([0x3A, 0x3F, 0x6E], 0.42 * mm * a), &st, base, None);
+        let st = Stroke { width: 1.2, line_join: LineJoin::Round, ..Default::default() };
+        pm.stroke_path(&star, &paint([0x3A, 0x3F, 0x6E], 0.18 * mm * a), &st, base, None);
     }
 
     // orb and face move a little with the liquid
     let base = Transform::from_translate(face.0, face.1).post_concat(base);
 
     // orb
-    let orr = ORB_R * lk.orb;
-    let orb_off = Transform::from_translate(0.0, 3.0).post_concat(base);
-    let orb_path = PathBuilder::from_circle(0.0, 0.0, orr).unwrap();
-    for i in 0..4 {
-        let st = Stroke { width: 2.0 + i as f32 * 4.0, ..Default::default() };
-        pm.stroke_path(&orb_path, &paint([0x14, 0x24, 0x6E], 0.05 * a), &st, orb_off, None);
-    }
-    let stops = vec![
-        GradientStop::new(0.0, col([0xF6, 0xFA, 0xFF], a)),
-        GradientStop::new(0.38, col([0x86, 0xAC, 0xF6], a)),
-        GradientStop::new(1.0, col([0x4C, 0x7D, 0xEB], a)),
-    ];
-    let hl = Point::from_xy(-orr * 0.18, -orr * 0.24);
-    if let Some(sh) = RadialGradient::new(hl, 0.0, Point::from_xy(0.0, 0.0), orr * 1.12, stops, SpreadMode::Pad, Transform::identity()) {
-        let mut p = Paint::default();
-        p.shader = sh;
-        p.anti_alias = true;
-        pm.fill_path(&orb_path, &p, FillRule::Winding, base, None);
+    if settled && plain && (lk.orb - 1.0).abs() < 0.004 {
+        with_layers(pm.width(), u, |l| {
+            let at = |f: f32| (pm.width() as i32 - l.orb.width() as i32) / 2 + (f * u).round() as i32;
+            let (x, y) = (at(face.0), at(face.1));
+            pm.draw_pixmap(x, y, l.orb.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        });
+    } else {
+        draw_orb(pm, ORB_R * lk.orb, base, a);
     }
 
     // eyes
@@ -692,6 +818,7 @@ fn run(sh: Arc<Shared>) -> anyhow::Result<()> {
         let mut err_t0 = -10.0f32;
 
         'outer: loop {
+            let frame_start = Instant::now();
             let now = start.elapsed().as_secs_f32();
             let dt = (now - last).clamp(0.0, 0.1);
             last = now;
@@ -771,11 +898,23 @@ fn run(sh: Arc<Shared>) -> anyhow::Result<()> {
                 lk.blink = (std::f32::consts::PI * bp).sin();
             }
 
-            // listening: eyes taller, orb breathes with the mic
-            let target_lv = if listening { f32::from_bits(sh.level.load(Ordering::Relaxed)) } else { 0.0 };
-            lv += (target_lv - lv) * (1.0 - (-dt * 14.0).exp());
+            // the microphone is on without the talk key: its level, but not Brian's own voice from the speakers
+            let standby = sh.listening.load(Ordering::Relaxed);
+            let key_level = if listening { f32::from_bits(sh.level.load(Ordering::Relaxed)) } else { 0.0 };
+            let heard = if standby && !red && !crate::tts::speaking_within(crate::tts::TAIL_MS) {
+                standby_level(crate::audio::listening_level())
+            } else {
+                0.0
+            };
+            // with the key held during listening both hear the same voice: the louder one, so nothing drops
+            let level = key_level.max(heard);
+
+            // listening: orb breathes with the mic, eyes taller while the key is held
+            lv += (level - lv) * (1.0 - (-dt * 14.0).exp());
             if listening {
                 lk.eye_h = 1.12;
+            }
+            if listening || standby {
                 if !red {
                     lk.orb = 1.0 + 0.10 * lv.clamp(0.0, 1.0);
                 } else {
@@ -783,14 +922,12 @@ fn run(sh: Arc<Shared>) -> anyhow::Result<()> {
                 }
             }
 
-            // liquid bubble while the talk key is held: the star melts into a blob that ripples with the mic
-            liq.step(dt, listening, f32::from_bits(sh.level.load(Ordering::Relaxed)), red);
+            // liquid bubble while the key is held or Brian listens: the star melts into a blob that ripples with
+            // the mic. During a job its waves turn calmly; they stay where they are afterwards (no jump back).
+            let blob = listening || standby;
+            liq.turn = (liq.turn + (0.5 * spin_v).to_radians() * dt).rem_euclid(std::f32::consts::TAU);
+            liq.step(dt, blob, level, red);
             let shape = if liq.active() { Some(liq.shape(lk.rot.to_radians(), red)) } else { None };
-
-            // the microphone is on (not while the talk key's own liquid shows)
-            if sh.listening.load(Ordering::Relaxed) && !listening {
-                lk.mic = if red { 0.8 } else { 0.65 + 0.2 * ((now as f32) * std::f32::consts::TAU / 4.0).sin() };
-            }
 
             if state == BubbleState::Muted as u8 {
                 lk.blink = 1.0;
@@ -833,35 +970,34 @@ fn run(sh: Arc<Shared>) -> anyhow::Result<()> {
             }
 
 
-            // standing still: no new picture (the liquid always moves)
-            let key = frame_key(&lk, *sh.pos.lock().unwrap(), alpha);
-            if shown && shape.is_none() && drawn == Some(key) {
-                std::thread::sleep(Duration::from_millis(14));
+            let lively = listening
+                || busy
+                || state == BubbleState::Speaking as u8
+                || tl.active()
+                || liq.melting(blob)
+                || level > SPEECH
+                || liq.lvl.v > SPEECH
+                || bp < 1.0
+                || now - done_t0 < 0.7
+                || now - err_t0 < 0.5
+                || sh.drag.lock().unwrap().is_some();
+            let period = frame_ms(shape.is_some(), lively);
+
+            // standing still: no new picture (the liquid moves by itself unless Windows animations are off)
+            let still = shape.is_none() || red;
+            let liquid = if shape.is_some() { still_liquid(liq.lvl.v) } else { 0 };
+            let key = frame_key(&lk, *sh.pos.lock().unwrap(), alpha, liquid);
+            if shown && still && drawn == Some(key) {
+                wait_ms(if shape.is_some() { QUIET_MS } else { 14 });
                 continue;
             }
-            drawn = shape.is_none().then_some(key);
+            drawn = still.then_some(key);
 
             render_with(&mut pm, &lk, u, shape.as_ref());
-            let dst = std::slice::from_raw_parts_mut(bits as *mut u8, (size * size * 4) as usize);
-            for (d, s) in dst.chunks_exact_mut(4).zip(pm.data().chunks_exact(4)) {
-                d[0] = s[2];
-                d[1] = s[1];
-                d[2] = s[0];
-                d[3] = s[3];
-            }
             let pos = *sh.pos.lock().unwrap();
             sh.cx.store(pos.0 + size / 2, Ordering::Relaxed);
             sh.cy.store(pos.1 + size / 2, Ordering::Relaxed);
-            let dst_pt = POINT { x: pos.0, y: pos.1 };
-            let src_pt = POINT { x: 0, y: 0 };
-            let sz = SIZE { cx: size, cy: size };
-            let blend = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: (alpha.clamp(0.0, 1.0) * 255.0) as u8,
-                AlphaFormat: AC_SRC_ALPHA as u8,
-            };
-            let _ = UpdateLayeredWindow(hwnd, Some(screen_dc), Some(&dst_pt), Some(&sz), Some(mem_dc), Some(&src_pt), COLORREF(0), Some(&blend), ULW_ALPHA);
+            present(hwnd, (screen_dc, mem_dc), bits, &pm, pos, alpha);
             if !shown {
                 if !sh.suppressed.load(Ordering::Relaxed) {
                     let _ = ShowWindow(hwnd, SW_SHOWNA);
@@ -869,8 +1005,12 @@ fn run(sh: Arc<Shared>) -> anyhow::Result<()> {
                 shown = true;
                 sh.shown.store(true, Ordering::Relaxed);
             }
-            // a steady ~60 fps while the liquid moves, the old idle cost otherwise
-            std::thread::sleep(Duration::from_millis(if shape.is_some() { 6 } else { 14 }));
+            // ~60 fps while something moves quickly, a slow rate for the quiet liquid, the old idle cost for the star
+            if shape.is_some() {
+                wait_ms(period.saturating_sub(frame_start.elapsed().as_millis() as u64).max(1));
+            } else {
+                wait_ms(14);
+            }
         }
         SelectObject(mem_dc, old);
         let _ = DeleteObject(bmp.into());
@@ -879,6 +1019,30 @@ fn run(sh: Arc<Shared>) -> anyhow::Result<()> {
         let _ = DestroyWindow(hwnd);
     }
     Ok(())
+}
+
+/// Copy the picture into the window's bitmap and show it at `pos`.
+unsafe fn present(hwnd: HWND, dc: (HDC, HDC), bits: *mut std::ffi::c_void, pm: &Pixmap, pos: (i32, i32), alpha: f32) {
+    unsafe {
+        let size = pm.width() as i32;
+        let dst = std::slice::from_raw_parts_mut(bits as *mut u8, (size * size * 4) as usize);
+        for (d, s) in dst.chunks_exact_mut(4).zip(pm.data().chunks_exact(4)) {
+            d[0] = s[2];
+            d[1] = s[1];
+            d[2] = s[0];
+            d[3] = s[3];
+        }
+        let dst_pt = POINT { x: pos.0, y: pos.1 };
+        let src_pt = POINT { x: 0, y: 0 };
+        let sz = SIZE { cx: size, cy: size };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: (alpha.clamp(0.0, 1.0) * 255.0) as u8,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        let _ = UpdateLayeredWindow(hwnd, Some(dc.0), Some(&dst_pt), Some(&sz), Some(dc.1), Some(&src_pt), COLORREF(0), Some(&blend), ULW_ALPHA);
+    }
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -1025,11 +1189,14 @@ pub fn preview(path: &str) -> anyhow::Result<()> {
         ("blink".into(), Look { t: 1.0, blink: 1.0, ..Default::default() }),
         ("listening".into(), Look { t: 1.0, orb: 1.08, eye_h: 1.12, ..Default::default() }),
         ("done".into(), Look { t: 1.0, happy: true, sq: (1.1, 0.9), ..Default::default() }),
-        ("standby".into(), Look { t: 1.0, mic: 0.8, ..Default::default() }),
+        ("hands-free".into(), Look::default()),
     ];
     let mut cellpm = Pixmap::new(cell, cell).unwrap();
     for (i, (name, lk)) in frames.iter().enumerate() {
-        render(&mut cellpm, lk, u);
+        let mut liq = crate::liquid::Liquid::new();
+        liq.m = 1.0;
+        let shape = (name == "hands-free").then(|| liq.shape(0.0, false));
+        render_with(&mut cellpm, lk, u, shape.as_ref());
         let (cx, cy) = ((i as u32 % cols) * cell, (i as u32 / cols) * (cell + lab_h));
         out.draw_pixmap(cx as i32, cy as i32, cellpm.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
         if let Some(f) = &font {
@@ -1089,14 +1256,158 @@ mod idle_tests {
     #[test]
     fn a_still_bubble_is_not_redrawn_and_a_change_is() {
         let still = Look::default();
-        let key = frame_key(&still, (10, 10), 1.0);
+        let key = frame_key(&still, (10, 10), 1.0, 0);
         // what is left of an easing toward rest is not a change
-        assert_eq!(key, frame_key(&Look { look: (1e-6, -1e-6), rot: 0.001, ..Default::default() }, (10, 10), 1.0));
-        for moved in [Look { blink: 0.5, ..Default::default() }, Look { mic: 0.7, ..Default::default() }, Look { rot: 2.0, ..Default::default() }, Look { happy: true, ..Default::default() }] {
-            assert_ne!(key, frame_key(&moved, (10, 10), 1.0));
+        assert_eq!(key, frame_key(&Look { look: (1e-6, -1e-6), rot: 0.001, ..Default::default() }, (10, 10), 1.0, 0));
+        for moved in [Look { blink: 0.5, ..Default::default() }, Look { rot: 2.0, ..Default::default() }, Look { happy: true, ..Default::default() }] {
+            assert_ne!(key, frame_key(&moved, (10, 10), 1.0, 0));
         }
-        assert_ne!(key, frame_key(&still, (11, 10), 1.0));
-        assert_ne!(key, frame_key(&still, (10, 10), 0.5));
+        assert_ne!(key, frame_key(&still, (11, 10), 1.0, 0));
+        assert_ne!(key, frame_key(&still, (10, 10), 0.5, 0));
+        assert_ne!(key, frame_key(&still, (10, 10), 1.0, still_liquid(0.0)));
+    }
+
+    fn blob(level: f32) -> crate::liquid::Liquid {
+        let mut l = crate::liquid::Liquid::new();
+        for _ in 0..120 {
+            l.step(0.016, true, level, false);
+        }
+        l
+    }
+
+    #[test]
+    fn listening_draws_nothing_around_the_body() {
+        let u = 1.5f32;
+        let size = (WIN * u).ceil() as u32;
+        let mut pm = Pixmap::new(size, size).unwrap();
+        for level in [0.0, 1.0] {
+            let shape = blob(level).shape(0.0, false);
+            render_with(&mut pm, &Look::default(), u, Some(&shape));
+            let body = shape.radii.iter().cloned().fold(0.0, f32::max);
+            for y in 0..size {
+                for x in 0..size {
+                    let d = (x as f32 + 0.5 - size as f32 / 2.0).hypot(y as f32 + 0.5 - size as f32 / 2.0) / u;
+                    let p = pm.pixel(x, y).unwrap();
+                    // beyond the edge only the soft shadow (it falls 5 px low), and nothing at all further out
+                    if d > body + 4.0 {
+                        assert!(p.alpha() < 100 && p.blue() < 40, "something at {d}: {p:?}");
+                    }
+                    if d > body + 18.0 {
+                        assert_eq!(p.alpha(), 0, "at {d}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_blob_while_listening_and_the_star_after_it() {
+        let mut l = blob(0.0);
+        assert!(!l.melting(true) && l.active());
+        let r = l.shape(0.0, false).radii;
+        let (lo, hi) = r.iter().fold((f32::MAX, 0.0f32), |a, v| (a.0.min(*v), a.1.max(*v)));
+        assert!(hi - lo < 16.0, "a blob, no tips: {lo} {hi}");
+        l.step(0.016, false, 0.0, false);
+        assert!(l.melting(false));
+        for _ in 0..200 {
+            l.step(0.016, false, 0.0, false);
+        }
+        assert!(!l.active(), "back to the plain star");
+    }
+
+    #[test]
+    fn the_quiet_blob_is_drawn_slowly_and_anything_lively_fast() {
+        assert_eq!(frame_ms(true, false), QUIET_MS);
+        assert_eq!(frame_ms(true, true), FAST_MS);
+        assert_eq!(frame_ms(false, false), FAST_MS);
+        assert!(QUIET_MS >= 33, "30 frames a second or less while quiet");
+        // the hum of a room is silence, speech is not
+        assert_eq!(standby_level(0.008), 0.0);
+        assert!(standby_level(0.05) > SPEECH);
+        assert_eq!(standby_level(1.0), 1.0);
+    }
+
+    /// CPU time of one thread doing the bubble's work at its own pace, per second. No window is shown.
+    #[test]
+    #[ignore]
+    fn cpu_of_the_bubble_thread() {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentThread() -> isize;
+            fn QueryThreadCycleTime(thread: isize, cycles: *mut u64) -> i32;
+        }
+        fn cycles() -> u64 {
+            let mut c = 0;
+            unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut c) };
+            c
+        }
+        // cycles per millisecond, from a short busy spin (GetThreadTimes is too coarse for timed frames)
+        let (c0, t0) = (cycles(), Instant::now());
+        while t0.elapsed().as_millis() < 300 {}
+        let per_ms = (cycles() - c0) as f64 / (t0.elapsed().as_secs_f64() * 1000.0);
+        let secs: f32 = std::env::var("CPU_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(10.0);
+        for u in [1.0f32, 1.5] {
+            unsafe {
+                let size = (WIN * u).ceil() as i32;
+                let hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("STATIC"), w!("cpu test"), WS_POPUP, 0, 0, size, size, None, None, None, None).unwrap();
+                let screen_dc = GetDC(None);
+                let mem_dc = CreateCompatibleDC(Some(screen_dc));
+                let mut bi = BITMAPINFO::default();
+                bi.bmiHeader = BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: size, biHeight: -size, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() };
+                let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+                let bmp = CreateDIBSection(Some(mem_dc), &bi, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+                let old = SelectObject(mem_dc, bmp.into());
+                let mut pm = Pixmap::new(size as u32, size as u32).unwrap();
+                for (name, listen, speech) in [("idle star", false, false), ("quiet listening", true, false), ("speech", true, true)] {
+                    let mut liq = crate::liquid::Liquid::new();
+                    if listen {
+                        liq = blob(0.0);
+                    }
+                    let (c0, start) = (cycles(), Instant::now());
+                    let (mut last, mut frames, mut drawn) = (0.0f32, 0u32, None);
+                    while start.elapsed().as_secs_f32() < secs {
+                        let frame = Instant::now();
+                        // pump as the window loop does, or the wait would return at once
+                        let mut m = MSG::default();
+                        while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                            DispatchMessageW(&m);
+                        }
+                        let now = start.elapsed().as_secs_f32();
+                        let dt = now - last;
+                        last = now;
+                        let level = if speech { crate::liquid_preview::speech_level(now % 4.5) } else { 0.0 };
+                        liq.step(dt, listen, level, false);
+                        let shape = liq.active().then(|| liq.shape(0.0, false));
+                        // a blink every four seconds, as in the window
+                        let bp = (now % 4.0) / 0.12;
+                        let lk = Look { blink: if bp < 1.0 { (std::f32::consts::PI * bp).sin() } else { 0.0 }, ..Default::default() };
+                        let lively = liq.melting(listen) || level > SPEECH || liq.lvl.v > SPEECH || bp < 1.0;
+                        let key = frame_key(&lk, (0, 0), 1.0, 0);
+                        if shape.is_none() && drawn == Some(key) {
+                            wait_ms(14);
+                            continue;
+                        }
+                        drawn = shape.is_none().then_some(key);
+                        render_with(&mut pm, &lk, u, shape.as_ref());
+                        present(hwnd, (screen_dc, mem_dc), bits, &pm, (0, 0), 1.0);
+                        frames += 1;
+                        if shape.is_some() {
+                            wait_ms(frame_ms(true, lively).saturating_sub(frame.elapsed().as_millis() as u64).max(1));
+                        } else {
+                            wait_ms(14);
+                        }
+                    }
+                    let wall = start.elapsed().as_secs_f64();
+                    let cpu = (cycles() - c0) as f64 / per_ms;
+                    println!("{:.0}% {name}: {:.1} ms CPU per second ({:.2}% of one core), {:.1} frames/s", u * 100.0, cpu / wall, cpu / wall / 10.0, frames as f64 / wall);
+                }
+                SelectObject(mem_dc, old);
+                let _ = DeleteObject(bmp.into());
+                let _ = DeleteDC(mem_dc);
+                ReleaseDC(None, screen_dc);
+                let _ = DestroyWindow(hwnd);
+            }
+        }
     }
 
     #[test]

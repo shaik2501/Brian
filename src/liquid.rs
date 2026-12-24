@@ -1,5 +1,5 @@
-//! The liquid bubble: while the talk key is held the star melts into a soft round blob that ripples with the
-//! microphone level. The whole shape is one closed outline described as radius by angle, so the morph is a true
+//! The liquid bubble: while the talk key is held, and all the time hands-free listening is on, the star melts
+//! into a soft round blob that ripples with the microphone level. The whole shape is one closed outline described as radius by angle, so the morph is a true
 //! shape interpolation (no cross-fade) and the outline can never cross itself.
 use std::f32::consts::{PI, TAU};
 use std::sync::OnceLock;
@@ -12,9 +12,17 @@ const STAR_R: f32 = 69.6;
 const STAR_Q: f32 = 0.16;
 /// Radius of the resting blob, in logical px.
 pub const BLOB_R: f32 = 47.0;
+/// How uneven the outline is in silence (so it never reads as a plain circle), and what speech adds to it.
+const QUIET_AMP: f32 = 4.3;
+const SPEECH_AMP: f32 = 9.5;
+/// The one uneven shape that stands still with Windows animations off.
+const STILL_AMP: f32 = 3.6;
 /// Hard limits of the outline. The window half size is 95, the shadow reaches 15 px beyond the outline.
 pub const MIN_R: f32 = 24.0;
 pub const MAX_R: f32 = 78.0;
+/// The clock of the waves starts again after this long. Every rate below is a whole number of hundredths of a
+/// radian per second, so all the waves come round together and nothing jumps (listening can last for hours).
+const CLOCK_WRAP: f32 = 200.0 * PI;
 /// Spring settings: key down ~300 ms with a 5 % overshoot, key up ~380 ms with a smaller one.
 const ZETA: f32 = 0.68;
 const OMEGA_IN: f32 = 18.0;
@@ -129,6 +137,8 @@ pub struct Liquid {
     /// own clock for the waves, only runs while the shape is active
     pub clock: f32,
     pub lvl: Smoother,
+    /// the waves and the highlight turned by this many radians (they turn slowly during a job)
+    pub turn: f32,
 }
 
 impl Default for Liquid {
@@ -143,13 +153,14 @@ pub struct Shape {
     pub radii: Vec<f32>,
     pub m: f32,
     pub clock: f32,
+    pub turn: f32,
     /// slight movement of the face with the liquid, logical px
     pub face: (f32, f32),
 }
 
 impl Liquid {
     pub fn new() -> Self {
-        Liquid { m: 0.0, v: 0.0, clock: 0.0, lvl: Smoother::default() }
+        Liquid { m: 0.0, v: 0.0, clock: 0.0, lvl: Smoother::default(), turn: 0.0 }
     }
 
     /// Anything to draw other than the plain star?
@@ -157,7 +168,12 @@ impl Liquid {
         self.m.abs() > 0.0004 || self.v.abs() > 0.004
     }
 
-    /// Advance by `dt` seconds. `want` is "the talk key is held", `level` the raw mic level (0..1).
+    /// Still on the way from star to blob or back?
+    pub fn melting(&self, want: bool) -> bool {
+        (self.m - if want { 1.0 } else { 0.0 }).abs() > 0.02 || self.v.abs() > 0.15
+    }
+
+    /// Advance by `dt` seconds. `want` is "show the blob" (talk key held, or listening), `level` the mic level (0..1).
     pub fn step(&mut self, dt: f32, want: bool, level: f32, reduce: bool) {
         let dt = if dt.is_finite() { dt.clamp(0.0, 0.1) } else { 0.0 };
         self.lvl.step(dt, if want { level } else { 0.0 });
@@ -183,8 +199,8 @@ impl Liquid {
         }
         if self.active() {
             self.clock += dt;
-            if self.clock > 7200.0 {
-                self.clock -= 7200.0;
+            if self.clock >= CLOCK_WRAP {
+                self.clock -= CLOCK_WRAP;
             }
         }
     }
@@ -205,7 +221,9 @@ impl Liquid {
             (4.0, 1.63, 4.10, 0.38, 0.17),
             (5.0, -0.93, 2.60, 0.28, 0.41),
         ];
-        let amp = if reduce { 0.0 } else { 1.3 + 9.5 * loud };
+        let amp = if reduce { STILL_AMP } else { QUIET_AMP + SPEECH_AMP * loud };
+        // with animations off the waves are those of one fixed moment
+        let (t_wave, turn) = if reduce { (2.0, 0.0) } else { (t, self.turn) };
         let breathe = if reduce { 0.0 } else { 1.0 * (1.15 * t).sin() * (1.0 - 0.5 * loud) };
         let base = if reduce { BLOB_R * (1.0 + 0.05 * lvl) } else { BLOB_R + breathe };
         let tip_max = star_table().iter().cloned().fold(0.0, f32::max);
@@ -218,11 +236,11 @@ impl Liquid {
             let th = i as f32 / N as f32 * TAU - PI;
             let mut rip = 0.0;
             for (k, sp, ph, wt, er) in W {
-                let env = 0.72 + 0.28 * (er * t + ph * 1.7).sin();
-                rip += wt * env * (k * th + sp * t + ph).sin();
+                let env = 0.86 + 0.14 * (er * t_wave + ph * 1.7).sin();
+                rip += wt * env * (k * (th - turn) + sp * t_wave + ph).sin();
             }
             // a finer ripple that only shows up in loud speech
-            rip += 0.14 * loud * (7.0 * th - 2.1 * t + 0.9).sin();
+            rip += 0.14 * loud * (7.0 * (th - turn) - 2.1 * t_wave + 0.9).sin();
             let blob = ((base + amp * 0.42 * rip * ripple_gate) * grow).clamp(MIN_R, MAX_R);
             let star = star_radius(th, rot);
             // the tips melt a little ahead of the valleys
@@ -255,7 +273,7 @@ impl Liquid {
             fx = a * (0.9 * t + 0.4).cos() * 0.6 + a * (0.53 * t).sin() * 0.4;
             fy = a * (0.7 * t + 2.0).sin() * 0.6 + a * (0.41 * t + 1.0).cos() * 0.4;
         }
-        Shape { radii, m: self.m, clock: t, face: (fx, fy) }
+        Shape { radii, m: self.m, clock: t, turn: self.turn, face: (fx, fy) }
     }
 }
 
@@ -346,7 +364,7 @@ mod tests {
         l.lvl.v = 0.0;
         let s = l.shape(0.0, false);
         let (lo, hi) = s.radii.iter().fold((f32::MAX, 0.0f32), |a, r| (a.0.min(*r), a.1.max(*r)));
-        assert!(lo > BLOB_R - 5.0 && hi < BLOB_R + 5.0, "{lo} {hi}");
+        assert!(lo > BLOB_R - 8.0 && hi < BLOB_R + 8.0, "{lo} {hi}");
     }
 
     #[test]
@@ -448,15 +466,63 @@ mod tests {
         assert!(s.step(0.016, f32::NAN).is_finite() && s.step(0.016, 9.0) <= 1.0);
     }
 
+    fn spread(r: &[f32]) -> (f32, f32) {
+        r.iter().fold((f32::MAX, 0.0f32), |a, v| (a.0.min(*v), a.1.max(*v)))
+    }
+
     #[test]
-    fn reduce_motion_is_a_still_round_shape_with_a_small_size_change() {
+    fn quiet_is_plainly_uneven_and_slowly_changing_and_speech_goes_well_beyond_it() {
+        let mut l = Liquid::new();
+        l.m = 1.0;
+        let (mut quiet_max, mut loud_sum, mut quiet_sum) = (0.0f32, 0.0, 0.0);
+        for i in 0..600 {
+            l.clock = i as f32 * 0.5;
+            l.lvl.v = 0.0;
+            let q = l.shape(0.0, false).radii;
+            let (lo, hi) = spread(&q);
+            assert!(hi - lo > 3.0, "looks like a circle at {} s: {lo} {hi}", l.clock);
+            quiet_max = quiet_max.max(hi - lo);
+            quiet_sum += hi - lo;
+            l.lvl.v = 0.5;
+            let (lo, hi) = spread(&l.shape(0.0, false).radii);
+            loud_sum += hi - lo;
+        }
+        assert!(quiet_max < 16.0, "calm: {quiet_max}");
+        assert!(loud_sum > 1.8 * quiet_sum, "{loud_sum} {quiet_sum}");
+    }
+
+    #[test]
+    fn hours_of_listening_keep_the_outline_in_its_limits_without_a_jump() {
+        let mut l = Liquid::new();
+        let mut rng = Rng(99);
+        // two hours of quiet frames with some speech, turning as during jobs
+        for i in 0..160_000 {
+            l.turn = (l.turn + 0.0005) % TAU;
+            l.step(0.047, true, if i % 500 < 100 { rng.f() } else { 0.0 }, false);
+            if i % 97 == 0 {
+                check(&l.shape(0.0, false));
+            }
+        }
+        assert!(l.clock < CLOCK_WRAP);
+        // the clock starting again and a full turn of the waves change nothing
+        l.clock = 0.0;
+        let a = l.shape(0.0, false);
+        l.clock = CLOCK_WRAP;
+        l.turn += TAU;
+        let b = l.shape(0.0, false);
+        for (x, y) in a.radii.iter().zip(&b.radii) {
+            assert!((x - y).abs() < 0.05, "{x} {y}");
+        }
+    }
+
+    #[test]
+    fn reduce_motion_is_one_still_uneven_shape_with_a_small_size_change() {
         let mut l = Liquid::new();
         l.step(0.016, true, 0.0, true);
         assert_eq!(l.m, 1.0);
         let quiet = l.shape(0.0, true);
-        for r in &quiet.radii {
-            assert!((r - quiet.radii[0]).abs() < 1e-3, "round");
-        }
+        let (lo, hi) = spread(&quiet.radii);
+        assert!(hi - lo > 2.0 && hi - lo < 9.0, "a little uneven: {lo} {hi}");
         for _ in 0..40 {
             l.step(0.016, true, 1.0, true);
         }
@@ -466,6 +532,7 @@ mod tests {
         // time makes no difference
         let mut l2 = l.clone();
         l2.clock += 5.0;
+        l2.turn += 1.0;
         assert_eq!(l2.shape(0.0, true).radii, loud.radii);
         assert_eq!(loud.face, (0.0, 0.0));
         l.step(0.016, false, 0.0, true);
