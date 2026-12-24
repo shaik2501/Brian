@@ -368,7 +368,6 @@ mod dialog_tests {
         assert!(!document_editor(50030, "Chrome_RenderWidgetHostHWND"));
         assert!(!document_editor(50030, ""));
         assert!(!document_editor(50000, "RichEditD2DPT"));
-        assert_eq!((pace_for(5, true), pace_for(40, true), pace_for(5, false)), (20, 40, 5));
     }
 
     #[test]
@@ -951,19 +950,9 @@ pub fn focused_edit() -> Option<(String, IUIAutomationElement)> {
 fn is_document_editor(el: &IUIAutomationElement) -> bool {
     unsafe {
         let ct = el.CurrentControlType().map(|c| c.0).unwrap_or(0);
-        let class = el.CurrentClassName().map(|c| c.to_string()).unwrap_or_default();
+        let class = el.CurrentClassName().map(|c| String::from_utf16_lossy(&c)).unwrap_or_default();
         document_editor(ct, &class)
     }
-}
-
-/// The pause between typed letters. The newest Notepad repeats or drops letters that come faster than it reads them.
-pub fn typing_pace(delay_ms: u64) -> u64 {
-    let slow = auto().ok().and_then(|a| unsafe { a.GetFocusedElement().ok() }).is_some_and(|e| is_document_editor(&e));
-    pace_for(delay_ms, slow)
-}
-
-pub(crate) fn pace_for(delay_ms: u64, document_editor: bool) -> u64 {
-    if document_editor { delay_ms.max(20) } else { delay_ms }
 }
 
 pub(crate) fn document_editor(ctype: i32, class: &str) -> bool {
