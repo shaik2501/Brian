@@ -3676,7 +3676,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
     log_monitor(em, &mut last_mon, sel, &frame);
     em.log(format!("Screenshot {}x{} (screen {}x{}), {} KB, {} ms", frame.width, frame.height, frame.screen_w, frame.screen_h, frame.jpeg.len() / 1024, cap_ms));
     let (mut elems, mut elem_ms, elem_text) = gather_elems(s, em, &frame);
-    crate::runlog::line(&format!("look: window='{}' screen={}x{} capture={} KB uia_elements={} ({} ms)", apps::foreground_info().0.chars().take(60).collect::<String>(), frame.screen_w, frame.screen_h, frame.jpeg.len() / 1024, elems.len(), elem_ms));
+    crate::runlog::line(&format!("look: window='{}' screen={}x{} capture={} KB uia_elements={} ({} ms)", apps::title_of(apps::effective_fg()).chars().take(60).collect::<String>(), frame.screen_w, frame.screen_h, frame.jpeg.len() / 1024, elems.len(), elem_ms));
 
     let mut first_parts: Vec<Value> = Vec::new();
     let text = match &cmd {

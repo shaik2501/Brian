@@ -241,6 +241,10 @@ pub fn choose_window(cmd: &str, scene: &Scene, prev: Option<isize>, follow_up: b
     if let Some(u) = under {
         return Pick::Window(u.id);
     }
+    // the cursor rests on Brian's own window: the user's last other window on that screen, else the screen itself
+    if scene.top_at(scene.cursor).is_some_and(|w| w.brian && !w.overlay) {
+        return scene.recent_real(cursor_mon).map_or(Pick::Desktop, |w| Pick::Window(w.id));
+    }
     if let Some(w) = scene.recent_real(cursor_mon).or_else(|| scene.recent_real(None)) {
         return Pick::Window(w.id);
     }
@@ -1486,7 +1490,7 @@ fn plan_window(scene: &Scene, i: &PlanIn) -> TargetPlan {
             return p;
         }
     }
-    p.desktop = p.chosen.is_none() && !scene.wins.iter().any(|w| w.real());
+    p.desktop = p.chosen.is_none() && (matches!(pick, Pick::Desktop) || !scene.wins.iter().any(|w| w.real()));
     // with no window of the user's the app is still looked up, so a missing one is asked about
     if forced.is_none() && p.user_win.is_none() {
         if let (Some(look), Some(name)) = (i.lookup, open_name(&i.cmd)) {
@@ -2656,5 +2660,31 @@ mod path_tests {
         assert_eq!(successor(&picker, &replaced, "chrome", Some(USER), 21), Some(21));
         let w = replaced.find(21).unwrap();
         assert!(matches!(planned_move(&replaced, w, 1, None), Some(Op::MoveToArea { id: 21, .. })));
+    }
+}
+
+#[cfg(test)]
+mod own_window_tests {
+    use super::*;
+
+    fn win(id: isize, rect: Rect, brian: bool, z: usize) -> Win {
+        Win { id, title: if brian { "Brian".into() } else { format!("app {id}") }, exe: if brian { "C:\\Apps\\brian.exe".into() } else { format!("C:\\Apps\\app{id}.exe") }, rect, brian, overlay: false, shell: false, minimized: false, maximized: false, z, last_used: 100 - z as u64 }
+    }
+
+    fn scene(wins: Vec<Win>) -> Scene {
+        Scene { wins, mons: vec![(0, 0, 1920, 1080), (1920, 0, 3840, 1080)], cursor: (500, 500), focus: None, ..Default::default() }
+    }
+
+    #[test]
+    fn brians_own_window_is_never_the_working_window() {
+        let brian = win(1, (100, 100, 900, 900), true, 0);
+        // another window on that screen (behind Brian) is taken
+        let s = scene(vec![brian.clone(), win(2, (0, 0, 800, 800), false, 1), win(3, (2000, 0, 2800, 800), false, 2)]);
+        assert_eq!(choose_window("fill this in", &s, Some(1), true), Pick::Window(2));
+        // none on that screen: the screen itself, not a window elsewhere
+        let s = scene(vec![brian, win(3, (2000, 0, 2800, 800), false, 1)]);
+        assert_eq!(choose_window("fill this in", &s, Some(1), false), Pick::Desktop);
+        let p = plan_target(&s, &PlanIn { cmd: "fill this in".into(), prev: Some(1), forced: None, other_screen: true, any_screen: true, cover_ok: false, lookup: None });
+        assert!(p.chosen.is_none() && p.desktop, "{p:?}");
     }
 }
