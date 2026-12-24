@@ -81,6 +81,19 @@ pub fn named(cmd: &str, all: &[Profile]) -> Named {
         !n.is_empty() && near.iter().any(|s| s.windows(n.len()).any(|x| x == n.as_slice()))
     };
     let mut hit: Vec<Profile> = all.iter().filter(fits).cloned().collect();
+    let names: Vec<&str> = all.iter().map(|p| p.name.as_str()).collect();
+    if hit.is_empty() {
+        // a name heard wrongly
+        if let Some(h) = crate::soundlike::scan(cmd, &names, 3).first() {
+            hit = h.names.iter().map(|i| all[*i].clone()).collect();
+        }
+    }
+    if hit.len() > 1 {
+        let among: Vec<&str> = hit.iter().map(|p| p.name.as_str()).collect();
+        if let Some(i) = crate::soundlike::by_case(cmd, &among, &(0..among.len()).collect::<Vec<_>>()) {
+            hit = vec![hit[i].clone()];
+        }
+    }
     if hit.is_empty() {
         // "choose the X profile" with a name Chrome does not have: ask; "my profile on YouTube" is not about Chrome's
         let choosing = w[at.saturating_sub(5)..at].iter().any(|x| matches!(x.as_str(), "choose" | "select" | "pick" | "use"));
@@ -128,11 +141,13 @@ pub fn answered(reply: &str, among: &[Profile]) -> Option<Profile> {
     if let Some(p) = by_colour(&w, among) {
         return Some(p);
     }
-    let lower = w.iter().any(|x| x == "lowercase" || x == "small");
-    let upper = w.iter().any(|x| x == "capital" || x == "uppercase");
-    if lower == upper {
-        return None;
-    }
+    let Some(lower) = crate::soundlike::case_word(reply) else {
+        let names: Vec<&str> = among.iter().map(|p| p.name.as_str()).collect();
+        return match crate::soundlike::best(reply, &names, crate::soundlike::ANSWER) {
+            crate::soundlike::Best::Clear(i) => among.get(i).cloned(),
+            _ => None,
+        };
+    };
     let mut m = among.iter().filter(|p| p.name.starts_with(char::is_lowercase) == lower);
     match (m.next(), m.next()) {
         (Some(one), None) => Some(one.clone()),
@@ -179,6 +194,16 @@ mod tests {
         assert_eq!(answered("the gray one", &all), Some(all[1].clone()));
         assert_eq!(answered("the lowercase one", &all), Some(all[1].clone()));
         assert_eq!(answered("that one", &all), None);
+    }
+
+    #[test]
+    fn a_profile_name_heard_wrongly_is_found_and_capitals_decide_between_two() {
+        let all = vec![p("Profile 1", "marlow finch", (0x31, 0x19, 0x16)), p("Profile 2", "Marlow Finch", (0x1f, 0x20, 0x20)), p("Profile 3", "Devlin", (0, 0, 200))];
+        assert_eq!(named("open Chrome and choose the dev lynn profile", &all), Named::One(all[2].clone()));
+        assert_eq!(named("open Chrome, choose the mallow pinch profile with all small", &all), Named::One(all[0].clone()));
+        assert_eq!(named("open Chrome, choose the mallow pinch profile", &all), Named::Several(all[..2].to_vec()));
+        assert_eq!(answered("mallow pinch, small letters", &all[..2]), Some(all[0].clone()));
+        assert_eq!(answered("dev lynn", &all), Some(all[2].clone()));
     }
 
     #[test]

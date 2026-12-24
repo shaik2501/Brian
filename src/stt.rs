@@ -567,13 +567,38 @@ pub fn set_hint(words: Vec<String>) {
     *HINT.lock().unwrap() = words;
 }
 
-fn prompt_now() -> String {
-    let h = HINT.lock().unwrap();
-    if h.is_empty() {
+/// The open choices first, then real names. While a permission card waits, only its own words: nothing may bend them.
+fn build_prompt(hint: &[String], names: &[String]) -> String {
+    let card = hint.first().is_some_and(|h| h.starts_with("Say allow"));
+    let mut words: Vec<&str> = hint.iter().map(String::as_str).collect();
+    if !card {
+        words.extend(names.iter().map(String::as_str).filter(|n| !hint.iter().any(|h| h == n)));
+    }
+    if words.is_empty() {
         PROMPT.to_string()
     } else {
-        format!("{PROMPT}, {}", h.join(", "))
+        format!("{PROMPT}, {}", words.join(", "))
     }
+}
+
+/// What was transcribed lately (memory only), to know that a command was spoken.
+static HEARD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn note_heard(text: &str) {
+    let w = crate::soundlike::words(text).join(" ");
+    if !w.is_empty() {
+        let mut h = HEARD.lock().unwrap();
+        h.push(w);
+        if h.len() > 6 {
+            h.remove(0);
+        }
+    }
+}
+
+/// These words came by voice (they are all of, or a part of, something just heard).
+pub fn was_spoken(cmd: &str) -> bool {
+    let w = format!(" {} ", crate::soundlike::words(cmd).join(" "));
+    w.len() > 2 && HEARD.lock().unwrap().iter().any(|h| format!(" {h} ").contains(&w))
 }
 
 pub async fn transcribe(wav: &[u8], s: &Settings) -> Result<String> {
@@ -593,9 +618,11 @@ pub async fn heard(wav: &[u8], s: &Settings) -> Result<String> {
         .text("temperature", "0.0")
         .text("temperature_inc", "0.0")
         .text("language", if s.whisper_language.trim().is_empty() { "en".to_string() } else { s.whisper_language.trim().to_string() });
-    // the choices of an open question help Whisper tell "Ivy" from "Ivan"
-    if !HINT.lock().unwrap().is_empty() {
-        form = form.text("prompt", prompt_now());
+    // the choices of an open question and real names help Whisper tell "Ivy" from "Ivan"
+    let hint = HINT.lock().unwrap().clone();
+    let names = crate::hearing::prompt_names();
+    if !hint.is_empty() || !names.is_empty() {
+        form = form.text("prompt", build_prompt(&hint, &names));
     }
     if ON_CPU.load(Ordering::SeqCst) || (CARD_KNOWN.load(Ordering::SeqCst) && !CARD_HERE.load(Ordering::SeqCst)) {
         // greedy, and a shorter window: the two that matter on the processor
@@ -613,7 +640,9 @@ pub async fn heard(wav: &[u8], s: &Settings) -> Result<String> {
     }
     let text = v["text"].as_str().unwrap_or("").replace('\n', " ");
     let (_, rms) = wav_levels(wav);
-    Ok(clean(&text.split_whitespace().collect::<Vec<_>>().join(" "), rms))
+    let text = clean(&text.split_whitespace().collect::<Vec<_>>().join(" "), rms);
+    note_heard(&text);
+    Ok(text)
 }
 
 #[derive(Clone, Copy, Debug, Default)]

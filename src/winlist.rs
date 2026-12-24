@@ -147,7 +147,7 @@ pub fn installed_now() -> Vec<String> {
     v
 }
 
-fn installed_apps() -> Vec<String> {
+pub fn installed_apps() -> Vec<String> {
     preload_installed();
     INSTALLED.get().map(|c| c.lock().unwrap().clone()).unwrap_or_default()
 }

@@ -606,11 +606,27 @@ pub fn page_tiles(elems: &[(&str, &str)]) -> Vec<String> {
         if words.iter().any(|w| matches!(*w, "tab" | "tabs" | "add" | "new" | "create" | "manage" | "edit" | "bookmark" | "address")) || PROFILE_MARKERS.iter().any(|m| l.contains(m)) {
             continue;
         }
-        if matches!(*ct, "Button" | "ListItem" | "Hyperlink" | "Image" | "Group" | "Custom") && !tiles.iter().any(|x| x.eq_ignore_ascii_case(n)) {
+        // two profiles may differ only in capitals: both are kept
+        if matches!(*ct, "Button" | "ListItem" | "Hyperlink" | "Image" | "Group" | "Custom") && !tiles.iter().any(|x| x == n) {
             tiles.push(n.to_string());
         }
     }
     tiles
+}
+
+/// The command names the tile `clicked`: as written or as it sounds. Of two names that differ only in capitals, the
+/// words "all small" or "capital" must say which.
+fn said_tile(command: &str, tiles: &[String], clicked: &str) -> bool {
+    let names: Vec<&str> = tiles.iter().map(String::as_str).collect();
+    let clicked = clicked.trim();
+    // the clicked text as the tile writes it, else in any capitals
+    let Some(at) = names.iter().position(|n| *n == clicked).or_else(|| names.iter().position(|n| n.eq_ignore_ascii_case(clicked))) else { return false };
+    let twins: Vec<usize> = (0..names.len()).filter(|i| crate::soundlike::same_name(names[*i], names[at])).collect();
+    let pick = |v: &[usize]| if v.len() == 1 { v.first().copied() } else { crate::soundlike::by_case(command, &names, v) };
+    if has_word(&command.to_lowercase(), &clicked.to_lowercase()) {
+        return pick(&twins) == Some(at);
+    }
+    crate::soundlike::scan(command, &names, 3).iter().any(|h| h.names.contains(&at) && pick(&h.names) == Some(at))
 }
 
 /// Is this screen a "who is using this" picker, and is `clicked` one of its profile tiles?
@@ -630,10 +646,35 @@ pub fn profile_click(elems: &[(&str, &str)], title: &str, command: &str, clicked
     if !tiles.iter().any(|x| x.eq_ignore_ascii_case(clicked.trim())) {
         return ProfileClick::No;
     }
-    if tiles.len() <= 1 || has_word(&low(command), &low(clicked.trim())) {
+    if tiles.len() <= 1 || said_tile(command, &tiles, clicked) {
         return ProfileClick::Allowed;
     }
     ProfileClick::Ask(tiles)
+}
+
+#[cfg(test)]
+mod heard_profile_tests {
+    use super::*;
+
+    fn picker() -> Vec<((i32, i32, i32, i32), &'static str, &'static str)> {
+        vec![((0, 0, 400, 60), "Text", "Who's watching?"), ((0, 100, 100, 200), "Button", "marlow finch"), ((110, 100, 210, 200), "Button", "Marlow Finch"), ((220, 100, 320, 200), "Button", "Devlin")]
+    }
+
+    #[test]
+    fn a_name_heard_wrongly_needs_no_question_and_capitals_are_kept_apart() {
+        let list: Vec<(&str, &str)> = picker().iter().map(|e| (e.1, e.2)).collect();
+        assert_eq!(page_tiles(&list).len(), 3);
+        assert_eq!(profile_click(&list, "App", "choose dev lynn", "Devlin"), ProfileClick::Allowed);
+        assert_eq!(profile_click(&list, "App", "choose mallow pinch with all small", "marlow finch"), ProfileClick::Allowed);
+        for (cmd, tile) in [("choose mallow pinch", "marlow finch"), ("choose marlow finch", "marlow finch"), ("choose mallow pinch with all small", "Marlow Finch"), ("open it", "Devlin")] {
+            assert!(matches!(profile_click(&list, "App", cmd, tile), ProfileClick::Ask(_)), "{cmd} / {tile}");
+        }
+        assert_eq!(profile_ask_needed(&picker(), "App", "choose dev lynn", "Devlin", (250, 150)), None);
+        assert_eq!(profile_ask_needed(&picker(), "App", "choose mallow pinch all small", "marlow finch", (50, 150)), None);
+        assert!(profile_ask_needed(&picker(), "App", "choose marlow finch", "marlow finch", (50, 150)).is_some());
+        assert!(chosen_profile_guard(&picker(), "App", "marlow finch", (50, 150)).is_ok());
+        assert!(chosen_profile_guard(&picker(), "App", "marlow finch", (150, 150)).is_err(), "the capital one is another profile");
+    }
 }
 
 #[cfg(test)]
@@ -681,7 +722,10 @@ pub fn chosen_profile_guard(elems: &[((i32, i32, i32, i32), &str, &str)], title:
         return Ok(());
     }
     let want = chosen.trim().to_lowercase();
-    let hit = elems.iter().any(|(r, _, n)| click.0 >= r.0 && click.0 < r.2 && click.1 >= r.1 && click.1 < r.3 && n.trim().to_lowercase() == want);
+    // written the same on the screen: a tile with other capitals is another profile
+    let exact = elems.iter().any(|(_, _, n)| n.trim() == chosen.trim());
+    let same = |n: &str| if exact { n.trim() == chosen.trim() } else { n.trim().to_lowercase() == want };
+    let hit = elems.iter().any(|(r, _, n)| click.0 >= r.0 && click.0 < r.2 && click.1 >= r.1 && click.1 < r.3 && same(n));
     if hit {
         Ok(())
     } else {
@@ -759,7 +803,8 @@ pub fn profile_ask_needed(elems: &[((i32, i32, i32, i32), &str, &str)], title: &
     // the command names the tile (or the label's name): nothing to ask
     let bare = lab.replace("profile", "").replace("account", "").replace("button", "");
     let bare = bare.trim();
-    if (!bare.is_empty() && has_word(&cmd, bare)) || has_word(&cmd, &low(&name)) {
+    let twin = tiles.iter().filter(|t| t.eq_ignore_ascii_case(&name)).count() > 1;
+    if said_tile(command, &tiles, &name) || !twin && ((!bare.is_empty() && has_word(&cmd, bare)) || has_word(&cmd, &low(&name))) {
         return None;
     }
     if screen_says && tiles.len() <= 1 && under.is_some() {
