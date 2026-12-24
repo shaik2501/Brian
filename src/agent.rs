@@ -2077,6 +2077,33 @@ fn guess_note(sh: &Shared) -> String {
     out
 }
 
+/// The names a card is about: who receives (send, pay), or what is deleted or closed.
+fn card_names(category: &str, title: &str, exe: &str, headings: &[String]) -> Vec<String> {
+    let to = plain::recipient_from(title, exe, headings);
+    if matches!(category, "send" | "pay") {
+        return to.into_iter().collect();
+    }
+    let app = exe.to_lowercase().trim_end_matches(".exe").to_string();
+    let parts = title.replace(['\u{2013}', '\u{2014}', '|'], "-");
+    let parts = parts.split(" - ").map(str::trim).filter(|p| {
+        let l = p.to_lowercase();
+        !p.is_empty() && l != app && !["google chrome", "microsoft edge", "mozilla firefox"].contains(&l.as_str())
+    });
+    to.into_iter().chain(parts.map(str::to_string)).collect()
+}
+
+/// "You said ..., this goes to ...": a spoken job whose card names something the user did not say (the model may have
+/// guessed it). None in Bypass mode, for other risks, and when a name was said.
+fn model_guess(mode: perms::PermMode, category: &str, said: &str, names: &[String]) -> Option<String> {
+    if mode == perms::PermMode::Bypass || !GUESS_ASKS.contains(&category) {
+        return None;
+    }
+    let name = safety::unsaid_name(said, names)?;
+    let heard: String = said.trim().chars().take(100).collect();
+    let what = if matches!(category, "send" | "pay") { "goes to" } else { "is about" };
+    Some(format!("You said \"{heard}\", this {what} {name}. "))
+}
+
 /// A permission decision with a guessed name in the job: the risky kinds are asked, except in Bypass mode.
 fn decide_guessed(mode: perms::PermMode, list: &[perms::Allowed], risk: &safety::Risk, place: Option<&str>, guessed: bool) -> perms::Decision {
     if guessed && GUESS_ASKS.contains(&risk.category) && mode != perms::PermMode::Bypass {
@@ -3238,6 +3265,8 @@ struct RealDesk<'a> {
     away: Option<Instant>,
     /// said on the card about guessed names (never logged: it holds what was heard)
     note: String,
+    /// "You said ..., this goes to ...", set when the risk is judged
+    odd: &'a std::cell::RefCell<String>,
 }
 
 impl keyflow::Desktop for RealDesk<'_> {
@@ -3290,7 +3319,7 @@ impl keyflow::Desktop for RealDesk<'_> {
     }
     fn ask(&mut self, q: &str, remember: Option<String>) -> keyflow::Answer {
         self.em.log(format!("Asked about keys in the working window: {}", q.lines().next().unwrap_or("")));
-        ask_card(self.sh, self.em, &format!("{}{q}", self.note), remember)
+        ask_card(self.sh, self.em, &format!("{}{}{q}", self.note, self.odd.borrow()), remember)
     }
     fn stopped(&self) -> bool {
         stopped(self.sh)
@@ -3460,16 +3489,36 @@ static UI_CACHE: std::sync::LazyLock<Mutex<crate::uicache::UiCache>> = std::sync
 /// The user chose a profile and its tile is in the element list: press it directly (never a browser button of the same name).
 /// None when the tile is not listed (the model presses it; the guard still allows only that tile).
 fn press_chosen_tile(elems: &[uia::Elem], chosen: &str) -> Option<String> {
-    let offered: Vec<(&str, &str)> = elems.iter().map(|e| (e.ctype, e.name.as_str())).collect();
-    let tiles = safety::page_tiles(&offered);
-    if !tiles.iter().any(|t| t.eq_ignore_ascii_case(chosen)) {
-        return None;
-    }
-    let e = elems.iter().find(|e| e.name.trim().eq_ignore_ascii_case(chosen.trim()))?;
+    let list: Vec<((i32, i32, i32, i32), &str, &str)> = elems.iter().map(|e| (e.rect, e.ctype, e.name.as_str())).collect();
+    let e = &elems[tile_to_press(&list, chosen)?];
     match uia::click_element(e) {
         Ok(d) => Some(format!("Pressed the profile tile '{}' ({d}). Carry on with the original request from the new screen.", e.name)),
         Err(_) => None,
     }
+}
+
+/// The element to press for the chosen profile: a picker tile, and only when exactly one fits.
+fn tile_to_press(list: &[((i32, i32, i32, i32), &str, &str)], chosen: &str) -> Option<usize> {
+    match safety::chosen_tiles(list, chosen)[..] {
+        [i] if !safety::page_tiles(&[(list[i].1, list[i].2)]).is_empty() => Some(i),
+        _ => None,
+    }
+}
+
+/// The tiles the user must be asked about: the click would pick a profile, and two tiles on this screen fit its
+/// name. Left to right, then top to bottom.
+fn unclear_tiles(list: &[((i32, i32, i32, i32), &str, &str)], title: &str, chosen: Option<&str>, point: (i32, i32)) -> Vec<usize> {
+    if !safety::on_picker(title, &list.iter().map(|e| e.2).collect::<Vec<_>>()) {
+        return Vec::new();
+    }
+    let under = list.iter().find(|(r, ct, n)| point.0 >= r.0 && point.0 < r.2 && point.1 >= r.1 && point.1 < r.3 && !safety::page_tiles(&[(ct, n)]).is_empty()).map(|e| e.2);
+    let Some(want) = chosen.or(under) else { return Vec::new() };
+    let mut tiles = safety::chosen_tiles(list, want);
+    if tiles.len() < 2 {
+        return Vec::new();
+    }
+    tiles.sort_by_key(|i| (list[*i].0 .0, list[*i].0 .1));
+    tiles
 }
 
 /// Time the element scan gets; what it has found by then is used.
@@ -4108,10 +4157,13 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
     let mut chosen_profile: Option<String> = sh.late_profile.lock().unwrap().take();
     // Chrome's own "who is using" screen is answered with the saved profile, unless the command names another
     if chosen_profile.is_none() && crate::profiles::job().is_none() && elems.iter().any(|e| e.name.to_lowercase().contains("using chrome")) {
-        chosen_profile = crate::rules::current().chrome.map(|c| c.name).filter(|_| !phone_job);
+        // by its folder: the name it has now
+        chosen_profile = crate::rules::current().chrome.filter(|_| !phone_job).map(|c| crate::profiles::installed().into_iter().find(|p| p.dir == c.dir).map_or(c.name, |p| p.name));
     }
     // what the user answered to questions about which profile, in this job only (never an answer to anything else)
     let mut profile_answers: Vec<String> = Vec::new();
+    // the tile the user pointed out when two had the same name
+    let mut picked_tile: Option<(i32, i32, i32, i32)> = None;
     let mut pin_asked = false;
     let mut state_pending: Option<String> = None;
     let mut screen_err = false;
@@ -4615,6 +4667,39 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                         }
                     }
                 }
+                // two tiles of exactly the same name: only the user can say which
+                if let Action::Click { x, y, button, count, .. } = &action {
+                    if button == "left" && *count == 1 {
+                        let (px, py) = input::to_px(*x, *y, frame.screen_x, frame.screen_y, frame.screen_w, frame.screen_h);
+                        let list: Vec<((i32, i32, i32, i32), &str, &str)> = elems.iter().map(|e| (e.rect, e.ctype, e.name.as_str())).collect();
+                        let wtitle = if tgt.hwnd != 0 { apps::title_of(windows::Win32::Foundation::HWND(tgt.hwnd as *mut _)) } else { String::new() };
+                        let done = picked_tile.is_some_and(|r| px >= r.0 && px < r.2 && py >= r.1 && py < r.3);
+                        let two = if done { Vec::new() } else { unclear_tiles(&list, &wtitle, chosen_profile.as_deref(), (px, py)) };
+                        if !two.is_empty() {
+                            let names: Vec<String> = two.iter().enumerate().map(|(k, i)| format!("{} number {}", elems[*i].name.trim(), k + 1)).collect();
+                            let q = format!("There are two profiles with that name. Which one: {}?", names.join(", "));
+                            match wait_for_reply(sh, em, &q, &names, QUESTION_WAIT, Duration::from_millis(50)) {
+                                Asked::Chosen(k) => {
+                                    let e = &elems[two[k]];
+                                    chosen_profile = Some(e.name.trim().to_string());
+                                    picked_tile = Some(e.rect);
+                                    let msg = match uia::click_element(e) {
+                                        Ok(d) => format!("Pressed the profile tile the user chose ({d}). Carry on with the original request from the new screen."),
+                                        Err(_) => format!("The user chose element {}. Press only that tile now (click_element {}).", e.id, e.id),
+                                    };
+                                    responses.push(fr(name, &msg, None));
+                                }
+                                Asked::Text(t) => responses.push(fr(name, &format!("not pressed: the user replied: {} (no profile was chosen yet)", brain::clean(&t, 400)), None)),
+                                other => {
+                                    finish_unanswered(&other, sh, em, steps, t0, &user_text, &q, &names, tgt.hwnd, true);
+                                    return Ok(());
+                                }
+                            }
+                            abort_rest = true;
+                            continue;
+                        }
+                    }
+                }
                 // after the user chose a profile, only that tile may be pressed on the picker screen (by element or by coordinates)
                 if let (Some(p), Action::Click { x, y, button, count, .. }) = (&chosen_profile, &action) {
                     if button == "left" && *count == 1 {
@@ -5071,7 +5156,11 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                         let asked = wait_for_reply(sh, em, question, choices, QUESTION_WAIT, Duration::from_millis(50));
                         if brain::asks_which_profile(question) {
                             match &asked {
-                                Asked::Chosen(i) => profile_answers.push(choices[*i].clone()),
+                                Asked::Chosen(i) => {
+                                    // as shown, so that of two names differing in capitals it is the tapped one
+                                    let bare: Vec<String> = choices.iter().map(|c| safety::tile_name(c)).collect();
+                                    profile_answers.push(crate::soundlike::told_apart(&bare)[*i].clone());
+                                }
                                 Asked::Text(t) => profile_answers.push(t.clone()),
                                 _ => {}
                             }
@@ -5080,7 +5169,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                             Asked::Chosen(i) => {
                                 let pick = choices[i].clone();
                                 if brain::asks_which_profile(question) {
-                                    chosen_profile = Some(pick.clone());
+                                    chosen_profile = Some(safety::tile_name(&pick));
                                 }
                                 em.send(AgentEvent::Action { step, desc: format!("{}You chose {pick}", plain::PLAIN_MARK), ok: true, ms: 0 });
                                 responses.push(fr(name, &format!("The user answered: {pick}. That is their reply to your question, not permission for anything risky. Carry on with the original request from where it stopped."), None));
@@ -5315,8 +5404,13 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                     };
                     let land = perms::landing(point);
                     let place = land.as_ref().and_then(|l| l.place.clone());
-                    let told = if unsure && GUESS_ASKS.contains(&risk.category) { guess.as_str() } else { "" };
-                    match decide_guessed(cur.mode(), &cur.allowed, &risk, place.as_deref(), unsure) {
+                    let odd = land.as_ref().filter(|_| !said.is_empty()).and_then(|l| {
+                        let headings = uia::headings(windows::Win32::Foundation::HWND(l.hwnd as *mut _));
+                        model_guess(cur.mode(), risk.category, &said, &card_names(risk.category, &l.title, &l.exe, &headings))
+                    });
+                    let mut told = if unsure && GUESS_ASKS.contains(&risk.category) { guess.clone() } else { String::new() };
+                    told.push_str(odd.as_deref().unwrap_or(""));
+                    match decide_guessed(cur.mode(), &cur.allowed, &risk, place.as_deref(), unsure || odd.is_some()) {
                         perms::Decision::AllowBypass => em.log(format!("Allowed (bypass): {desc} - {}", risk.reason)),
                         perms::Decision::AllowRemembered => em.log(format!("Allowed (remembered): {desc} - {}", risk.reason)),
                         perms::Decision::Ask { remember } => {
@@ -5586,11 +5680,22 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                         risky_default: elems.iter().filter(|e| e.ctype == "Button").find_map(|e| safety::risky_text(&e.name).filter(|r| matches!(r.category, "pay" | "delete" | "send")).map(|r| safety::Risk { reason: e.name.clone(), ..r })),
                     };
                     let told = if unsure { guess.clone() } else { String::new() };
-                    let mut desk = RealDesk { note: told, sh, em, frame: &frame, s, elem: direct.map(|i| &elems[i]), tgt: &tgt, extras, away: None, field_keys: match &action { Action::TypeText { .. } => true, Action::PressKeys { keys } => crate::clickguard::field_key(keys), _ => false } };
+                    // the working window's recipient or title, for a spoken job
+                    let window = (!said.is_empty() && tgt.hwnd != 0).then(|| {
+                        let h = windows::Win32::Foundation::HWND(tgt.hwnd as *mut _);
+                        (apps::title_of(h), apps::exe_display(h), uia::headings(h))
+                    });
+                    let odd_for = |category: &str| window.as_ref().and_then(|w| model_guess(cur.mode(), category, &said, &card_names(category, &w.0, &w.1, &w.2)));
+                    // filled by the permission rule below, which knows the risk; the card reads it
+                    let odd = std::cell::RefCell::new(String::new());
+                    let mut desk = RealDesk { odd: &odd, note: told, sh, em, frame: &frame, s, elem: direct.map(|i| &elems[i]), tgt: &tgt, extras, away: None, field_keys: match &action { Action::TypeText { .. } => true, Action::PressKeys { keys } => crate::clickguard::field_key(keys), _ => false } };
                     // closing the user asked for needs no question
                     let close_ok = crate::clickguard::close_asked(&sess.user_text);
                     let mut rule = |risk: &safety::Risk, place: Option<&str>| {
-                        if risk.category == "close" && close_ok && !unsure { perms::Decision::AllowRemembered } else { decide_guessed(cur.mode(), &cur.allowed, risk, place, unsure) }
+                        let said_where = odd_for(risk.category);
+                        let doubt = unsure || said_where.is_some();
+                        *odd.borrow_mut() = said_where.unwrap_or_default();
+                        if risk.category == "close" && close_ok && !unsure { perms::Decision::AllowRemembered } else { decide_guessed(cur.mode(), &cur.allowed, risk, place, doubt) }
                     };
                     // the focus watcher stays out of the way while the working window is in front for typing
                     let kf = {

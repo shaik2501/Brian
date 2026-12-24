@@ -288,7 +288,7 @@ fn always_do_shows_the_profile_and_each_line_says_who_keeps_it() {
     }
     p.s.rules_ui.sample = Some(three_lines());
     p.frame(vec![]);
-    for t in ["marlow finch (small letters)", "Brian always does this", "Brian tries to follow this", "always play music in Spotify"] {
+    for t in ["marlow finch (small letters)", "Brian always does this", "Brian tries to follow this", "Always play music in Spotify"] {
         assert!(p.shows(t), "{t}: {:?}", p.texts());
     }
     let mut r = three_lines();

@@ -592,6 +592,92 @@ const NOT_TILES: [&str; 16] = ["back", "close", "minimize", "maximize", "restore
 /// Names that belong to the browser or app chrome, never to a profile picker's tiles.
 const CHROME_UI: [&str; 22] = ["forward", "reload", "refresh", "view site information", "bookmark this tab", "you", "chrome", "tab search", "new tab", "close tab", "address and search bar", "side panel", "extensions", "home", "search tabs", "minimize", "maximize", "restore", "close", "microsoft edge", "profile 1", "customize and control google chrome"];
 
+/// Words a picker may put around a profile's name ("Open marlow finch profile").
+const BEFORE_NAME: [&str; 10] = ["open", "select", "choose", "use", "switch", "to", "continue", "as", "profile", "the"];
+const AFTER_NAME: [&str; 2] = ["profile", "account"];
+
+/// The name in a tile's text, spelt as it is there. A shown label such as "(small letters)" is no part of a name.
+pub fn tile_name(s: &str) -> String {
+    let mut s = s.trim();
+    if let Some(i) = s.rfind(" (") {
+        let tail = &s[i + 2..];
+        if tail == "small letters)" || tail.starts_with("capital ") && tail.ends_with(')') {
+            s = &s[..i];
+        }
+    }
+    let w: Vec<&str> = s.split_whitespace().collect();
+    let is = |list: &[&str], t: &str| list.contains(&t.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase().as_str());
+    match (w.iter().position(|t| !is(&BEFORE_NAME, t)), w.iter().rposition(|t| !is(&AFTER_NAME, t))) {
+        (Some(a), Some(b)) if a <= b => w[a..=b].join(" "),
+        _ => s.to_string(),
+    }
+}
+
+/// The entries that are the chosen name: the exact spelling first; only if there is none, ignoring case. More than
+/// one means it can't be told which.
+pub fn matching(entries: &[&str], chosen: &str) -> Vec<usize> {
+    let (raw, bare) = (chosen.trim(), tile_name(chosen));
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let tier = |t: usize, e: &str| match t {
+        0 => e.trim() == raw,
+        1 => tile_name(e) == bare,
+        2 => e.trim().to_lowercase() == raw.to_lowercase(),
+        _ => tile_name(e).to_lowercase() == bare.to_lowercase(),
+    };
+    (0..4).map(|t| (0..entries.len()).filter(|i| tier(t, entries[*i])).collect::<Vec<_>>()).find(|v| !v.is_empty()).unwrap_or_default()
+}
+
+fn overlaps(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
+    a.0 < b.2 && b.0 < a.2 && a.1 < b.3 && b.1 < a.3
+}
+
+/// Where the chosen profile's tile is, one entry for each place on the screen (a button and its picture are one).
+/// One = that is it; none = not listed; several = the user must be asked.
+pub fn chosen_tiles(elems: &[((i32, i32, i32, i32), &str, &str)], chosen: &str) -> Vec<usize> {
+    let find = |tiles_only: bool| {
+        let among: Vec<usize> = (0..elems.len()).filter(|i| !tiles_only || !page_tiles(&[(elems[*i].1, elems[*i].2)]).is_empty()).collect();
+        let names: Vec<&str> = among.iter().map(|i| elems[*i].2).collect();
+        matching(&names, chosen).into_iter().map(|k| among[k]).collect::<Vec<_>>()
+    };
+    let mut hits = find(true);
+    if hits.is_empty() {
+        hits = find(false);
+    }
+    let mut places: Vec<usize> = Vec::new();
+    for h in hits {
+        if !places.iter().any(|p| overlaps(elems[*p].0, elems[h].0)) {
+            places.push(h);
+        }
+    }
+    places
+}
+
+/// Is this a "who is using this" screen?
+pub fn on_picker(title: &str, names: &[&str]) -> bool {
+    std::iter::once(title).chain(names.iter().copied()).any(|n| {
+        let n = n.to_lowercase();
+        PROFILE_MARKERS.iter().any(|m| n.contains(m))
+    })
+}
+
+/// The first of the names on a card, when the user said none of them: the card then says where this goes.
+pub fn unsaid_name(said: &str, names: &[String]) -> Option<String> {
+    let said_words = crate::soundlike::words(said);
+    if said_words.is_empty() {
+        return None;
+    }
+    let among = |n: &String| {
+        let w = crate::soundlike::words(n);
+        !w.is_empty() && w.iter().all(|w| said_words.contains(w))
+    };
+    if names.iter().any(among) {
+        return None;
+    }
+    names.first().cloned()
+}
+
 /// The tiles of a picker, from the page itself: no browser buttons or tabs, no "Add" / "New" / "Manage" tiles.
 /// `elems` = (control type, name); an empty list means the tiles could not be read (ask without a list).
 pub fn page_tiles(elems: &[(&str, &str)]) -> Vec<String> {
@@ -600,7 +686,7 @@ pub fn page_tiles(elems: &[(&str, &str)]) -> Vec<String> {
         let n = n.trim();
         let l = n.to_lowercase();
         let words: Vec<&str> = l.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
-        if n.is_empty() || n.chars().count() > 25 || NOT_TILES.contains(&l.as_str()) || CHROME_UI.contains(&l.as_str()) {
+        if n.is_empty() || tile_name(n).chars().count() > 25 || NOT_TILES.contains(&l.as_str()) || CHROME_UI.contains(&l.as_str()) {
             continue;
         }
         if words.iter().any(|w| matches!(*w, "tab" | "tabs" | "add" | "new" | "create" | "manage" | "edit" | "bookmark" | "address")) || PROFILE_MARKERS.iter().any(|m| l.contains(m)) {
@@ -617,10 +703,17 @@ pub fn page_tiles(elems: &[(&str, &str)]) -> Vec<String> {
 /// The command names the tile `clicked`: as written or as it sounds. Of two names that differ only in capitals, the
 /// words "all small" or "capital" must say which.
 fn said_tile(command: &str, tiles: &[String], clicked: &str) -> bool {
-    let names: Vec<&str> = tiles.iter().map(String::as_str).collect();
-    let clicked = clicked.trim();
-    // the clicked text as the tile writes it, else in any capitals
-    let Some(at) = names.iter().position(|n| *n == clicked).or_else(|| names.iter().position(|n| n.eq_ignore_ascii_case(clicked))) else { return false };
+    let mut bare: Vec<String> = Vec::new();
+    for t in tiles {
+        let t = tile_name(t);
+        if !bare.contains(&t) {
+            bare.push(t);
+        }
+    }
+    let names: Vec<&str> = bare.iter().map(String::as_str).collect();
+    let clicked = tile_name(clicked);
+    let clicked = clicked.as_str();
+    let [at] = matching(&names, clicked)[..] else { return false };
     let twins: Vec<usize> = (0..names.len()).filter(|i| crate::soundlike::same_name(names[*i], names[at])).collect();
     let pick = |v: &[usize]| if v.len() == 1 { v.first().copied() } else { crate::soundlike::by_case(command, &names, v) };
     if has_word(&command.to_lowercase(), &clicked.to_lowercase()) {
@@ -651,6 +744,10 @@ pub fn profile_click(elems: &[(&str, &str)], title: &str, command: &str, clicked
     }
     ProfileClick::Ask(tiles)
 }
+
+#[cfg(test)]
+#[path = "safety_twin_tests.rs"]
+mod twin_tests;
 
 #[cfg(test)]
 mod heard_profile_tests {
@@ -721,11 +818,12 @@ pub fn chosen_profile_guard(elems: &[((i32, i32, i32, i32), &str, &str)], title:
     if !picker || chosen.trim().is_empty() {
         return Ok(());
     }
-    let want = chosen.trim().to_lowercase();
-    // written the same on the screen: a tile with other capitals is another profile
-    let exact = elems.iter().any(|(_, _, n)| n.trim() == chosen.trim());
-    let same = |n: &str| if exact { n.trim() == chosen.trim() } else { n.trim().to_lowercase() == want };
-    let hit = elems.iter().any(|(r, _, n)| click.0 >= r.0 && click.0 < r.2 && click.1 >= r.1 && click.1 < r.3 && same(n));
+    let tiles = chosen_tiles(elems, chosen);
+    if tiles.len() > 1 {
+        return Err(format!("not pressed: two tiles fit the profile '{}'. Ask the user which one.", chosen.trim()));
+    }
+    // the click is on that tile, or on a part of it that carries its name
+    let hit = tiles.first().is_some_and(|t| elems.iter().any(|(r, _, n)| click.0 >= r.0 && click.0 < r.2 && click.1 >= r.1 && click.1 < r.3 && overlaps(*r, elems[*t].0) && !matching(&[n], chosen).is_empty()));
     if hit {
         Ok(())
     } else {
@@ -803,7 +901,10 @@ pub fn profile_ask_needed(elems: &[((i32, i32, i32, i32), &str, &str)], title: &
     // the command names the tile (or the label's name): nothing to ask
     let bare = lab.replace("profile", "").replace("account", "").replace("button", "");
     let bare = bare.trim();
-    let twin = tiles.iter().filter(|t| t.eq_ignore_ascii_case(&name)).count() > 1;
+    let mut spelt: Vec<String> = tiles.iter().map(|t| tile_name(t)).collect();
+    spelt.sort();
+    spelt.dedup();
+    let twin = spelt.iter().filter(|t| t.to_lowercase() == tile_name(&name).to_lowercase()).count() > 1;
     if said_tile(command, &tiles, &name) || !twin && ((!bare.is_empty() && has_word(&cmd, bare)) || has_word(&cmd, &low(&name))) {
         return None;
     }

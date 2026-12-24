@@ -221,6 +221,12 @@ fn tell(ui: &mut Ui, cur: &Rules, st: &mut RulesUi, out: &mut Vec<Change>) {
     });
 }
 
+/// A saved line as the page shows it; the stored words stay as they are.
+fn capitalised(t: &str) -> String {
+    let mut c = t.chars();
+    c.next().map_or_else(String::new, |f| f.to_uppercase().chain(c).collect())
+}
+
 /// What Brian does every time: the Chrome profile, then the lines the user said.
 fn always(ui: &mut Ui, cur: &Rules, st: &mut RulesUi, out: &mut Vec<Change>) {
     parts::head(ui, "Always do");
@@ -264,7 +270,9 @@ fn rule_row(ui: &mut Ui, st: &mut RulesUi, which: Which, words: &str, on: bool, 
         style::toggle(ui, &mut state, words, true);
         ui.add_space(style::S1);
         ui.vertical(|ui| {
-            let t = RichText::new(words).size(style::T_BODY).color(if on { TEXT() } else { MUTED() });
+            // display only: what is kept and edited stays as the user said it
+            let shown = if matches!(which, Which::Always(_)) { capitalised(words) } else { words.to_string() };
+            let t = RichText::new(shown).size(style::T_BODY).color(if on { TEXT() } else { MUTED() });
             if ui.add(egui::Label::new(t).wrap().sense(egui::Sense::click())).clicked() {
                 st.selected = if open { None } else { Some(which) };
                 st.confirm_delete = None;

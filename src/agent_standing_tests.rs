@@ -153,3 +153,42 @@ fn only_the_users_own_command_is_ever_read_for_it() {
     assert!(src.contains("if !phone_job && !user_cmd.trim().is_empty() {") && src.contains("UserCommand::from_user_text(&user_cmd);\n        match standing_step("));
     assert_eq!(src.matches("add_always(").count(), 1);
 }
+
+#[test]
+fn the_tile_to_press_is_the_chosen_twin_and_equal_names_are_asked() {
+    let tile = |x: i32, n: &'static str| ((x, 100, x + 100, 200), "Button", n);
+    let head = ((0, 0, 400, 60), "Text", "Who's using Chrome?");
+    for (a, b) in [("marlow finch", "Marlow Finch"), ("Marlow Finch", "marlow finch")] {
+        let list = [head, tile(0, a), tile(110, b)];
+        assert_eq!(tile_to_press(&list, a), Some(1), "{a}");
+        assert_eq!(tile_to_press(&list, b), Some(2), "{b}");
+        assert_eq!(tile_to_press(&list, "MARLOW FINCH"), None);
+        assert!(unclear_tiles(&list, "App", None, (50, 150)).is_empty(), "spelt differently: not the same name");
+        assert_eq!(unclear_tiles(&list, "App", Some("MARLOW FINCH"), (50, 150)), [1, 2]);
+    }
+    let same = [head, tile(110, "Devlin"), tile(0, "Devlin")];
+    assert_eq!(tile_to_press(&same, "Devlin"), None);
+    assert_eq!(unclear_tiles(&same, "App", None, (50, 150)), [2, 1], "left to right");
+    assert_eq!(unclear_tiles(&same, "App", Some("Devlin"), (150, 150)), [2, 1]);
+    // a button and the picture inside it are one tile
+    let nested = [head, tile(0, "Devlin"), ((10, 110, 60, 160), "Image", "Devlin")];
+    assert_eq!(tile_to_press(&nested, "Devlin"), Some(1));
+}
+
+#[test]
+fn a_guessed_recipient_is_said_on_the_card_except_in_bypass() {
+    use perms::PermMode as M;
+    let to = card_names("send", "Orvin - WhatsApp", "WhatsApp.exe", &[]);
+    assert_eq!(to, ["Orvin"]);
+    assert_eq!(model_guess(M::Remember, "send", "send hi to Devlin", &to).as_deref(), Some("You said \"send hi to Devlin\", this goes to Orvin. "));
+    assert_eq!(model_guess(M::Remember, "send", "send hi to Orvin", &to), None);
+    assert_eq!(model_guess(M::Bypass, "send", "send hi to Devlin", &to), None);
+    assert_eq!(model_guess(M::Remember, "signin", "send hi to Devlin", &to), None);
+    let thing = card_names("delete", "Report - Notepad", "notepad.exe", &[]);
+    assert!(model_guess(M::Ask, "delete", "delete the budget", &thing).is_some_and(|t| t.contains("this is about Report")));
+    assert_eq!(model_guess(M::Ask, "delete", "delete the report", &thing), None);
+    // a remembered permission does not skip that card
+    let risk = safety::Risk { category: "send", reason: "sends".into(), command: None };
+    let allowed = [perms::Allowed { category: "send".into(), place: "mail.example.com".into(), command: String::new() }];
+    assert!(matches!(decide_guessed(M::Remember, &allowed, &risk, Some("mail.example.com"), true), perms::Decision::Ask { .. }));
+}

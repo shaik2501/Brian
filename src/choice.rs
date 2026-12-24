@@ -281,9 +281,11 @@ mod tests {
 /// names the picker would offer, with the same matching as for a choice. Exactly one distinct name must fit; none or
 /// more than one means the picker asks as usual.
 pub fn profile_from_answers(answers: &[String], names: &[String]) -> Option<usize> {
+    // the names alone, without the words a tile puts around them
+    let names: Vec<String> = names.iter().map(|n| crate::safety::tile_name(n)).collect();
     let mut hit: Option<usize> = None;
     for a in answers {
-        if let Reply::Choice(i) = classify(a, names) {
+        if let Reply::Choice(i) = classify(a, &names) {
             match hit {
                 None => hit = Some(i),
                 Some(j) if j == i => {}
