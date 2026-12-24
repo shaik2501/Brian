@@ -89,7 +89,7 @@ If a speech program says Windows is missing a runtime, the setup offers Microsof
 
 **Closing.** Closing the window only hides Brian. It keeps running near the clock. To quit, right-click its star icon and choose **Quit Brian**.
 
-**Faster steps (optional).** Settings, General, "Watch the screen for faster steps (hybrid)". This is new and off by default.
+**Faster steps (optional).** Settings, General, "Hybrid mode: watch the screen for faster steps". This is new and off by default.
 
 ## Spoken replies
 

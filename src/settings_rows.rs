@@ -417,6 +417,14 @@ mod tests {
     }
 
     #[test]
+    fn a_settings_file_with_the_removed_corner_bar_switch_still_loads() {
+        for v in [true, false] {
+            let s: Settings = toml::from_str(&format!("always_on_top_while_running = {v}\nhybrid = true\n")).expect("an old file loads");
+            assert!(s.hybrid && s.always_on_top_while_running == v);
+        }
+    }
+
+    #[test]
     fn every_toggle_saves_the_setting_its_tick_box_saved() {
         let fields: [(&str, fn(&Settings) -> bool); 7] = [
             ("Run simple commands instantly", |s| s.instant_commands),
