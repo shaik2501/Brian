@@ -74,6 +74,10 @@ pub enum Action {
     Click { x: i64, y: i64, button: String, count: u32, target: String },
     Move { x: i64, y: i64 },
     Drag { x1: i64, y1: i64, x2: i64, y2: i64 },
+    /// keep a picture on the screen in memory for draw_picture
+    RememberPicture { x1: i64, y1: i64, x2: i64, y2: i64 },
+    /// draw the remembered picture in the working window
+    DrawPicture { sketch: bool, area: Option<(i64, i64, i64, i64)> },
     Scroll { x: i64, y: i64, amount: i64 },
     TypeText { text: String, replace: bool },
     SelectTab { title: String },
@@ -115,6 +119,8 @@ impl Action {
             }
             Action::Move { x, y } => format!("move to ({x},{y})"),
             Action::Drag { x1, y1, x2, y2 } => format!("drag ({x1},{y1}) -> ({x2},{y2})"),
+            Action::RememberPicture { .. } => "remember the picture".to_string(),
+            Action::DrawPicture { sketch, .. } => format!("draw the picture{}", if *sketch { " as a sketch" } else { "" }),
             Action::Scroll { x, y, amount } => format!("scroll {amount} at ({x},{y})"),
             Action::TypeText { text, .. } => format!("type \"{}\"{}", text.trim_end_matches('\n').chars().take(80).collect::<String>(), if text.ends_with('\n') { " and press Enter" } else { "" }),
             Action::PressKeys { keys } => format!("press {keys}"),
@@ -161,6 +167,8 @@ pub fn parse_call(name: &str, a: &Value) -> Result<Action, String> {
         },
         "move" => Action::Move { x: int(&a["x"]), y: int(&a["y"]) },
         "drag" => Action::Drag { x1: int(&a["x1"]), y1: int(&a["y1"]), x2: int(&a["x2"]), y2: int(&a["y2"]) },
+        "remember_picture" => Action::RememberPicture { x1: int(&a["x1"]), y1: int(&a["y1"]), x2: int(&a["x2"]), y2: int(&a["y2"]) },
+        "draw_picture" => Action::DrawPicture { sketch: s(&a["style"]).eq_ignore_ascii_case("sketch"), area: a.get("x2").map(|_| (int(&a["x1"]), int(&a["y1"]), int(&a["x2"]), int(&a["y2"]))) },
         "scroll" => Action::Scroll { x: int(&a["x"]), y: int(&a["y"]), amount: int(&a["amount"]) },
         "type_text" => {
             // submit: Enter in the same step; it is carried as a final newline, so every Enter check applies
@@ -316,6 +324,10 @@ pub fn base_declarations() -> Value {
          "parameters": xy(vec![("x", x()), ("y", y())], vec!["x","y"])},
         {"name": "drag", "description": "Press at (x1,y1), drag to (x2,y2), release.",
          "parameters": xy(vec![("x1", x()), ("y1", y()), ("x2", x()), ("y2", y())], vec!["x1","y1","x2","y2"])},
+        {"name": "remember_picture", "description": "Keep a picture that is on the screen in memory, to draw it later with draw_picture. Show it large first (open it), then give the box around exactly the picture, without the page around it.",
+         "parameters": xy(vec![("x1", x()), ("y1", y()), ("x2", x()), ("y2", y())], vec!["x1","y1","x2","y2"])},
+        {"name": "draw_picture", "description": "Draw the remembered picture with the real mouse in the working window (open Paint first, with an empty canvas). Brian chooses brushes and colours and paints every stroke itself; it takes up to 3 minutes. Never drag for drawing yourself. x1..y2 only for an app other than Paint: its empty drawing area.",
+         "parameters": xy(vec![("style", json!({"type":"STRING","enum":["colour","sketch"],"description":"default colour"})), ("x1", x()), ("y1", y()), ("x2", x()), ("y2", y())], vec![])},
         {"name": "scroll", "description": "Scroll the mouse wheel at a point. Positive amount scrolls down, negative up.",
          "parameters": xy(vec![("x", x()), ("y", y()), ("amount", p("INTEGER", "notches, + down / - up"))], vec!["x","y","amount"])},
         {"name": "type_text", "description": "Type text into the focused control (Unicode ok). Click the field first if needed. For a date field pass the date as year-month-day (2027-03-14); Brian types it in the field's own order and reads it back.",

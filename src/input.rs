@@ -253,6 +253,15 @@ pub fn post_enter(hwnd: isize) {
     }
 }
 
+/// One mouse point of a drawing stroke (injected, so the user's own input stays tellable from it).
+pub fn pointer(x: i32, y: i32) -> Result<()> {
+    move_virtual(x, y)
+}
+
+pub fn left_button(down: bool) -> Result<()> {
+    send(&[mouse_input(if down { MOUSEEVENTF_LEFTDOWN } else { MOUSEEVENTF_LEFTUP }, 0)])
+}
+
 /// Absolute move over the whole virtual desktop (works with negative coordinates).
 fn move_virtual(x: i32, y: i32) -> Result<()> {
     use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN};

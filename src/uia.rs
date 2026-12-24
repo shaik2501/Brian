@@ -11,7 +11,7 @@ thread_local! {
     static UIA: RefCell<Option<IUIAutomation>> = const { RefCell::new(None) };
 }
 
-fn auto() -> Result<IUIAutomation> {
+pub(crate) fn auto() -> Result<IUIAutomation> {
     UIA.with(|c| {
         if let Some(a) = c.borrow().as_ref() {
             return Ok(a.clone());

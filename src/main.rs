@@ -1,5 +1,8 @@
 ﻿#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod agent;
+mod draw;
+mod draw_run;
+mod paint;
 mod screenlock;
 mod watch;
 mod screenmap;
