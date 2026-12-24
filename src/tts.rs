@@ -18,6 +18,10 @@ pub const THREADS: i32 = 6;
 pub const TAIL_MS: u64 = 600;
 /// An open output device is closed after this long without sound.
 const DEVICE_IDLE: Duration = Duration::from_secs(10);
+/// Sound waiting and none of it taken for this long: the output device is dead.
+const STALLED: Duration = Duration::from_millis(1500);
+/// The most that Brian's talking may put off the time limit of one question.
+pub const MAX_POSTPONE: Duration = Duration::from_secs(60);
 
 /// Speaker ids 0..53 in the order of the model's own `speaker_names` metadata (v1.0).
 pub const SPEAKER_NAMES: [&str; 54] = [
@@ -257,9 +261,10 @@ pub fn speaking_within(tail_ms: u64) -> bool {
     last != 0 && clock().saturating_sub(last) < tail_ms
 }
 
-/// The clock of a time limit for an answer: it starts when Brian has finished saying the question.
-pub fn answer_clock(started: Instant) -> Instant {
-    if speaking_within(0) { Instant::now() } else { started }
+/// The clock of a time limit for an answer: it starts when Brian has finished saying the question. `since` is when
+/// the question was asked: a voice that never finishes cannot keep it open for good.
+pub fn answer_clock(started: Instant, since: Instant) -> Instant {
+    if speaking_within(0) && since.elapsed() < MAX_POSTPONE { Instant::now() } else { started }
 }
 
 /// Stop any speech at once. Harmless when there is none.
@@ -280,6 +285,10 @@ struct Shared {
     asked: AtomicU64,
     done: AtomicU64,
     loaded: AtomicBool,
+    /// samples taken by the output, to notice that it stopped taking them
+    taken: AtomicU64,
+    /// the output reported an error
+    dead: AtomicBool,
     quit: AtomicBool,
     failed: Mutex<Option<String>>,
 }
@@ -318,6 +327,9 @@ enum Msg {
 #[derive(Clone)]
 pub enum Output {
     Device,
+    /// opens while the flag is set and never takes any sound: a device that has gone
+    #[cfg(test)]
+    Fake(Arc<AtomicBool>),
     /// no sound at all: the samples that "play", at the speed a device would take them (tests)
     Silent(Arc<Mutex<Vec<f32>>>),
 }
@@ -349,6 +361,8 @@ impl Tts {
             asked: AtomicU64::new(0),
             done: AtomicU64::new(0),
             loaded: AtomicBool::new(false),
+            taken: AtomicU64::new(0),
+            dead: AtomicBool::new(false),
             quit: AtomicBool::new(false),
             failed: Mutex::new(None),
         });
@@ -374,6 +388,12 @@ impl Tts {
     }
     pub fn stop(&self) {
         self.sh.stop();
+    }
+    /// Queue silence, as if a line were being said.
+    #[cfg(test)]
+    pub fn play_for_test(&self, samples: usize) {
+        self.sh.queue.lock().unwrap().extend(std::iter::repeat_n(0.0, samples));
+        self.player.unpark();
     }
     pub fn is_speaking(&self) -> bool {
         self.sh.speaking()
@@ -521,27 +541,44 @@ fn player(sh: Arc<Shared>, output: Output) {
                 }
             }
         }
-        Output::Device => {
-            let mut stream = None;
-            let mut quiet = Instant::now();
-            while !sh.quit.load(Ordering::SeqCst) {
-                std::thread::park_timeout(Duration::from_millis(if stream.is_some() { 500 } else { 100 }));
-                if !sh.queue.lock().unwrap().is_empty() {
-                    quiet = Instant::now();
-                    if stream.is_none() {
-                        stream = open_output(&sh);
-                        if stream.is_none() {
-                            *sh.failed.lock().unwrap() = Some("The speakers could not be opened, so replies are shown as text only.".into());
-                            sh.stop();
-                        }
-                    }
-                } else if quiet.elapsed() > DEVICE_IDLE {
-                    stream = None;
+        Output::Device => run_device(&sh, || open_output(&sh)),
+        #[cfg(test)]
+        Output::Fake(works) => run_device(&sh, || works.load(Ordering::SeqCst).then_some(())),
+    }
+}
+
+/// Keep an output open while there is sound for it. One that reports an error or stops taking sound is dropped with
+/// what was to be said, so Brian is not "talking" for ever; the next line opens it again.
+fn run_device<S>(sh: &Arc<Shared>, open: impl Fn() -> Option<S>) {
+    let mut stream = None;
+    let mut quiet = Instant::now();
+    let (mut taken, mut moved) = (0, Instant::now());
+    while !sh.quit.load(Ordering::SeqCst) {
+        std::thread::park_timeout(Duration::from_millis(if stream.is_some() { 250 } else { 100 }));
+        let waiting = !sh.queue.lock().unwrap().is_empty();
+        let now = sh.taken.load(Ordering::SeqCst);
+        if !waiting || stream.is_none() || now != taken {
+            (taken, moved) = (now, Instant::now());
+        }
+        if sh.dead.swap(false, Ordering::SeqCst) || moved.elapsed() >= STALLED {
+            crate::runlog::line("voice output stopped taking sound");
+            stream = None;
+            sh.stop();
+            moved = Instant::now();
+        } else if waiting {
+            quiet = Instant::now();
+            if stream.is_none() {
+                stream = open();
+                if stream.is_none() {
+                    *sh.failed.lock().unwrap() = Some("The speakers could not be opened, so replies are shown as text only.".into());
+                    sh.stop();
                 }
             }
-            drop(stream);
+        } else if quiet.elapsed() > DEVICE_IDLE {
+            stream = None;
         }
     }
+    drop(stream);
 }
 
 fn open_output(sh: &Arc<Shared>) -> Option<cpal::Stream> {
@@ -552,10 +589,13 @@ fn open_output(sh: &Arc<Shared>) -> Option<cpal::Stream> {
         return None;
     }
     let (channels, out_rate) = (cfg.channels() as usize, cfg.sample_rate() as f64);
-    let sh = sh.clone();
+    let (sh, err) = (sh.clone(), sh.clone());
     let mut pos = 0.0f64;
     let stream = dev
-        .build_output_stream(cfg.config(), move |data: &mut [f32], _| fill(data, channels, out_rate, &mut pos, &sh), |e| crate::runlog::line(&format!("voice output: {}", crate::runlog::sanitize(&e.to_string()))), None)
+        .build_output_stream(cfg.config(), move |data: &mut [f32], _| fill(data, channels, out_rate, &mut pos, &sh), move |e| {
+            crate::runlog::line(&format!("voice output: {}", crate::runlog::sanitize(&e.to_string())));
+            err.dead.store(true, Ordering::SeqCst);
+        }, None)
         .ok()?;
     stream.play().ok()?;
     Some(stream)
@@ -577,6 +617,7 @@ fn fill(data: &mut [f32], channels: usize, out_rate: f64, pos: &mut f64, sh: &Sh
             while *pos >= 1.0 {
                 *pos -= 1.0;
                 q.pop_front();
+                sh.taken.fetch_add(1, Ordering::Relaxed);
             }
         }
         frame.fill(v);
@@ -667,9 +708,26 @@ mod tests {
         assert_eq!(sink.lock().unwrap().len(), n);
         assert!(speaking_within(TAIL_MS), "the microphone stays closed for the tail");
         let at = Instant::now() - Duration::from_secs(5);
-        assert_eq!(answer_clock(at), at, "once it has finished, the answer time runs");
+        assert_eq!(answer_clock(at, at), at, "once it has finished, the answer time runs");
         tts.sh.queue.lock().unwrap().push_back(0.0);
-        assert!(answer_clock(at) > at, "and not while it is talking");
+        assert!(answer_clock(at, Instant::now()) > at, "and not while it is talking");
+        assert_eq!(answer_clock(at, Instant::now() - MAX_POSTPONE), at, "but not for ever");
+    }
+
+    #[test]
+    fn a_dead_output_ends_the_speech_and_the_next_line_tries_again() {
+        if !crate::setup::net_tests::in_child("tts::tests::a_dead_output_ends_the_speech_and_the_next_line_tries_again", &[]) {
+            return;
+        }
+        let works = Arc::new(AtomicBool::new(true));
+        let p = Paths { model: "Z:/no".into(), engine_lib: "Z:/no".into() };
+        let tts = Tts::start(p, THREADS, Output::Fake(works), open, Duration::from_secs(60));
+        for _ in 0..2 {
+            tts.play_for_test(24_000);
+            assert!(speaking_within(0));
+            wait("the stall", 5, || !tts.is_speaking());
+            wait("the microphone to open again", 3, || !speaking_within(TAIL_MS));
+        }
     }
 
     #[test]

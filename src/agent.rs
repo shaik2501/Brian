@@ -1948,12 +1948,14 @@ fn ask_card(sh: &Shared, em: &Emitter, text: &str, remember: Option<String>) -> 
     em.send(AgentEvent::Status("Waiting for confirmation".into()));
     em.send(AgentEvent::NeedsConfirm { id, desc: text.to_string(), remember, kind: String::new() });
     let mut asked_at = Instant::now();
+    let mut since = asked_at;
     let answer = loop {
         // the time to answer starts when Brian has finished saying the question
         if sh.rearm.swap(false, Ordering::SeqCst) {
             asked_at = Instant::now();
+            since = asked_at;
         }
-        asked_at = crate::tts::answer_clock(asked_at);
+        asked_at = crate::tts::answer_clock(asked_at, since);
         let given = {
             let mut c = sh.confirms.lock().unwrap();
             c.iter().position(|(i, _)| *i == id).map(|pos| c.remove(pos).1)
@@ -2007,8 +2009,9 @@ fn wait_for_reply(sh: &Shared, em: &Emitter, question: &str, choices: &[String],
         *sh.question.lock().unwrap() = Some((shown.clone(), choices.to_vec()));
         crate::stt::set_hint(choices.to_vec());
         let mut started = Instant::now();
+        let began = started;
         let got: Result<String, Asked> = loop {
-            started = crate::tts::answer_clock(started);
+            started = crate::tts::answer_clock(started, began);
             if stopped(sh) {
                 break Err(Asked::Stopped);
             }
@@ -4898,11 +4901,13 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                                 em.log(format!("Asked: {desc} - {} [{}]", risk.reason, place.as_deref().unwrap_or("unknown place")));
                                 em.send(AgentEvent::NeedsConfirm { id, desc: format!("{note}{qtext}"), remember: rem, kind: risk.category.to_string() });
                                 let mut asked_at = Instant::now();
+                                let mut since = asked_at;
                                 let answer = loop {
                                     if sh.rearm.swap(false, Ordering::SeqCst) {
                                         asked_at = Instant::now();
+                                        since = asked_at;
                                     }
-                                    asked_at = crate::tts::answer_clock(asked_at);
+                                    asked_at = crate::tts::answer_clock(asked_at, since);
                                     let given = {
                                         let mut c = sh.confirms.lock().unwrap();
                                         c.iter().position(|(i, _)| *i == id).map(|pos| c.remove(pos).1)
@@ -6158,6 +6163,20 @@ mod model_tests {
             assert!(ended.elapsed() >= crate::perms::CONFIRM_TIMEOUT - Duration::from_secs(1), "{:?}", ended.elapsed());
             assert!(rx.try_iter().any(|e| matches!(e, AgentEvent::ConfirmTimedOut(i) if i == id)));
         });
+    }
+
+    /// Takes the real time limit (two minutes): `cargo test a_dead_voice_leaves -- --ignored`.
+    #[test]
+    #[ignore]
+    fn a_dead_voice_leaves_the_permission_question_to_time_out_as_no() {
+        let (_s, sh, em, _rx) = harness();
+        let p = crate::tts::Paths { model: "Z:/no".into(), engine_lib: "Z:/no".into() };
+        let works = Arc::new(AtomicBool::new(true));
+        let tts = crate::tts::Tts::start(p, 1, crate::tts::Output::Fake(works), |_| true, Duration::from_secs(60));
+        tts.play_for_test(24_000);
+        let t = Instant::now();
+        assert_eq!(ask_yes_no(&sh, &em, "Delete the file?"), Some(false));
+        assert!(t.elapsed() < crate::perms::CONFIRM_TIMEOUT + Duration::from_secs(10), "{:?}", t.elapsed());
     }
 
     fn ok_reply(text: &str) -> Value {
