@@ -25,6 +25,8 @@ const MARGIN: f32 = 16.0;
 mod voicing;
 #[path = "ui_listen.rs"]
 mod listening;
+#[path = "ui_window.rs"]
+mod windowing;
 #[path = "ui_setup.rs"]
 mod setup_screen;
 #[cfg(test)]
@@ -139,39 +141,7 @@ fn main_window() -> Option<windows::Win32::Foundation::HWND> {
 }
 
 fn window_visible() -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
-    main_window().is_some_and(|h| unsafe { IsWindowVisible(h).as_bool() })
-}
-
-fn window_minimized() -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::IsIconic;
-    main_window().is_some_and(|h| unsafe { IsIconic(h).as_bool() })
-}
-
-/// A minimised or maximised window back to its normal size without the focus. winit would use SW_RESTORE, which takes it.
-fn quiet_restore() {
-    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsZoomed, ShowWindow, SW_SHOWNOACTIVATE};
-    if let Some(h) = main_window() {
-        unsafe {
-            if IsIconic(h).as_bool() || IsZoomed(h).as_bool() {
-                let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
-            }
-        }
-    }
-}
-
-/// Above the other windows without the focus. `stay`: it is the corner bar, which is always on top.
-fn quiet_raise(stay: bool) {
-    use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE};
-    if let Some(h) = main_window() {
-        let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE;
-        unsafe {
-            let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
-            if !stay {
-                let _ = SetWindowPos(h, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
-            }
-        }
-    }
+    main_window().is_some_and(windowing::visible)
 }
 
 /// The same options with only a DX12 instance, on the discrete GPU when there is one.
@@ -408,7 +378,16 @@ struct BrianApp {
     reveal: bool,
     /// a normal launch still has to ask for the focus
     launch_focus: bool,
-    perm_unseen: Option<Instant>,
+    /// the window stands in for the bubble while a question waits
+    stand: windowing::Stand,
+    /// Brian has started working: the window it works in is known
+    acting: bool,
+    /// the working window the main window was last put behind
+    behind_done: isize,
+    /// the user asked for the window during this job: it stays where they put it
+    opened_in_job: bool,
+    /// the window that had the focus before a maximised window had to be shown
+    give_back: Option<(isize, Instant)>,
     input: String,
     status: String,
     log: Vec<Row>,
@@ -540,7 +519,11 @@ impl BrianApp {
             ctx: cc.egui_ctx.clone(),
             reveal: false,
             launch_focus: may_activate(Why::Launch) && test_window_at().is_none(),
-            perm_unseen: None,
+            stand: Default::default(),
+            acting: false,
+            behind_done: 0,
+            opened_in_job: false,
+            give_back: None,
             input: String::new(),
             status: "Idle".into(),
             log: Vec::new(),
@@ -862,8 +845,7 @@ impl BrianApp {
         match (&q, &self.asked) {
             (Some((text, choices)), prev) if prev.as_deref() != Some(text.as_str()) => {
                 self.asked = Some(text.clone());
-                self.window_hidden = false;
-                self.reveal = true;
+                self.stand.reset();
                 let shown = self.confirm.is_none();
                 match self.question_hint(choices) {
                     Some(h) => self.show_text(BoxKind::Say, &format!("{text}\n{h}")),
@@ -1026,6 +1008,10 @@ impl BrianApp {
     fn new_task(&mut self) {
         self.stop_voice();
         self.live = true;
+        self.launch_focus = false;
+        self.acting = false;
+        self.behind_done = 0;
+        self.opened_in_job = false;
         self.job_from = self.log.len();
         self.acked = false;
         self.stopped = false;
@@ -1183,30 +1169,66 @@ impl BrianApp {
                 },
             }
         }
-        // a question must always be visible somewhere: if neither the bubble nor the main window shows it, show the window
-        if self.confirm.is_some() && !perm_visible(self.window_hidden, self.bubble_on, crate::bubble::geometry().is_some()) {
-            let since = *self.perm_unseen.get_or_insert_with(Instant::now);
-            if since.elapsed() > Duration::from_millis(1200) {
-                self.window_hidden = false;
-                self.reveal = true;
-            }
-        } else {
-            self.perm_unseen = None;
-        }
-        if self.reveal {
-            self.reveal = false;
-            // a card or a question: seen, but the keyboard stays where the user has it
-            let away = !window_visible() || window_minimized();
-            quiet_restore();
-            if away {
-                quiet_raise(false);
-            }
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-        }
+        self.window_tick(ctx);
         if self.item.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
+    }
+
+    // ---- the main window during a job ----
+
+    /// See `ui_window.rs` for what may happen to the window and when.
+    fn window_tick(&mut self, ctx: &egui::Context) {
+        let asked_to_open = std::mem::take(&mut self.reveal);
+        let Some(h) = main_window() else { return };
+        if let Some((back, at)) = self.give_back {
+            use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetForegroundWindow};
+            unsafe {
+                if GetForegroundWindow() == h {
+                    let _ = SetForegroundWindow(windows::Win32::Foundation::HWND(back as *mut _));
+                    self.give_back = None;
+                } else if at.elapsed() > Duration::from_millis(500) {
+                    self.give_back = None;
+                }
+            }
+        }
+        let pending = self.confirm.is_some() || self.asked.is_some();
+        let shown = crate::bubble::geometry().is_some();
+        let bubble_can = self.bubble_on && shown;
+        let work = if self.busy && self.acting { crate::winlist::root(crate::apps::effective_fg().0 as isize) } else { 0 };
+        let w = windowing::state(h, self.window_hidden, work);
+        // the setup refusing a command opens the window the same way
+        if self.stand.due(Instant::now(), pending, self.bubble_on, shown, w.on_screen()) || asked_to_open {
+            if pending && !self.setup_showing() {
+                self.go_page(crate::pages::Page::Home);
+            }
+            self.stand_in(ctx, h, w);
+        } else if (bubble_can || !pending) && !self.opened_in_job && work != self.behind_done {
+            let m = if pending { windowing::Moment::Waiting } else { windowing::Moment::Working };
+            for c in windowing::window_cmds(m, w, bubble_can) {
+                windowing::apply(h, c, work);
+                self.behind_done = work;
+            }
+        }
+    }
+
+    /// Bring the window up for something only it can show. The keyboard stays where the user has it.
+    fn stand_in(&mut self, ctx: &egui::Context, h: windows::Win32::Foundation::HWND, w: windowing::WinState) {
+        use windowing::WinCmd;
+        // winit maximises again when told to show a maximised window, and that takes the focus
+        if w.maximized && !w.on_screen() {
+            let fg = crate::apps::fg().0 as isize;
+            self.give_back = (fg != 0 && fg != h.0 as isize).then(|| (fg, Instant::now()));
+        }
+        for c in windowing::window_cmds(windowing::Moment::Waiting, w, false) {
+            windowing::apply(h, c, 0);
+            match c {
+                WinCmd::Show => ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true)),
+                WinCmd::Unminimize => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false)),
+                WinCmd::Raise | WinCmd::Behind => {}
+            }
+        }
+        self.window_hidden = false;
     }
 
     // ---- talk key picker ----
@@ -1686,6 +1708,7 @@ impl BrianApp {
             let delay = if many { 0.0 } else { (i as f64 * 0.04).min(0.2) };
             match ev {
                 AgentEvent::Status(s) => {
+                    self.acting |= ["Capturing", "Thinking", "Acting", "Instant"].iter().any(|p| s.starts_with(p));
                     if s == "Capturing screen" && !self.acked {
                         self.acked = true;
                         let n = (self.rand() * reply::ACKS.len() as f32) as usize;
@@ -1708,6 +1731,7 @@ impl BrianApp {
                 }
                 AgentEvent::Action { step, desc, ok, ms } => {
                     let _ = step;
+                    self.acting = true;
                     let plain = view::plain_action(&desc, ok);
                     if ok {
                         self.show_text(BoxKind::Progress, &view::clip(&plain, 70));
@@ -1724,10 +1748,7 @@ impl BrianApp {
                     self.perm_note = None;
                     self.item = None;
                     self.speak(Some(crate::speak::permission_line(&desc).to_string()));
-                    if !self.bubble_on && self.window_hidden {
-                        self.window_hidden = false;
-                        self.reveal = true;
-                    }
+                    self.stand.reset();
                 }
                 AgentEvent::ConfirmTimedOut(id) => {
                     if self.confirm.as_ref().is_some_and(|c| c.0 == id) {
@@ -1763,6 +1784,7 @@ impl BrianApp {
                     self.show_text(BoxKind::Progress, &t);
                 }
                 AgentEvent::Pointer { x, y, kind } => {
+                    self.acting |= kind != crate::agent::PointerKind::Hide;
                     self.bubble.pointer(if kind == crate::agent::PointerKind::Hide { None } else { Some((x, y)) });
                     self.overlay.send(kind, x, y)
                 }
@@ -2206,6 +2228,7 @@ impl BrianApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         self.window_hidden = false;
+        self.opened_in_job = true;
     }
 
     fn quit(&mut self, ctx: &egui::Context, reason: &str) {
