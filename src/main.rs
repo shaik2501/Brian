@@ -26,6 +26,7 @@ mod mcp;
 mod pages;
 mod usage;
 mod history;
+mod export;
 mod rules;
 mod memory;
 mod apps;
