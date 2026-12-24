@@ -30,6 +30,14 @@ impl Record {
             let _ = std::fs::write(dir.join(FILE), t);
         }
     }
+    /// Drop what is known about a step, when it no longer says anything about what is in use.
+    pub fn forget(&mut self, dir: &Path, id: &str) {
+        if self.0.remove(id).is_some() {
+            if let Ok(t) = toml::to_string(self) {
+                let _ = std::fs::write(dir.join(FILE), t);
+            }
+        }
+    }
     pub fn get(&self, id: &str) -> Option<&Entry> {
         self.0.get(id)
     }

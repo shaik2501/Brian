@@ -205,6 +205,9 @@ impl Screen {
     fn click_nth(&mut self, label: &str, nth: usize) {
         self.frame(vec![]);
         let found: Vec<_> = self.nodes.iter().filter(|n| n.label() == Some(label) && matches!(n.role(), Role::Button | Role::RadioButton) && !n.is_disabled()).filter_map(|n| n.bounds()).collect();
+        let mut found = found;
+        // top to bottom: the tree's own order says nothing
+        found.sort_by(|a, b| a.y0.total_cmp(&b.y0).then(a.x0.total_cmp(&b.x0)));
         let b = *found.get(nth).unwrap_or_else(|| panic!("no enabled button {label:?}:\n{}", self.text()));
         self.at(Pos2::new(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32));
     }
@@ -214,7 +217,7 @@ impl Screen {
     }
 
     fn type_key(&mut self, text: &str) {
-        let b = self.nodes.iter().find(|n| matches!(n.role(), Role::TextInput | Role::PasswordInput)).and_then(|n| n.bounds()).expect("the key field");
+        let b = self.nodes.iter().find(|n| n.role() == Role::PasswordInput).or_else(|| self.nodes.iter().find(|n| n.role() == Role::TextInput)).and_then(|n| n.bounds()).expect("the key field");
         self.at(Pos2::new(b.x0 as f32 + 20.0, ((b.y0 + b.y1) / 2.0) as f32));
         self.frame(vec![egui::Event::Text(text.to_string())]);
         self.frame(vec![]);
@@ -365,40 +368,59 @@ fn changing_things_after_the_setup_keeps_what_works() {
     let key = |sc: &Screen| sc.env.settings.read().unwrap().api_key.clone();
     // closed without doing anything: it blocks nothing
     sc.click("Change key");
-    sc.wait("A key is saved.");
+    sc.wait("Key in use: Main key, ends in ...");
     sc.click("Close");
     assert!(!sc.ui.is_open() && setup::ready(&sc.env.settings.read().unwrap()));
-    // a failed new key keeps the old one
+    // a failed new key is not added and the old one stays in use
     sc.click("Change key");
-    sc.click("Change key");
+    sc.click("Add key");
     REJECT.store(true, Ordering::SeqCst);
     sc.type_key(KEY);
-    sc.click("Check key");
+    sc.click("Check and add");
     sc.wait("Google does not accept this key");
     assert_eq!(key(&sc), OLD_KEY);
     assert!(Record::load(&dir).get("key").is_none(), "a failed new key says nothing about the old one");
-    REJECT.store(false, Ordering::SeqCst);
+    assert_eq!(crate::keys::rows(&sc.env.settings.read().unwrap()).len(), 1);
     // cancel keeps it too, also with a check still on its way
-    sc.click("Check key");
+    sc.click("Check and add");
     sc.click("Cancel");
+    REJECT.store(false, Ordering::SeqCst);
     for _ in 0..20 {
         std::thread::sleep(Duration::from_millis(20));
         sc.frame(vec![]);
     }
+    assert_eq!(crate::keys::rows(&sc.env.settings.read().unwrap()).len(), 1);
     assert!(!sc.text().contains(OLD_KEY) && !sc.text().contains(KEY));
-    // while a job runs nothing is changed
-    sc.env.busy = true;
-    sc.click("Change key");
-    sc.wait(BUSY);
-    assert!(sc.button("Cancel").is_none());
-    sc.env.busy = false;
-    sc.click("Change key");
+    // added only after its check passes, and not used until asked
+    sc.click("Add key");
     sc.type_key(KEY);
-    sc.click("Check key");
+    sc.click("Check and add");
     sc.wait("The key works.");
+    let rows = crate::keys::rows(&sc.env.settings.read().unwrap());
+    assert_eq!((rows.len(), rows[1].name.as_str(), rows[1].state), (2, "Key 2", crate::keys::KeyState::Works));
+    assert_eq!(key(&sc), OLD_KEY);
+    // while a job runs the key in use is not changed
+    sc.env.busy = true;
+    sc.click("Use this key");
+    sc.wait(BUSY);
+    assert_eq!(key(&sc), OLD_KEY);
+    sc.env.busy = false;
+    sc.click("Use this key");
     assert_eq!(key(&sc), KEY, "used from now on, without a restart");
     assert_eq!(Record::load(&dir).get("key").unwrap().result, record::OK);
-    assert!(!sc.text().contains(KEY));
+    // removing the key in use asks which is next; the only key cannot be removed
+    sc.click_nth("Remove", 1);
+    sc.wait("choose which key Brian uses instead");
+    sc.click("Use Main key and remove");
+    assert_eq!(key(&sc), OLD_KEY);
+    let rows = crate::keys::rows(&sc.env.settings.read().unwrap());
+    assert_eq!((rows.len(), rows[0].name.as_str()), (1, "Main key"));
+    assert!(sc.button("Remove").is_none());
+    assert_eq!(sc.saved(&dir).map(|s| s.keys.len()), Some(1), "the removed key is gone from the file too");
+    assert!(!sc.text().contains(KEY) && !sc.text().contains(OLD_KEY));
+    // rename
+    sc.click("Rename");
+    sc.click("Keep the name");
     sc.click("Close");
     // hands-free: installed from here, then its files vanish
     sc.click("Set up hands-free");

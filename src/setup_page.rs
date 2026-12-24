@@ -103,7 +103,7 @@ pub(super) fn is_open(row: &Row, flipped: bool) -> bool {
     matches!(row.state, State::Attention(_)) != flipped
 }
 
-fn part(ui: &mut egui::Ui, s: &SetupUi, i: usize, row: &Row, acts: &mut Vec<Act>) {
+fn part(ui: &mut egui::Ui, s: &mut SetupUi, info: &Info, i: usize, row: &Row, acts: &mut Vec<Act>) {
     let optional = i >= OPTIONAL;
     let open = is_open(row, s.flipped.contains(&i));
     let tone = match mark(&row.state) {
@@ -187,6 +187,9 @@ fn part(ui: &mut egui::Ui, s: &SetupUi, i: usize, row: &Row, acts: &mut Vec<Act>
                 });
             }
         });
+        if i == 0 {
+            key_list::draw(ui, s, info, acts);
+        }
     });
 }
 
@@ -209,7 +212,7 @@ fn days() -> (String, String) {
     (today, yesterday)
 }
 
-pub(super) fn draw(ui: &mut egui::Ui, s: &SetupUi, info: &Info) -> Vec<Act> {
+pub(super) fn draw(ui: &mut egui::Ui, s: &mut SetupUi, info: &Info) -> Vec<Act> {
     let mut acts = Vec::new();
     ui.spacing_mut().item_spacing.y = style::GAP;
     style::heading_bar(ui, "Setup", |ui| {
@@ -230,7 +233,7 @@ pub(super) fn draw(ui: &mut egui::Ui, s: &SetupUi, info: &Info) -> Vec<Act> {
                     ui.add_space(style::S1);
                     style::heading(ui, "Optional", style::T_SECTION);
                 }
-                part(ui, s, i, row, &mut acts);
+                part(ui, s, info, i, row, &mut acts);
             }
             style::muted(ui, "Checking the key uses one request. The microphone is tested only when you press Test.");
         });

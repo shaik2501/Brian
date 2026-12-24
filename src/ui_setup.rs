@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 mod first_run;
 #[path = "setup_page.rs"]
 mod setup_page;
+#[path = "key_list.rs"]
+mod key_list;
 
 const MIC_SECS: u64 = 6;
 pub(super) const BUSY: &str = "Brian is working on a job. Wait for it to finish or press Stop, then change this.";
@@ -113,6 +115,8 @@ struct Job {
 
 enum Msg {
     Key(u32, KeyCheck, String),
+    /// the check of one saved key
+    KeyAt(u64, KeyCheck),
     Local(Result<(), String>),
     Speech(Result<(String, String), CheckError>),
     Vad(Result<(), String>),
@@ -140,7 +144,7 @@ pub(super) struct SetupUi {
     record: Record,
     /// the cheap looks of the Setup page, taken again after anything changes
     present: Option<[Option<bool>; 6]>,
-    key_edit: bool,
+    keys_ui: key_list::KeysUi,
     key_gen: u32,
     model_pick: Option<&'static str>,
     folder_pick: Option<PathBuf>,
@@ -179,6 +183,8 @@ pub(super) struct Info {
     line: Option<Check>,
     rows: Vec<Row>,
     key_saved: bool,
+    keys: Vec<crate::keys::KeyRow>,
+    in_use: Option<String>,
     local_model: String,
     tools: String,
     everything: String,
@@ -199,8 +205,14 @@ enum Act {
     Open2(usize),
     CheckRow(usize),
     CheckAll,
-    ChangeKey,
     CancelKey,
+    KeyAddOpen,
+    KeyCheckOne(u64),
+    KeyUse(u64),
+    /// ask for a new name, or whether to remove; (None, None) closes the question
+    KeyAsk(Option<(u64, String)>, Option<u64>),
+    KeyRename(u64, String),
+    KeyRemove(u64, Option<u64>),
     PickModel(&'static str),
     Go(Step),
     Later,
@@ -218,6 +230,22 @@ enum Act {
     StopMic,
     CheckMemory,
     CheckSearch,
+}
+
+/// The record's word for a key check.
+fn key_word(k: &KeyCheck) -> &'static str {
+    match k {
+        KeyCheck::Works => record::OK,
+        KeyCheck::LimitReached => "limit",
+        KeyCheck::Slow => "slow",
+        KeyCheck::WrongKey => "wrong-key",
+        KeyCheck::NoInternet => "no-internet",
+        KeyCheck::NotAllowed => "not-allowed",
+        KeyCheck::ModelUnavailable => "model",
+        KeyCheck::Timeout => "timeout",
+        KeyCheck::ServerBusy => "busy",
+        KeyCheck::Other(_) => "error",
+    }
 }
 
 fn mb(n: u64) -> u64 {
@@ -355,47 +383,10 @@ fn install_part(ui: &mut egui::Ui, s: &SetupUi, step: Step, missing: &[&Componen
 
 fn key_step(ui: &mut egui::Ui, s: &mut SetupUi, info: &Info, acts: &mut Vec<Act>) {
     text(ui, "Brian uses Google's Gemini to see your screen and decide what to do. You need your own key. It is free.");
+    key_list::draw(ui, s, info, acts);
     if info.reopened {
-        match info.key_source {
-            Some(KeySource::Saved) => text(ui, "A key is saved."),
-            Some(KeySource::Environment) => text(ui, "This key comes from Windows settings (GEMINI_API_KEY). A key saved here is used instead."),
-            Some(KeySource::File) => text(ui, "This key comes from another file on this computer. A key saved here is used instead."),
-            None => text(ui, "No key is saved."),
-        }
-        if !s.key_edit {
-            ui.horizontal_wrapped(|ui| {
-                if view::button(ui, "Change key", view::Btn::Primary, None, true, None).clicked() {
-                    acts.push(Act::ChangeKey);
-                }
-                if small_button(ui, "Check again", !s.key_check.busy() && info.key_saved) {
-                    acts.push(Act::CheckKey);
-                }
-            });
-            status(ui, &s.key_check);
-            return;
-        }
-        muted(ui, "The key in use stays until the new one passes the check.");
+        return;
     }
-    if small_button(ui, "Get a free key", true) {
-        acts.push(Act::Open(setup::KEY_URL));
-    }
-    let hint = if info.key_saved && !info.reopened { "A key is already saved" } else { "Paste your key here" };
-    let w = ui.available_width().min(380.0);
-    let edit = ui.add(egui::TextEdit::singleline(&mut s.key).password(!s.show_key).hint_text(hint).desired_width(w).margin(Vec2::new(view::S3, 8.0)));
-    let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-    let can = !s.key_check.busy() && (!s.key.trim().is_empty() || (info.key_saved && !info.reopened));
-    ui.horizontal(|ui| {
-        if view::button(ui, "Check key", view::Btn::Primary, None, can, None).clicked() || (enter && can) {
-            acts.push(Act::CheckKey);
-        }
-        show_toggle(ui, &mut s.show_key);
-        if info.reopened && small_button(ui, "Cancel", true) {
-            acts.push(Act::CancelKey);
-        }
-    });
-    status(ui, &s.key_check);
-    ui.add_space(view::S2);
-    muted(ui, setup::PRIVACY_LINE);
     ui.add_space(view::S2);
     if !s.local_open {
         if view::button(ui, "Use a local model instead", view::Btn::Quiet, None, true, None).clicked() {
@@ -715,6 +706,84 @@ impl SetupUi {
         self.send(env, move || Msg::Key(gen, setup::check_key(&key, &s.model), typed));
     }
 
+    /// The buttons of the key list; false when `a` is not one of them.
+    fn key_act(&mut self, env: &Env, a: &Act) -> bool {
+        match a {
+            Act::KeyAddOpen => {
+                self.keys_ui = key_list::KeysUi { adding: true, ..Default::default() };
+                self.key.clear();
+                self.key_check = Check::Idle;
+            }
+            Act::CancelKey => {
+                self.keys_ui = Default::default();
+                self.key.clear();
+                self.key_check = Check::Idle;
+                self.key_gen += 1;
+            }
+            Act::KeyAsk(rename, remove) => {
+                self.keys_ui.renaming = rename.clone();
+                self.keys_ui.removing = *remove;
+                self.keys_ui.said = None;
+            }
+            Act::KeyCheckOne(id) => {
+                let s = env.settings.read().unwrap().clone();
+                if let Some(key) = crate::keys::value(&s, *id) {
+                    let id = *id;
+                    self.keys_ui.said = Some((id, Check::Busy("Checking the key".into())));
+                    self.send(env, move || Msg::KeyAt(id, setup::check_key(&key, &s.model)));
+                }
+            }
+            Act::KeyRename(id, name) => {
+                let mut r = Ok(());
+                self.save_settings(env, |s| r = crate::keys::rename(s, *id, name));
+                match r {
+                    Ok(()) => self.keys_ui.renaming = None,
+                    Err(e) => self.keys_ui.said = Some((*id, Check::Failed(e, Fix::None))),
+                }
+            }
+            Act::KeyUse(id) | Act::KeyRemove(_, Some(id)) if !self.refused(env) => {
+                let remove = match a {
+                    Act::KeyRemove(gone, _) => Some(*gone),
+                    _ => None,
+                };
+                let mut r = Ok(());
+                let mut state = None;
+                self.save_settings(env, |s| {
+                    r = match remove {
+                        Some(gone) => crate::keys::remove(s, gone, Some(*id)),
+                        None => crate::keys::use_key(s, *id),
+                    };
+                    state = crate::keys::rows(s).into_iter().find(|k| k.in_use).map(|k| k.state);
+                });
+                self.keys_ui = Default::default();
+                self.key_check = Check::Idle;
+                match r {
+                    // what is known about the key now in use, never what was known about the last one
+                    Ok(()) => match state {
+                        Some(crate::keys::KeyState::Works) => self.note("key", record::OK),
+                        Some(crate::keys::KeyState::Refused) => self.note("key", "wrong-key"),
+                        _ => {
+                            let d = self.backend.record_dir();
+                            self.record.forget(&d, "key");
+                        }
+                    },
+                    Err(e) => self.keys_ui.said = Some((*id, Check::Failed(e, Fix::None))),
+                }
+            }
+            Act::KeyRemove(id, None) if !self.refused(env) => {
+                let mut r = Ok(());
+                self.save_settings(env, |s| r = crate::keys::remove(s, *id, None));
+                self.keys_ui = Default::default();
+                if let Err(e) = r {
+                    self.keys_ui.said = Some((*id, Check::Failed(e, Fix::None)));
+                }
+            }
+            Act::KeyUse(_) | Act::KeyRemove(..) => {}
+            _ => return false,
+        }
+        true
+    }
+
     fn check_local(&mut self, env: &Env) {
         if self.refused(env) {
             return;
@@ -878,33 +947,63 @@ impl SetupUi {
                     self.key_check = if k.passed() { Check::Passed(k.message()) } else { Check::Failed(k.message(), Fix::None) };
                     // a new key that fails says nothing about the one in use
                     if typed.is_empty() || k.passed() {
-                        self.note("key", match k {
-                            KeyCheck::Works => record::OK,
-                            KeyCheck::LimitReached => "limit",
-                            KeyCheck::Slow => "slow",
-                            KeyCheck::WrongKey => "wrong-key",
-                            KeyCheck::NoInternet => "no-internet",
-                            KeyCheck::NotAllowed => "not-allowed",
-                            KeyCheck::ModelUnavailable => "model",
-                            KeyCheck::Timeout => "timeout",
-                            KeyCheck::ServerBusy => "busy",
-                            KeyCheck::Other(_) => "error",
-                        });
+                        self.note("key", key_word(&k));
                     }
                     let local = env.settings.read().unwrap().vision_engine == "local";
-                    if k.passed() && (!typed.is_empty() || local) {
+                    let now = crate::memory::Now::system().unix;
+                    if typed.is_empty() {
+                        // the key in use was checked
+                        let saved = !env.settings.read().unwrap().api_key.is_empty();
+                        if saved {
+                            self.save_settings(env, |s| {
+                                crate::keys::normalize(s);
+                                let id = s.key_id;
+                                crate::keys::record_check(s, id, &k, now);
+                                if k.passed() && local {
+                                    s.vision_engine = "gemini".into();
+                                }
+                            });
+                        } else if k.passed() && local {
+                            self.save_settings(env, |s| s.vision_engine = "gemini".into());
+                        }
+                    } else if k.passed() {
                         // only a key that passed is kept
+                        let name = self.keys_ui.name.clone();
+                        // in the first run the key just typed is the one to use
+                        let first_run = !env.settings.read().unwrap().onboarded;
                         self.save_settings(env, |s| {
-                            if !typed.is_empty() {
-                                s.api_key = typed.clone();
+                            crate::keys::normalize(s);
+                            let id = match crate::keys::add(s, &name, &typed) {
+                                Ok(id) => Some(id),
+                                Err(_) => s.keys.iter().find(|x| x.key.0 == typed).map(|x| x.id),
+                            };
+                            if let Some(id) = id {
+                                crate::keys::record_check(s, id, &k, now);
+                                if first_run {
+                                    let _ = crate::keys::use_key(s, id);
+                                }
                             }
                             if s.vision_engine == "local" {
                                 s.vision_engine = "gemini".into();
                             }
                         });
                         self.key.clear();
-                        self.key_edit = false;
+                        self.keys_ui = Default::default();
                     }
+                }
+                Msg::KeyAt(id, k) => {
+                    let now = crate::memory::Now::system().unix;
+                    let mut in_use = false;
+                    self.save_settings(env, |s| {
+                        crate::keys::record_check(s, id, &k, now);
+                        in_use = s.key_id == id;
+                    });
+                    let said = if k.passed() { Check::Passed(k.message()) } else { Check::Failed(k.message(), Fix::None) };
+                    if in_use {
+                        self.note("key", key_word(&k));
+                        self.key_check = said.clone();
+                    }
+                    self.keys_ui.said = Some((id, said));
                 }
                 Msg::Local(Ok(())) => {
                     self.key_check = Check::Passed("The local model is ready.".into());
@@ -1203,6 +1302,8 @@ impl SetupUi {
             line,
             rows: Vec::new(),
             key_saved: s.resolve_api_key().is_some(),
+            keys: crate::keys::rows(&s),
+            in_use: crate::keys::in_use_line(&s).map(|l| format!("Key in use: {l}")),
             local_model: s.local_model.clone(),
             everything: crate::everything::dir().to_string_lossy().into_owned(),
             tools: tools.to_string_lossy().into_owned(),
@@ -1222,9 +1323,17 @@ impl SetupUi {
             self.present = None;
         }
         self.pump(env);
-        let info = Info { rows: self.rows(env), ..Default::default() };
+        let rows = self.rows(env);
+        let info = {
+            let s = env.settings.read().unwrap();
+            Info { rows, keys: crate::keys::rows(&s), in_use: crate::keys::in_use_line(&s).map(|l| format!("Key in use: {l}")), key_saved: s.resolve_api_key().is_some(), reopened: true, ..Default::default() }
+        };
         for a in setup_page::draw(ui, self, &info) {
+            if self.key_act(env, &a) {
+                continue;
+            }
             match a {
+                Act::CheckKey => self.check_key(env),
                 Act::Flip(i) => {
                     if !self.flipped.remove(&i) {
                         self.flipped.insert(i);
@@ -1309,6 +1418,9 @@ impl SetupUi {
         let acts = draw(ui, self, &info);
         for a in acts {
             self.resume = false;
+            if self.key_act(env, &a) {
+                continue;
+            }
             match a {
                 Act::Go(step) => {
                     if self.reopened || self.marks(env).can_open(step) {
@@ -1340,18 +1452,6 @@ impl SetupUi {
                     }
                 }
                 Act::Open(t) => open(t),
-                Act::ChangeKey => {
-                    if !self.refused(env) {
-                        self.key_edit = true;
-                        self.key_check = Check::Idle;
-                    }
-                }
-                Act::CancelKey => {
-                    self.key_edit = false;
-                    self.key.clear();
-                    self.key_check = Check::Idle;
-                    self.key_gen += 1;
-                }
                 Act::PickModel(id) => {
                     if !self.refused(env) {
                         self.model_pick = Some(id);
@@ -1401,6 +1501,8 @@ impl SetupUi {
                 Act::CheckMemory => self.check_memory(env),
                 Act::CheckSearch => self.check_search(),
                 Act::OpenVoice | Act::Flip(_) | Act::Open2(_) | Act::CheckRow(_) | Act::CheckAll => {}
+                // handled by key_act above
+                Act::CancelKey | Act::KeyAddOpen | Act::KeyCheckOne(_) | Act::KeyUse(_) | Act::KeyAsk(..) | Act::KeyRename(..) | Act::KeyRemove(..) => {}
             }
         }
     }
@@ -1509,7 +1611,7 @@ impl BrianApp {
 fn draw_sample(ui: &mut egui::Ui, name: &str) {
     let (mut u, info) = sample(name);
     if name.starts_with("overview") {
-        setup_page::draw(ui, &u, &info);
+        setup_page::draw(ui, &mut u, &info);
     } else {
         draw(ui, &mut u, &info);
     }
@@ -1533,17 +1635,28 @@ pub(super) fn newlook_first_run(ui: &mut egui::Ui, name: &str) {
     draw(ui, &mut u, &info);
 }
 
-/// The Setup page, all fine or with one problem, for the pictures.
-pub(super) fn newlook_setup(ui: &mut egui::Ui, problem: bool) {
-    let at = || Some("24 Dec 2026, 07:37".to_string());
+/// The Setup page for the pictures: all fine, one problem, or the key card open with its list.
+pub(super) fn newlook_setup(ui: &mut egui::Ui, name: &str) {
+    let at = || Some(record::now());
     let mut rows: Vec<Row> = record::ROWS.iter().map(|(_, name)| Row { name, state: State::Working, checked: at() }).collect();
     rows.push(Row { name: "Voice", state: State::Working, checked: at() });
-    if problem {
+    if name == "setup-problem" {
         rows[1].state = State::Attention(record::reason("runtime"));
         rows[5].state = State::NotSetUp;
         rows[5].checked = None;
     }
-    setup_page::draw(ui, &SetupUi::default(), &Info { rows, ..Default::default() });
+    let mut u = SetupUi::default();
+    let mut info = Info { rows, reopened: true, ..Default::default() };
+    if name.starts_with("setup-keys") {
+        u.flipped.insert(0);
+        info.keys = sample_keys(if name == "setup-keys-one" { 1 } else { 3 });
+        info.in_use = Some("Key in use: Main key, ends in ...x7Qa".into());
+        info.key_saved = true;
+        if name == "setup-keys-remove" {
+            u.keys_ui.removing = Some(1);
+        }
+    }
+    setup_page::draw(ui, &mut u, &info);
 }
 
 fn test_instance() -> bool {
@@ -1639,11 +1752,19 @@ pub(super) fn sample(name: &str) -> (SetupUi, Info) {
     let reopened = matches!(state, "change" | "busy");
     if reopened {
         u.reopened = true;
-        u.key_edit = true;
+        u.keys_ui.adding = true;
         u.notice = (state == "busy").then_some(BUSY);
     }
-    let info = Info { marks, reopened, key_source: Some(KeySource::Environment), current_model: "ggml-large-v3-turbo-q5_0.bin".into(), english: true, line: reopened.then(|| Check::Later("Worked when checked 24 Dec 2026, 14:05".into())), rows: Vec::new(), key_saved: false, local_model: "holo3.1-4b".into(), tools: r"C:\Apps\Brian\tools".into(), everything: r"C:\Apps\Brian\tools\everything".into(), mics: vec!["Microphone Array (Realtek High Definition Audio)".into()], mic: String::new(), talk_key: "F9".into() };
+    let info = Info { marks, reopened, key_source: Some(KeySource::Environment), current_model: "ggml-large-v3-turbo-q5_0.bin".into(), english: true, line: reopened.then(|| Check::Later("Worked when checked 24 Dec 2026, 14:05".into())), rows: Vec::new(), key_saved: false, keys: sample_keys(if reopened && step == Step::Key { 1 } else { 0 }), in_use: (reopened && step == Step::Key).then(|| "Key in use: Main key, ends in ...x7Qa".to_string()), local_model: "holo3.1-4b".into(), tools: r"C:\Apps\Brian\tools".into(), everything: r"C:\Apps\Brian\tools\everything".into(), mics: vec!["Microphone Array (Realtek High Definition Audio)".into()], mic: String::new(), talk_key: "F9".into() };
     (u, info)
+}
+
+/// Made-up rows of the key list.
+fn sample_keys(n: usize) -> Vec<crate::keys::KeyRow> {
+    use crate::keys::{KeyRow, KeyState};
+    let at = crate::memory::Now::system().unix;
+    let all = [("Main key", "x7Qa", KeyState::Works, at - 60), ("Spare", "m2Lp", KeyState::Unchecked, 0), ("Old work key", "9dTe", KeyState::Refused, at - 90_000)];
+    all.iter().take(n).enumerate().map(|(i, (name, tail, state, checked))| KeyRow { id: i as u64 + 1, name: (*name).into(), ends: format!("ends in ...{tail}"), state: *state, checked: *checked, in_use: i == 0 }).collect()
 }
 
 fn blocked_message() -> String {

@@ -3007,7 +3007,7 @@ fn newlook(dir: &str, outputs: &mut Vec<String>) -> anyhow::Result<()> {
         entry(4, 4000, "Open Notepad and write a shopping list: milk, bread, eggs, coffee, apples, and remind me about the parcel that is due on Friday afternoon", "Done"),
         entry(5, 100, "Search the web for the weather in London tomorrow", "Done"),
     ];
-    let shots = ["home-fine", "home-problem", "home-new", "home-job", "home-permission", "activity-closed", "activity-open", "activity-export", "activity-search", "activity-empty", "setup-fine", "setup-problem", "first-run-key", "first-run-speech", "first-run-later", "first-run-ready", "settings-general", "settings-permissions"];
+    let shots = ["home-fine", "home-problem", "home-new", "home-job", "home-permission", "activity-closed", "activity-open", "activity-export", "activity-search", "activity-empty", "setup-fine", "setup-problem", "setup-keys-one", "setup-keys-three", "setup-keys-remove", "activity-saved", "first-run-key", "first-run-speech", "first-run-later", "first-run-ready", "settings-general", "settings-permissions"];
     for (theme, light) in [("light", true), ("dark", false)] {
         for (tag, w, h) in [("900x760", 900.0f32, 760.0f32), ("small-420x560", 420.0, 560.0)] {
             for name in shots {
@@ -3065,8 +3065,11 @@ fn newlook(dir: &str, outputs: &mut Vec<String>) -> anyhow::Result<()> {
                         Page::Activity => {
                             let list: &[crate::history::Entry] = if name == "activity-empty" { &[] } else { &hist };
                             activity::draw(ui, list, &mut act, now, 0);
+                            if name == "activity-saved" {
+                                style::notice(ui.ctx(), true, "Saved Brian-activity-2026-12-24.docx in Documents", Some("Show in folder"));
+                            }
                         }
-                        Page::Setup => setup_screen::newlook_setup(ui, name == "setup-problem"),
+                        Page::Setup => setup_screen::newlook_setup(ui, name),
                         _ => {
                             let mut section = if name == "settings-permissions" { Section::Permissions } else { Section::General };
                             let mut cx = SettingsCtx { edit: &mut edit, models: &[], mics: &["Microphone Array (Realtek)".to_string()], show_key: &mut show_key, testing: false, test_msg: None, save_msg: None, live_mode: PermMode::Remember, allowed: &allowed, bypass_confirm: false, reduce_motion: &mut reduce, show_cursor: &mut cursor, bubble_on: &mut bub, talk_label: "F9", voice_reason: None, voice_note: None, pick: view::PickView::Idle, pick_msg: None, mem: &mem_view, mem_ui: &mut mem_ui, rules_ui: &mut rules_ui, dirty: false };

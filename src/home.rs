@@ -488,6 +488,13 @@ pub fn draw(ui: &mut Ui, v: &mut MainView) -> Vec<UiAct> {
         }
         talk_card(ui, v);
         command_row(ui, v, &mut acts);
+        // every saved key was refused: the way to the key part stands next to the line that says so
+        let refused = crate::keys::ALL_REFUSED;
+        if v.rows.iter().any(|r| r.text.contains(refused)) || v.say.is_some_and(|(_, t)| t.contains(refused)) {
+            if style::button(ui, "Open your Gemini key", Btn::Primary, None, true, None).clicked() {
+                acts.push(UiAct::OpenPart(0));
+            }
+        }
         if let Some((k, t)) = v.say {
             view::say_card(ui, k, t);
         }
@@ -566,6 +573,23 @@ mod tests {
             }
         }
         text
+    }
+
+    #[test]
+    fn every_key_refused_shows_the_way_to_the_key_part() {
+        let ctx = egui::Context::default();
+        crate::view::apply_theme(&ctx);
+        ctx.enable_accesskit();
+        let d = HomeData::default();
+        let rows = [ViewRow { kind: RowKind::Ok, text: crate::keys::ALL_REFUSED, detail: "", alpha: 1.0 }];
+        let (mut details, mut input, mut gear) = (false, String::new(), Rect::NOTHING);
+        let mut v = MainView { data: &d, live: true, face: None, state: crate::view::Face::Idle, status: "Idle", slow_note: None, ptt: "F9", recording: false, busy: false, bypass: false, hotkey_err: None, waiting_answer: false, say: None, level: 0.0, confirm: None, rows: &rows, details: &mut details, input: &mut input, gear_rect: &mut gear, reduce_motion: true, saved: None, standby: false };
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            draw(ui, &mut v);
+        });
+        out.textures_delta.clear();
+        let nodes = out.platform_output.accesskit_update.unwrap().nodes;
+        assert!(nodes.iter().any(|(_, n)| n.label() == Some("Open your Gemini key")));
     }
 
     #[test]
