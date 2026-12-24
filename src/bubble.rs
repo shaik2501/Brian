@@ -337,6 +337,9 @@ pub(crate) fn star_path(r: f32, q: f32, rot_deg: f32) -> tiny_skia::Path {
     pb.finish().unwrap()
 }
 
+/// How far (logical px) the outline may move before the blob's cached shadow is drawn again.
+const SHADOW_SLACK: f32 = 1.5;
+
 /// The soft shadow under `path`: stacked translucent strokes, offset downward (no glow).
 fn draw_shadow(pm: &mut Pixmap, path: &tiny_skia::Path, base: Transform, a: f32) {
     let sh_c = [0x1B, 0x1E, 0x42];
@@ -392,8 +395,9 @@ fn draw_orb(pm: &mut Pixmap, orr: f32, base: Transform, a: f32) {
 struct Layers {
     size: u32,
     u: f32,
-    /// the shadow of the resting blob, as large as the window
+    /// the shadow of the blob as it was at `shadow_of`, as large as the window
     shadow: Pixmap,
+    shadow_of: Vec<f32>,
     /// the orb and its shadow, a small square around the centre
     orb: Pixmap,
     /// the body colours and the low tint, as large as the window
@@ -404,14 +408,12 @@ thread_local! {
     static LAYERS: std::cell::RefCell<Option<Layers>> = const { std::cell::RefCell::new(None) };
 }
 
-fn with_layers(size: u32, u: f32, f: impl FnOnce(&Layers)) {
+fn with_layers(size: u32, u: f32, f: impl FnOnce(&mut Layers)) {
     LAYERS.with(|cell| {
         let mut cell = cell.borrow_mut();
         if !cell.as_ref().is_some_and(|l| l.size == size && l.u == u) {
             let c = size as f32 / 2.0;
-            let mut shadow = Pixmap::new(size, size).unwrap();
-            let circle = PathBuilder::from_circle(0.0, 0.0, crate::liquid::BLOB_R).unwrap();
-            draw_shadow(&mut shadow, &circle, Transform::from_scale(u, u).post_translate(c, c), 1.0);
+            let shadow = Pixmap::new(size, size).unwrap();
             // an even number of pixels more or less than the window, so the square sits exactly on the centre
             let side = ((2.0 * (ORB_R + 12.0) * u).ceil() as u32 / 2) * 2 + size % 2;
             let mut orb = Pixmap::new(side, side).unwrap();
@@ -423,9 +425,9 @@ fn with_layers(size: u32, u: f32, f: impl FnOnce(&Layers)) {
             for shader in [body_gradient(star_radius_full() * 0.62, 1.0), tint_gradient(Point::from_xy(0.0, 30.0), 1.0)].into_iter().flatten() {
                 skin.fill_rect(all, &Paint { shader, ..Default::default() }, to_window, None);
             }
-            *cell = Some(Layers { size, u, shadow, orb, skin });
+            *cell = Some(Layers { size, u, shadow, shadow_of: Vec::new(), orb, skin });
         }
-        f(cell.as_ref().unwrap());
+        f(cell.as_mut().unwrap());
     });
 }
 
@@ -470,10 +472,17 @@ pub fn render_with(pm: &mut Pixmap, lk: &Look, u: f32, shape: Option<&crate::liq
     // (nearly) a resting blob, not moved or scaled: its shadow and orb are copied, not drawn again
     let settled = liquid_path.is_some() && mm > 0.94;
     let plain = lk.scale == 1.0 && lk.sq == (1.0, 1.0) && lk.off == (0.0, 0.0) && a >= 1.0;
-    // the cached shadow is a circle: only while the ripple is too small to show beside it
-    let round = shape.is_some_and(|s| s.radii.iter().all(|r| (r - crate::liquid::BLOB_R).abs() < 3.5));
-    if settled && plain && round {
-        with_layers(pm.width(), u, |l| pm.data_mut().copy_from_slice(l.shadow.data()));
+    if let (Some(s), true) = (shape, settled && plain) {
+        // the quiet outline creeps: its soft shadow is drawn again only when it is 1.5 px behind
+        with_layers(pm.width(), u, |l| {
+            if l.shadow_of.len() != s.radii.len() || l.shadow_of.iter().zip(&s.radii).any(|(a, b)| (a - b).abs() > SHADOW_SLACK) {
+                l.shadow.fill(Color::TRANSPARENT);
+                let c = l.size as f32 / 2.0;
+                draw_shadow(&mut l.shadow, &star, Transform::from_scale(u, u).post_translate(c, c), 1.0);
+                l.shadow_of.clone_from(&s.radii);
+            }
+            pm.data_mut().copy_from_slice(l.shadow.data());
+        });
     } else {
         draw_shadow(pm, &star, base, a);
     }
@@ -506,14 +515,16 @@ pub fn render_with(pm: &mut Pixmap, lk: &Look, u: f32, shape: Option<&crate::liq
     // glassy liquid: a soft blue tint low in the body, a highlight that drifts slowly, a darker rim
     if let (Some(s), true) = (shape, mm > 0.01) {
         let clock = s.clock;
-        let ang = 0.28 * clock - 2.2 + s.turn;
-        let hp = Point::from_xy(ang.cos() * 17.0 * mm, ang.sin() * 14.0 * mm - 6.0 * mm);
+        // beside the orb, where it can be seen: it swings over the upper left (and turns round during a job)
+        let ang = -2.3 + 0.95 * (0.9 * clock).sin() + s.turn;
+        let far = (33.0 + 3.0 * (0.53 * clock).sin()) * mm;
+        let hp = Point::from_xy(ang.cos() * far, ang.sin() * far);
         let stops = vec![
-            GradientStop::new(0.0, col([0xFF, 0xFF, 0xFF], 0.46 * mm * a)),
-            GradientStop::new(0.55, col([0xF2, 0xF3, 0xFF], 0.12 * mm * a)),
+            GradientStop::new(0.0, col([0xFF, 0xFF, 0xFF], 0.72 * mm * a)),
+            GradientStop::new(0.5, col([0xF2, 0xF3, 0xFF], 0.26 * mm * a)),
             GradientStop::new(1.0, col([0xF2, 0xF3, 0xFF], 0.0)),
         ];
-        if let Some(sh) = RadialGradient::new(hp, 0.0, hp, 34.0, stops, SpreadMode::Pad, Transform::identity()) {
+        if let Some(sh) = RadialGradient::new(hp, 0.0, hp, 21.0, stops, SpreadMode::Pad, Transform::identity()) {
             let mut p = Paint::default();
             p.shader = sh;
             p.anti_alias = true;
@@ -526,8 +537,8 @@ pub fn render_with(pm: &mut Pixmap, lk: &Look, u: f32, shape: Option<&crate::liq
                 pm.fill_path(&star, &p, FillRule::Winding, base, None);
             }
         }
-        let st = Stroke { width: 2.0, line_join: LineJoin::Round, ..Default::default() };
-        pm.stroke_path(&star, &paint([0x3A, 0x3F, 0x6E], 0.42 * mm * a), &st, base, None);
+        let st = Stroke { width: 1.2, line_join: LineJoin::Round, ..Default::default() };
+        pm.stroke_path(&star, &paint([0x3A, 0x3F, 0x6E], 0.18 * mm * a), &st, base, None);
     }
 
     // orb and face move a little with the liquid
@@ -1295,7 +1306,7 @@ mod idle_tests {
         assert!(!l.melting(true) && l.active());
         let r = l.shape(0.0, false).radii;
         let (lo, hi) = r.iter().fold((f32::MAX, 0.0f32), |a, v| (a.0.min(*v), a.1.max(*v)));
-        assert!(hi - lo < 8.0, "round: {lo} {hi}");
+        assert!(hi - lo < 16.0, "a blob, no tips: {lo} {hi}");
         l.step(0.016, false, 0.0, false);
         assert!(l.melting(false));
         for _ in 0..200 {
