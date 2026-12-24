@@ -343,7 +343,7 @@ fn main() -> anyhow::Result<()> {
         stt::start(&settings);
         audio::warm_start(&settings.mic_device, settings.mic_preroll);
     }
-    // The GUI constructs the AgentHandle itself (needs egui ctx repaint) per DESIGN.md.
+    // The GUI constructs the AgentHandle itself (needs egui ctx repaint).
     let r = ui::run(settings, instance);
     runlog::line(&format!("exit: window loop ended ({})", if r.is_ok() { "ok" } else { "error" }));
     r
