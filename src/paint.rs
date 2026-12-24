@@ -102,7 +102,7 @@ fn elements(hwnd: isize) -> Vec<(i32, String, IUIAutomationElement)> {
         let Ok(found) = root.FindAll(TreeScope_Descendants, &all) else { return Vec::new() };
         (0..found.Length().unwrap_or(0))
             .filter_map(|i| found.GetElement(i).ok())
-            .map(|e| (e.CurrentControlType().map_or(0, |c| c.0), e.CurrentName().map(|b| b.to_string()).unwrap_or_default(), e))
+            .map(|e| (e.CurrentControlType().map_or(0, |c| c.0), e.CurrentName().map(|b| String::from_utf16_lossy(&b)).unwrap_or_default(), e))
             .collect()
     }
 }
@@ -334,7 +334,7 @@ fn find_canvas(hwnd: isize, paint: bool, area: Option<(i32, i32, i32, i32)>) -> 
     let shot = image::DynamicImage::ImageRgba8(screen::region(v).map_err(|e| e.to_string())?).to_rgb8();
     if paint {
         let hint = elements(hwnd).iter().find_map(|(_, name, e)| unsafe {
-            let id = e.CurrentAutomationId().map(|b| b.to_string()).unwrap_or_default();
+            let id = e.CurrentAutomationId().map(|b| String::from_utf16_lossy(&b)).unwrap_or_default();
             if !(name.to_lowercase().contains("canvas") || id.eq_ignore_ascii_case("image")) {
                 return None;
             }
