@@ -6183,7 +6183,7 @@ mod model_tests {
 
     #[test]
     fn the_time_brian_spends_asking_aloud_is_waiting_time() {
-        if !crate::setup::net_tests::in_child("agent::tests::the_time_brian_spends_asking_aloud_is_waiting_time", &[]) {
+        if !crate::setup::net_tests::in_child("agent::model_tests::the_time_brian_spends_asking_aloud_is_waiting_time", &[]) {
             return;
         }
         let (_s, sh, em, _rx) = harness();
