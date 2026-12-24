@@ -1,0 +1,49 @@
+name: Bug
+description: Something does not work as it should
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **This page may be public.** Do not paste API keys, `settings.toml`, logs with private text, or screenshots that show private things.
+        For security problems, do not open an issue. See SECURITY.md.
+  - type: input
+    id: version
+    attributes:
+      label: Brian version
+      placeholder: "0.2.3"
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      placeholder: Windows 11
+    validations:
+      required: true
+  - type: textarea
+    id: did
+    attributes:
+      label: What did you do?
+      description: The command you gave, with private words removed.
+    validations:
+      required: true
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Job log (optional)
+      description: "Settings, General, Help with problems, Copy last job log. Read it first and remove anything private."
+      render: text
+  - type: checkboxes
+    id: checked
+    attributes:
+      label: Before you send
+      options:
+        - label: I checked that there are no keys or private things in this report.
+          required: true
