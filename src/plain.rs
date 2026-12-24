@@ -200,6 +200,7 @@ pub fn denied_summary(category: &str, timed_out: bool) -> String {
         "signout" => "sign out",
         "uninstall" => "uninstall it",
         "shell" => "run it",
+        "close" => "close it",
         _ => "do that",
     };
     if timed_out { format!("I didn't hear back, so I didn't {what}.") } else { format!("Okay, I didn't {what}.") }

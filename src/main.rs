@@ -9,6 +9,8 @@ mod webjob;
 mod formfill;
 #[cfg(test)]
 mod simdesk;
+#[cfg(test)]
+mod gmail_sim_tests;
 mod blocking;
 mod files;
 mod routines;

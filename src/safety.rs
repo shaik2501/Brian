@@ -32,6 +32,7 @@ pub fn category_label(id: &str) -> &'static str {
         "uninstall" => "uninstall/format",
         "shell" => "shell command",
         "permanent_delete" => "permanent delete",
+        "close" => "close a window or tab",
         _ => "risky action",
     }
 }
@@ -175,6 +176,8 @@ pub fn risky_for(a: &Action, kind: Option<&str>) -> Option<Risk> {
             let parts: Vec<&str> = k.split('+').collect();
             if parts.contains(&"shift") && (parts.contains(&"delete") || parts.contains(&"del")) {
                 Some(Risk { category: "permanent_delete", reason: "shift+delete permanently deletes files".into(), command: None })
+            } else if crate::clickguard::close_key(keys) {
+                Some(Risk { category: "close", reason: format!("{} closes a window or tab", keys.trim()), command: None })
             } else {
                 None
             }

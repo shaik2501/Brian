@@ -3232,6 +3232,10 @@ fn short(s: &str) -> String {
 /// Most older steps listed in the "Earlier steps" note; the rest are only counted, so late rounds stay small.
 const MAX_LISTED_STEPS: usize = 15;
 
+fn text_fields(elems: &[uia::Elem]) -> Vec<&str> {
+    elems.iter().filter(|e| matches!(e.ctype, "Edit" | "ComboBox")).map(|e| e.name.as_str()).collect()
+}
+
 fn trim_history(contents: &mut Vec<Value>, keep: usize, summaries: &[String]) {
     let keep = keep.max(1);
     if contents.len() < 3 {
@@ -3672,7 +3676,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
     log_monitor(em, &mut last_mon, sel, &frame);
     em.log(format!("Screenshot {}x{} (screen {}x{}), {} KB, {} ms", frame.width, frame.height, frame.screen_w, frame.screen_h, frame.jpeg.len() / 1024, cap_ms));
     let (mut elems, mut elem_ms, elem_text) = gather_elems(s, em, &frame);
-    crate::runlog::line(&format!("look: window='{}' screen={}x{} capture={} KB uia_elements={} ({} ms)", apps::foreground_info().0.chars().take(60).collect::<String>(), frame.screen_w, frame.screen_h, frame.jpeg.len() / 1024, elems.len(), elem_ms));
+    crate::runlog::line(&format!("look: window='{}' screen={}x{} capture={} KB uia_elements={} ({} ms)", apps::title_of(apps::effective_fg()).chars().take(60).collect::<String>(), frame.screen_w, frame.screen_h, frame.jpeg.len() / 1024, elems.len(), elem_ms));
 
     let mut first_parts: Vec<Value> = Vec::new();
     let text = match &cmd {
@@ -3734,6 +3738,9 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
     let mut done_rejected = false;
     let mut play_rejected = false;
     let mut recent_acts: Vec<crate::clickguard::ActionEvt> = Vec::new();
+    let mut clicks = crate::clickguard::ClickJob::default();
+    // what was not carried out since the screen last changed, for the instruction at 3 such steps
+    let mut refused: Vec<String> = Vec::new();
     let mut state_rounds = 0u32;
     let mut commit_unchanged: Option<String> = None;
     let mut commit_rounds = 0u32;
@@ -4037,6 +4044,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
         let mut settle_total: u128 = 0;
         let mut step_changed = false;
         let mut step_actions = 0u32;
+        let mut step_waits = 0u32;
         let mut step_problem = false;
         let mut actions_ms: u128 = 0;
         let mut step_lines: Vec<String> = Vec::new();
@@ -4152,26 +4160,31 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                     },
                     a => a,
                 };
+                if let Action::Click { target, .. } = &action {
+                    if !target.trim().is_empty() {
+                        last_target = target.clone();
+                    }
+                }
                 // a click by coordinates that names a listed control but lands outside it: click the control instead
-                let missed: Option<crate::clickguard::Redirect> = match (&action, direct) {
+                let missed: Option<crate::clickguard::ClickPlan> = match (&action, direct) {
                     (Action::Click { x, y, button, count, target }, None) if button == "left" && *count == 1 && !target.trim().is_empty() => {
                         let (px, py) = input::to_px(*x, *y, frame.screen_x, frame.screen_y, frame.screen_w, frame.screen_h);
-                        let list: Vec<(crate::clickguard::Rect, &str)> = elems.iter().map(|e| (e.rect, e.name.as_str())).collect();
-                        Some(crate::clickguard::redirect(&list, target, px, py))
+                        let list: Vec<(crate::clickguard::Rect, &str, &str)> = elems.iter().map(|e| (e.rect, e.ctype, e.name.as_str())).collect();
+                        let ids: Vec<usize> = elems.iter().map(|e| e.id).collect();
+                        Some(clicks.plan(&list, &ids, target, px, py, step))
                     }
                     _ => None,
                 };
                 match missed {
-                    Some(crate::clickguard::Redirect::To(i)) => {
+                    Some(crate::clickguard::ClickPlan::To(i)) => {
                         em.log(format!("The click missed '{}'; clicking that control instead", elems[i].name));
                         direct = Some(i);
                         let (nx, ny) = norm_xy(&frame, elems[i].cx, elems[i].cy);
                         action = Action::Click { x: nx, y: ny, button: "left".into(), count: 1, target: elems[i].name.clone() };
                     }
-                    Some(crate::clickguard::Redirect::Ask(v)) => {
-                        let ids: Vec<String> = v.iter().map(|i| format!("{} (id {})", elems[*i].name, elems[*i].id)).collect();
-                        em.log("A click named a control that exists several times; asking the model which");
-                        responses.push(fr(name, &format!("not clicked: several controls match that name: {}. Say which one and use click_element with its id.", ids.join(", ")), None));
+                    Some(crate::clickguard::ClickPlan::Say(msg)) => {
+                        em.log("A click was not moved onto the control it names; telling the model");
+                        responses.push(fr(name, &msg, None));
                         step_problem = true;
                         continue;
                     }
@@ -4714,6 +4727,12 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                     _ => None,
                 };
                 match verdict {
+                    Some((brain::TargetVerdict::Switch(id), _)) if elems.iter().any(|e| e.id == id && crate::clickguard::never_redirect_to(&e.name)) => {
+                        em.log("Refused click: the element under the point is not the one described");
+                        step_problem = true;
+                        responses.push(fr(name, &format!("not clicked: the point is not on the control you described. If you mean it, use click_element with id {id}."), None));
+                        continue;
+                    }
                     Some((brain::TargetVerdict::Switch(id), under)) => {
                         if let (Some(i), Action::Click { button, count, target: old, .. }) = (elems.iter().position(|e| e.id == id), action.clone()) {
                             let (nx, ny) = norm_xy(&frame, elems[i].cx, elems[i].cy);
@@ -4733,6 +4752,18 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                         continue;
                     }
                     _ => {}
+                }
+                // the form this control opened earlier is still there: say so instead of opening another
+                let press_name: String = match &action {
+                    Action::Click { button, .. } if button == "left" => direct.map(|i| elems[i].name.clone()).or_else(|| real_under.as_ref().map(|p| p.1.clone())).unwrap_or_default(),
+                    _ => String::new(),
+                };
+                if let Some(msg) = clicks.already_open(&press_name, &text_fields(&elems), &sess.user_text) {
+                    em.log("Not pressed: the form it opened is still there");
+                    em.send(AgentEvent::Action { step, desc: format!("{desc} (not pressed: already open)"), ok: false, ms: 0 });
+                    step_problem = true;
+                    responses.push(fr(name, &msg, None));
+                    continue;
                 }
                 // the user took over the mouse or keyboard, or spoke a correction: hold, then look again before acting
                 match user_gate(sh, em, &mut sess, &mut pause, &mut input_seen, orig_s.pause_on_input) {
@@ -4836,6 +4867,18 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                     _ if enter_like => safety::risky_for(&action, None).or_else(|| field_ctx.as_ref().and_then(safety::enter_risk)),
                     _ => safety::risky_for(&action, click_kind),
                 };
+                // a window's title-bar Close or a tab's: the user's own command or a yes
+                let risk_found = match &action {
+                    Action::Click { x, y, target, .. } if risk_found.is_none() => {
+                        let p = input::to_px(*x, *y, frame.screen_x, frame.screen_y, frame.screen_w, frame.screen_h);
+                        let sc = winlist::scene();
+                        let win = sc.find(tgt.hwnd).or_else(|| sc.top_at(p)).map(|w| w.rect);
+                        let names = [target.as_str(), under_nm.as_deref().unwrap_or(""), listed_nm.as_deref().unwrap_or("")];
+                        win.filter(|w| crate::clickguard::title_bar_close(&names, p, *w)).map(|_| safety::Risk { category: "close", reason: "this closes a window or tab".into(), command: None })
+                    }
+                    _ => risk_found,
+                };
+                let risk_found = risk_found.filter(|r| !(r.category == "close" && crate::clickguard::close_asked(&sess.user_text)));
                 // the card shows the real name of what would be pressed
                 let card_action: Action = match (&action, &card_name) {
                     (Action::Click { x, y, button, count, .. }, Some(n)) => Action::Click { x: *x, y: *y, button: button.clone(), count: *count, target: n.clone() },
@@ -5128,7 +5171,11 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                         risky_default: elems.iter().filter(|e| e.ctype == "Button").find_map(|e| safety::risky_text(&e.name).filter(|r| matches!(r.category, "pay" | "delete" | "send")).map(|r| safety::Risk { reason: e.name.clone(), ..r })),
                     };
                     let mut desk = RealDesk { sh, em, frame: &frame, s, elem: direct.map(|i| &elems[i]), tgt: &tgt, extras, away: None, field_keys: match &action { Action::TypeText { .. } => true, Action::PressKeys { keys } => crate::clickguard::field_key(keys), _ => false } };
-                    let mut rule = |risk: &safety::Risk, place: Option<&str>| perms::decide(cur.mode(), &cur.allowed, risk, place);
+                    // closing the user asked for needs no question
+                    let close_ok = crate::clickguard::close_asked(&sess.user_text);
+                    let mut rule = |risk: &safety::Risk, place: Option<&str>| {
+                        if risk.category == "close" && close_ok { perms::Decision::AllowRemembered } else { perms::decide(cur.mode(), &cur.allowed, risk, place) }
+                    };
                     // the focus watcher stays out of the way while the working window is in front for typing
                     let kf = {
                         let _act = ActingGuard::new();
@@ -5213,6 +5260,9 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                 recent_acts.push(crate::clickguard::ActionEvt { typed: if let Action::TypeText { text, .. } = &action { Some(text.clone()) } else { None }, ok });
                 if let Action::TypeText { text, .. } = &action {
                     sess.note_type(text, ok);
+                }
+                if ok {
+                    clicks.pressed(&press_name, &text_fields(&elems), step);
                 }
                 if let Err(e) = &r {
                     // an app that does not exist: end the job with the plain question, the user answers it next
@@ -5312,6 +5362,9 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                 }
                 fg0 = foreground();
                 step_actions += 1;
+                if matches!(action, Action::Wait { .. } | Action::WaitReply { .. }) {
+                    step_waits += 1;
+                }
                 if ok {
                     // a save / send / submit press that changed nothing: done is not accepted right after it
                     match (&commit_lbl, changed) {
@@ -5621,6 +5674,11 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                 contents.push(json!({"role": "model", "parts": [{"text": "(no output)"}]}));
             }
             strip_old_media(&mut contents);
+            streak += 1;
+            if streak >= crate::clickguard::STOP_AFTER {
+                em.send(AgentEvent::Done { summary: crate::clickguard::stuck_summary(streak, &last_target), steps, total_ms: t0.elapsed().as_millis() });
+                return Ok(());
+            }
             contents.push(json!({"role": "user", "parts": [{"text": "You must respond with function calls. Continue the task, or call done / ask_user."}]}));
             continue;
         }
@@ -5678,11 +5736,24 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
             }
         }
         prev_step_changed = step_changed;
-        if step_actions > 0 {
-            if step_changed { streak = 0 } else { streak += 1 }
+        // one count for every step that did nothing, whatever the reason
+        let mut refused_now = false;
+        for r in &responses {
+            let text = r["functionResponse"]["response"]["result"].as_str().unwrap_or("");
+            if crate::clickguard::refused_result(text) {
+                refused_now = true;
+                refused.push(brain::clean(text, 200));
+            }
         }
-        if streak >= 6 {
-            em.send(AgentEvent::Done { summary: format!("Stuck: {last_target}; stopped to avoid looping"), steps, total_ms: t0.elapsed().as_millis() });
+        streak = crate::clickguard::count_step(streak, step_changed, step_actions, step_waits, refused_now || step_problem);
+        if streak == 0 {
+            refused.clear();
+        } else {
+            let extra = refused.len().saturating_sub(4);
+            refused.drain(..extra);
+        }
+        if streak >= crate::clickguard::STOP_AFTER {
+            em.send(AgentEvent::Done { summary: crate::clickguard::stuck_summary(streak, &last_target), steps, total_ms: t0.elapsed().as_millis() });
             return Ok(());
         }
         escalate_next = step_problem || streak >= 2;
@@ -5717,10 +5788,11 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
         let (ne, ems, etext) = gather_elems(s, em, &frame);
         elems = ne;
         elem_ms = ems;
+        clicks.looked(&text_fields(&elems));
         strip_old_media(&mut contents);
         let mut up = responses;
         up.push(image_part(&frame));
-        let warn = if streak >= 3 { format!("\nWARNING: the last {streak} steps changed nothing on screen. Stop repeating. Press Escape to close overlays, wait for loading, scroll, click a different part of the target (e.g. the thumbnail instead of the title), use keyboard navigation, or open the target URL directly with open_url.") } else { String::new() };
+        let warn = crate::clickguard::stuck_instruction(streak, &refused).unwrap_or_default();
         sess.set_page(&apps::foreground_info().0);
         let round_notes = sess.round_text();
         up.push(json!({"text": format!("{}\n{} Step {}.{warn}{etext}{round_notes}", fg_line(&tgt), screen_line(sel, &frame), step + 1)}));
