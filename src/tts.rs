@@ -12,8 +12,8 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-/// Engine threads: the fastest first sound in the measurements (see tests::measure_delays).
-pub const THREADS: i32 = 8;
+/// Engine threads: in the measurements (tests::measure_delays) 6 is as fast as 8 and faster than 4.
+pub const THREADS: i32 = 6;
 /// How long after its own voice the microphone is still ignored (device buffer and room echo).
 pub const TAIL_MS: u64 = 600;
 /// An open output device is closed after this long without sound.
