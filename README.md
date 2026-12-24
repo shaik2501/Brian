@@ -74,7 +74,7 @@ If a speech program says Windows is missing a runtime, the setup offers Microsof
 
 **Push to talk.** Hold **F9**, speak, then let go. You can change the key in Settings, General, "Talk key".
 
-**Hands-free listening.** Needs Whisper, the Silero VAD file and ONNX Runtime. Press **Start listening**, or tap F9 twice. While it is on, the bubble is a liquid bubble that ripples when you speak; the star comes back when listening ends.
+**Hands-free listening.** Needs Whisper, the Silero VAD file and ONNX Runtime. Press **Start listening**, or tap F9 twice. While it is on, the bubble turns into a liquid bubble: it sways gently while it is quiet and ripples when you speak. The star comes back when listening ends.
 
 - Start each command with "Brian". For example, "Brian, open Notepad."
 - If Brian asks a question, you can usually answer without the name.
@@ -82,6 +82,14 @@ If a speech program says Windows is missing a runtime, the setup offers Microsof
 - To refuse, say "deny".
 - To stop listening, say "Brian, end listening".
 - Listening also ends after 10 minutes with nothing said to Brian, or when Windows locks or sleeps.
+
+**Names heard wrongly.** Speech recognition often misspells names. Brian compares what it heard with what is there (Chrome profiles, apps, windows, buttons) and takes the one that sounds like it. If two fit, it asks. A guess is never permission: before it sends, pays, deletes or closes something under a name you did not say, the card shows the real name, when Brian can read it.
+
+**Always do this.** Say what Brian should do every time, such as "always use the Robin profile in Chrome" or "always play music in Spotify". Brian confirms once. You can see, switch off and delete these on the Rules page, or say "what do you always do".
+
+- Certain: the Chrome profile, and which screen to work on. Brian does these itself.
+- Only tried: everything else. Brian reads the line along with your command and usually follows it, but it cannot promise.
+- Never: a line cannot give permission or skip a card.
 
 **Stop.** Press **Escape** to stop the current job. Press it twice quickly to stop everything.
 
