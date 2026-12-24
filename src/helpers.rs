@@ -15,10 +15,17 @@ pub struct Job(isize);
 
 impl Job {
     pub fn new() -> Option<Job> {
+        Job::with(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
+    }
+    /// Holds only the processes added to it: what they start is outside, and lives on.
+    fn alone() -> Option<Job> {
+        Job::with(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK)
+    }
+    fn with(limits: JOB_OBJECT_LIMIT) -> Option<Job> {
         unsafe {
             let j = CreateJobObjectW(None, windows::core::PCWSTR::null()).ok()?;
             let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            info.BasicLimitInformation.LimitFlags = limits;
             let job = Job(j.0 as isize);
             SetInformationJobObject(j, JobObjectExtendedLimitInformation, &info as *const _ as *const std::ffi::c_void, std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32).ok()?;
             Some(job)
@@ -90,6 +97,15 @@ pub fn tie(child: &Child, exe: &str) {
     record(&record_path(), child.id(), exe);
 }
 
+/// For a program that may open the user's programs (an MCP connector): it ends when Brian ends, what it started does
+/// not, and it is not written down, so the clean-up never looks at it.
+pub fn tie_alone(child: &Child) {
+    static ALONE: OnceLock<Option<Job>> = OnceLock::new();
+    if let Some(j) = ALONE.get_or_init(Job::alone) {
+        j.add(child);
+    }
+}
+
 // ---------------------------------------------------------------- what was started, and what is left over
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -141,11 +157,13 @@ pub fn leftovers(records: &[Record], procs: &[Proc], ollama_dir: Option<&str>) -
             }
         }
     }
-    // and what those started
+    // and what those started from their own folder (Ollama's llama-server): never another program
     let mut i = 0;
     while i < out.len() {
         if let Some(top) = find(out[i]) {
-            for c in procs.iter().filter(|c| c.parent == top.pid && c.start >= top.start && c.pid != top.pid) {
+            let folder = top.exe.rfind('\\').map(|n| top.exe[..=n].to_lowercase());
+            let own = |c: &&Proc| folder.as_deref().is_some_and(|f| c.exe.to_lowercase().starts_with(f));
+            for c in procs.iter().filter(|c| c.parent == top.pid && c.start >= top.start && c.pid != top.pid).filter(own) {
                 if !out.contains(&c.pid) {
                     out.push(c.pid);
                 }

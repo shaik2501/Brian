@@ -24,6 +24,33 @@ fn a_recorded_helper_is_ended_only_when_all_three_match_and_the_owner_is_gone() 
 }
 
 #[test]
+fn a_program_a_leftover_helper_started_from_elsewhere_is_never_ended() {
+    let procs = [
+        p(10, 1, 100, r"D:\o\ollama.exe"),
+        p(11, 10, 110, r"D:\O\lib\llama-server.exe"),
+        p(12, 10, 120, r"C:\Program Files\Editor\editor.exe"),
+        p(13, 11, 130, r"C:\Windows\notepad.exe"),
+        p(14, 10, 140, r"D:\other\tool.exe"),
+    ];
+    assert_eq!(leftovers(&[rec(10, 100, r"D:\o\ollama.exe", 99, 1)], &procs, None), vec![10, 11]);
+}
+
+/// A pretend connector (cmd) that opens a pretend user program (ping).
+#[test]
+fn a_connector_ends_alone_and_what_it_opened_lives_on() {
+    let job = Job::alone().unwrap();
+    let mut c = pretend();
+    assert!(job.add(&c));
+    assert!(wait_for(|| !children_of(c.id()).is_empty()));
+    let user = children_of(c.id())[0].clone();
+    drop(job); // what happens when Brian quits or dies
+    assert!(wait_for(|| matches!(c.try_wait(), Ok(Some(_)))), "the connector is gone");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(identity(user.pid).is_some_and(|i| i.0 == user.start), "the user's program is not");
+    assert!(end(&user));
+}
+
+#[test]
 fn without_a_record_only_an_orphaned_idle_llama_server_of_brians_ollama_is_ended() {
     let ls = r"D:\OllamaModels\lib\ollama\llama-server.exe";
     let dir = Some(r"D:\OllamaModels");
