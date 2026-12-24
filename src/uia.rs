@@ -950,7 +950,7 @@ pub fn focused_edit() -> Option<(String, IUIAutomationElement)> {
 fn is_document_editor(el: &IUIAutomationElement) -> bool {
     unsafe {
         let ct = el.CurrentControlType().map(|c| c.0).unwrap_or(0);
-        let class = el.CurrentClassName().map(|c| c.to_string()).unwrap_or_default();
+        let class = el.CurrentClassName().map(|c| String::from_utf16_lossy(&c)).unwrap_or_default();
         document_editor(ct, &class)
     }
 }
