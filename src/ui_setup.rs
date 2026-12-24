@@ -1537,7 +1537,7 @@ pub(super) fn newlook_first_run(ui: &mut egui::Ui, name: &str) {
 pub(super) fn newlook_setup(ui: &mut egui::Ui, problem: bool) {
     let at = || Some("24 Dec 2026, 07:37".to_string());
     let mut rows: Vec<Row> = record::ROWS.iter().map(|(_, name)| Row { name, state: State::Working, checked: at() }).collect();
-    rows.push(Row { name: "Voice", state: State::NotChecked, checked: None });
+    rows.push(Row { name: "Voice", state: State::Working, checked: at() });
     if problem {
         rows[1].state = State::Attention(record::reason("runtime"));
         rows[5].state = State::NotSetUp;

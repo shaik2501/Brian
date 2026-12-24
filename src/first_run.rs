@@ -143,8 +143,10 @@ pub(super) fn draw(ui: &mut egui::Ui, s: &mut SetupUi, info: &Info) -> Vec<Act> 
                     let room = ui.available_width() - style::ICON_CIRCLE - style::S6;
                     ui.allocate_ui(Vec2::new(room, style::ICON_CIRCLE), |ui| {
                         ui.set_width(room);
-                        style::heading(ui, "Let's set up Brian. It takes a few minutes.", style::T_SECTION);
-                        style::muted(ui, &ring_text(current, &info.marks));
+                        ui.vertical(|ui| {
+                            style::heading(ui, "Let's set up Brian. It takes a few minutes.", style::T_SECTION);
+                            style::muted(ui, &ring_text(current, &info.marks));
+                        });
                     });
                     let done = finished(current, &info.marks);
                     let says = ring_text(current, &info.marks);
