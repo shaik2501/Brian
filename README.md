@@ -26,7 +26,24 @@ The steps are:
 4. **Hands-free.** A small voice detector, installed and checked the same way.
 5. **Extras** (optional). Everything for faster file search and Ollama for better memory. Brian links to them and checks them. It does not install them. The memory check starts Ollama if it is not running, as Brian does in use.
 
-Speech, microphone and hands-free have a "Do this later" button. The **Setup** page in the sidebar shows what works and when it was last checked. There you can change the key, the speech model and folder, and the microphone.
+The first run is one column. A ring counts the finished steps out of five. Speech, microphone and hands-free have a "Do this later" button, and such a step shows "Skipped for now". The key cannot be skipped. A finished step can be opened again, and after a restart Brian returns to the step you were on. "Start using Brian" is on the last step.
+
+After that, the **Setup** page in the sidebar shows what works and when it was last checked. When something has its own fix, the main button of that part is the fix. The voice says "Working" only after "Check voice" or "Check all": the engine makes one word without playing it. An optional part you never set up is not counted. There you can also change the speech model and folder, and the microphone.
+
+## Gemini keys
+
+Open **Gemini key** on the Setup page. Keys are shown by name and last four characters only.
+
+- **Add key** saves a key only after its check passes.
+- **Check**, **Use this key**, **Rename** and **Remove** work on one key. The only key cannot be removed. When you remove the key in use, Brian asks which one to use next.
+- A backup key is used if the key in use is refused by Google. A reached limit does not switch keys, and a backup key does not add more free requests.
+- If Google refuses every saved key, Brian says so and shows a button to the key part.
+
+## Activity
+
+The **Activity** page lists past jobs. Search them, or filter by how they ended. **Export** saves the jobs shown to your Documents folder as PDF, Text, Word or Markdown. PDF needs "Microsoft Print to PDF", which Windows normally has.
+
+A few rarely needed values, such as screenshot size, timeouts, the speech folder's file names and the thinking level, have no control in the app. They can be edited in `settings.toml` while Brian is closed.
 
 ## What you need
 
@@ -76,7 +93,7 @@ If a speech program says Windows is missing a runtime, the setup offers Microsof
 
 ## Spoken replies
 
-Brian can say results, questions and permission questions out loud. This is off by default: the switch is "Speak replies out loud" in Settings > Voice. Everything is still shown as text.
+Brian can say results, questions and permission questions out loud. This is off by default: the switch is "Speak replies out loud" in Settings > Voice, or the Voice switch on Home. Everything is still shown as text.
 
 It needs the Kokoro voice files, which the setup does not install yet. Without them the switch is greyed out and says why. During a call or a full-screen video, replies are only shown.
 
@@ -87,9 +104,9 @@ It needs the Kokoro voice files, which the setup does not install yet. Without t
 - **Do not use a free key with confidential or personal things on screen.**
 - The terms differ for paid use, and for users in the EEA, Switzerland and the UK. Check them for your case.
 - Each person uses their own key. Never share it, email it or commit it to Git.
-- The key you paste is saved as plain text in `settings.toml`, next to `brian.exe`. Do not send that file to anyone.
+- The keys you paste are saved as plain text in `settings.toml`, next to `brian.exe`. Do not send that file to anyone.
 - With Whisper installed, your speech is turned into text on your PC. Without it, your voice is sent to Gemini.
-- Memory and logs are kept next to `brian.exe`. The job logs in the `logs` folder hold only how long each command or typed text was, unless you turn on "Write typed commands and typed text into the job logs" or "Write what I say into the log" in Settings, Advanced. Both are off for new installs. If you used Brian before this setting existed, command logging stays on. Logs can still name apps, windows and buttons, so look through a log before you send it to anyone. Things Brian remembers may be sent to Gemini as background for a command.
+- Memory and logs are kept next to `brian.exe`. The job logs in the `logs` folder hold only how long each command or typed text was, unless you turn on "Write typed commands and typed text into the job logs" or "Write what I say into the log" (both in Settings > General, "Help with problems"). Both are off for new installs. If you used Brian before this setting existed, command logging stays on. Logs can still name apps, windows and buttons, so look through a log before you send it to anyone. Things Brian remembers may be sent to Gemini as background for a command.
 - By default Brian asks before every risky action. Keep it on **Ask every time** (Settings, Permissions). **Bypass permissions** never asks.
 - Supervise Brian. It can misread the screen or click the wrong thing.
 
@@ -104,7 +121,7 @@ It needs the Kokoro voice files, which the setup does not install yet. Without t
 
 **"Finish the setup first".** Complete the steps on the Home page.
 
-**"No Gemini API key".** Paste your key in Settings, General, and click Save.
+**"No Gemini API key".** Open the Setup page, then Gemini key, and add your key.
 
 **F9 does nothing.** Check that Brian is running (star near the clock). Another program may be using F9. Pick another key in Settings, General. On some laptops you must press Fn with F9.
 

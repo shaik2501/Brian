@@ -39,6 +39,11 @@ Brian $version
 1. Unzip this folder to a normal place, for example your Documents or Desktop. Not Program Files.
 2. Open brian.exe.
 3. Follow the steps on screen. Brian tells you what it downloads before it downloads it.
+4. You need your own free Google Gemini API key. The first step shows where to get it.
+
+Later: the Setup page shows what works and holds your Gemini keys (a backup key is used if one stops working; it adds no free requests).
+The Activity page saves past jobs to Documents as PDF, Text, Word or Markdown.
+Brian can speak its replies (Settings, Voice; off at first, needs voice files the setup does not install yet).
 
 Windows may warn you, because the app is not signed. If you trust where you got it, choose "More info", then "Run anyway".
 "@

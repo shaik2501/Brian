@@ -163,30 +163,33 @@ fn part(ui: &mut egui::Ui, s: &mut SetupUi, info: &Info, i: usize, row: &Row, ac
         if !open {
             return;
         }
-        ui.add_space(style::S1);
-        style::tile(ui, |ui| {
-            ui.set_width(ui.available_width());
-            style::body(ui, &row.state.words());
-            if matches!(row.state, State::Attention(_)) {
-                let fix = matches!(main_button(i, row).1, Act::Open(_));
-                style::muted(ui, if fix { "Use the button above, then check again." } else { what_to_do(i) });
-                if optional {
-                    style::muted(ui, still_works(i));
+        // the key list says how each key is; the part's own tile is only for a problem
+        if i != 0 || matches!(row.state, State::Attention(_)) {
+            ui.add_space(style::S1);
+            style::tile(ui, |ui| {
+                ui.set_width(ui.available_width());
+                style::body(ui, &row.state.words());
+                if matches!(row.state, State::Attention(_)) {
+                    let fix = matches!(main_button(i, row).1, Act::Open(_));
+                    style::muted(ui, if fix { "Use the button above, then check again." } else { what_to_do(i) });
+                    if optional {
+                        style::muted(ui, still_works(i));
+                    }
                 }
-            }
-            if row.state != State::NotSetUp {
-                ui.horizontal_wrapped(|ui| {
-                    // the microphone is tested by its own button, unless that button is a fix
-                    let test_is_main = i == 2 && matches!(main_button(i, row).1, Act::Open2(_));
-                    if !test_is_main && !matches!(main_button(i, row).1, Act::CheckRow(_)) && style::button(ui, "Check again", Btn::Secondary, None, true, None).clicked() {
-                        acts.push(Act::CheckRow(i));
-                    }
-                    if matches!(i, 3..=5) && style::button(ui, "Open this step", Btn::Secondary, None, true, None).clicked() {
-                        acts.push(Act::Open2(i));
-                    }
-                });
-            }
-        });
+                if row.state != State::NotSetUp {
+                    ui.horizontal_wrapped(|ui| {
+                        // the microphone is tested by its own button, unless that button is a fix
+                        let test_is_main = i == 2 && matches!(main_button(i, row).1, Act::Open2(_));
+                        if !test_is_main && !matches!(main_button(i, row).1, Act::CheckRow(_)) && style::button(ui, "Check again", Btn::Secondary, None, true, None).clicked() {
+                            acts.push(Act::CheckRow(i));
+                        }
+                        if matches!(i, 3..=5) && style::button(ui, "Open this step", Btn::Secondary, None, true, None).clicked() {
+                            acts.push(Act::Open2(i));
+                        }
+                    });
+                }
+            });
+        }
         if i == 0 {
             key_list::draw(ui, s, info, acts);
         }

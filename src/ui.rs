@@ -2986,7 +2986,7 @@ mod vad_mode_tests {
     }
 }
 
-/// The new look in made-up states, light and dark, at 900x760 and a small size, drawn without any window.
+/// The new look in made-up states, light and dark, at 900x760 and a small size (and some at 150%), drawn without any window.
 fn newlook(dir: &str, outputs: &mut Vec<String>) -> anyhow::Result<()> {
     use crate::home::{LastJob, Mark, Part};
     use crate::pages::Page;
@@ -3009,8 +3009,12 @@ fn newlook(dir: &str, outputs: &mut Vec<String>) -> anyhow::Result<()> {
     ];
     let shots = ["home-fine", "home-problem", "home-new", "home-job", "home-permission", "activity-closed", "activity-open", "activity-export", "activity-search", "activity-empty", "setup-fine", "setup-problem", "setup-keys-one", "setup-keys-three", "setup-keys-remove", "activity-saved", "first-run-key", "first-run-speech", "first-run-later", "first-run-ready", "settings-general", "settings-permissions"];
     for (theme, light) in [("light", true), ("dark", false)] {
-        for (tag, w, h) in [("900x760", 900.0f32, 760.0f32), ("small-420x560", 420.0, 560.0)] {
+        for (tag, w, h, ppp) in [("900x760", 900.0f32, 760.0f32, 1.0f32), ("small-420x560", 420.0, 560.0, 1.0), ("150-900x760", 900.0, 760.0, 1.5)] {
             for name in shots {
+                // 150%: Home, Setup and the first run, light only
+                if ppp != 1.0 && (!light || !["home", "setup", "first"].iter().any(|p| name.starts_with(p))) {
+                    continue;
+                }
                 view::pal::set_light(light);
                 let mut r = crate::preview::Renderer::new();
                 view::apply_theme(&r.ctx);
@@ -3035,7 +3039,7 @@ fn newlook(dir: &str, outputs: &mut Vec<String>) -> anyhow::Result<()> {
                     "setup" => Page::Setup,
                     _ => Page::Settings,
                 };
-                let img = r.render(w, h, 1.0, |root| {
+                let img = r.render(w, h, ppp, |root| {
                     if !name.starts_with("first-run") {
                         let collapsed = crate::nav::collapsed_for(w, false);
                         let sw = if collapsed { style::SIDEBAR_W_COLLAPSED } else { style::SIDEBAR_W };
