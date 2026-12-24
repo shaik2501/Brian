@@ -10,6 +10,7 @@ pub enum Page {
     Activity,
     Usage,
     Remote,
+    Setup,
     Settings,
 }
 
@@ -21,6 +22,7 @@ impl Page {
             Page::Activity => "Activity",
             Page::Usage => "Usage",
             Page::Remote => "Remote control",
+            Page::Setup => "Setup",
             Page::Settings => "Settings",
         }
     }
@@ -30,6 +32,7 @@ impl Page {
             Page::Activity => SideIcon::List,
             Page::Usage => SideIcon::Chart,
             Page::Remote => SideIcon::Phone,
+            Page::Setup => SideIcon::Steps,
             Page::Settings => SideIcon::Base(Icon::Gear),
         }
     }
@@ -41,14 +44,25 @@ pub enum SideIcon {
     List,
     Chart,
     Phone,
+    Steps,
     Base(Icon),
 }
 
 fn side_icon(p: &egui::Painter, ic: SideIcon, c: Pos2, r: f32, col: Color32) {
     let st = Stroke::new((r * 0.17).max(1.5), col);
+    if ic == SideIcon::Steps {
+        // a short checklist: two ticks and two lines
+        for dy in [-0.45f32, 0.45] {
+            let y = c.y + dy * r;
+            p.add(egui::Shape::line(vec![Pos2::new(c.x - 0.9 * r, y), Pos2::new(c.x - 0.6 * r, y + 0.3 * r), Pos2::new(c.x - 0.15 * r, y - 0.3 * r)], st));
+            p.line_segment([Pos2::new(c.x + 0.15 * r, y), Pos2::new(c.x + 0.9 * r, y)], st);
+        }
+        return;
+    }
     let l = |a: (f32, f32), b: (f32, f32)| p.line_segment([Pos2::new(c.x + a.0 * r, c.y + a.1 * r), Pos2::new(c.x + b.0 * r, c.y + b.1 * r)], st);
     match ic {
         SideIcon::Base(i) => crate::view::icon(p, i, c, r, col),
+        SideIcon::Steps => {}
         SideIcon::Phone => {
             l((-0.45, -0.85), (0.45, -0.85));
             l((-0.45, 0.85), (0.45, 0.85));
@@ -96,7 +110,7 @@ pub fn sidebar(ui: &mut Ui, current: Page, collapsed: bool, footer: &(String, Le
     let mut act = None;
     let w = ui.available_width();
     let h = 40.0;
-    let ids: Vec<egui::Id> = [Page::Home, Page::Activity, Page::Usage, Page::Remote, Page::Settings].iter().map(|p| egui::Id::new(("side", p.label()))).collect();
+    let ids: Vec<egui::Id> = [Page::Home, Page::Activity, Page::Usage, Page::Remote, Page::Setup, Page::Settings].iter().map(|p| egui::Id::new(("side", p.label()))).collect();
     let mut item = |ui: &mut Ui, p: Page, act: &mut Option<SideAct>| {
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, p.label()));
@@ -131,7 +145,7 @@ pub fn sidebar(ui: &mut Ui, current: Page, collapsed: bool, footer: &(String, Le
         resps.push(item(ui, p, &mut act));
     }
     // Settings at the bottom
-    let bottom = ui.available_height() - h - 2.0 * h - S3;
+    let bottom = ui.available_height() - 2.0 * h - 2.0 * h - S3;
     ui.add_space(bottom.max(S2));
     if !collapsed && !footer.0.is_empty() {
         ui.horizontal(|ui| {
@@ -140,6 +154,7 @@ pub fn sidebar(ui: &mut Ui, current: Page, collapsed: bool, footer: &(String, Le
         });
         ui.add_space(S1);
     }
+    resps.push(item(ui, Page::Setup, &mut act));
     resps.push(item(ui, Page::Settings, &mut act));
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, if collapsed { "Expand the sidebar" } else { "Collapse the sidebar" }));
@@ -480,7 +495,7 @@ mod tests {
     #[test]
     fn every_open_settings_path_lands_on_the_settings_page() {
         assert_eq!(page_for_open_settings(), Page::Settings);
-        assert_eq!(Page::TOP.iter().chain([Page::Settings].iter()).count(), 5);
+        assert_eq!(Page::TOP.iter().chain([Page::Setup, Page::Settings].iter()).count(), 6);
         assert_eq!(Page::Settings.label(), "Settings");
     }
 }

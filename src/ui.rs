@@ -216,7 +216,7 @@ pub fn tour_stops() -> Vec<(String, crate::pages::Page, view::Section, bool)> {
         v.push((format!("settings-{}", s.label().to_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join("-")), Page::Settings, s, false));
     }
     for n in setup_screen::SAMPLES {
-        v.push((format!("setup-{n}"), Page::Home, view::Section::General, true));
+        v.push((format!("setup-{n}"), Page::Setup, view::Section::General, true));
     }
     v
 }
@@ -630,7 +630,7 @@ impl BrianApp {
     fn say(&mut self, kind: LineKind, text: &str) {
         let shown = self.confirm.is_none();
         self.show_text(if kind == LineKind::Error { BoxKind::Error } else { BoxKind::Say }, text);
-        if shown && matches!(kind, LineKind::Done | LineKind::Question | LineKind::Error) {
+        if shown && crate::speak::kind_is_spoken(kind) {
             self.speak(crate::speak::speakable(text, 2));
         }
     }
@@ -1404,6 +1404,11 @@ impl BrianApp {
                 let s = self.settings.read().unwrap();
                 self.usage_limits = (s.usage_rpm, s.usage_rpd);
             }
+            Page::Setup => {
+                if self.page != Page::Setup {
+                    self.setup.open_page();
+                }
+            }
             Page::Home | Page::Remote => {}
         }
         self.page = p;
@@ -1926,7 +1931,7 @@ impl BrianApp {
             self.testing = false;
             match res {
                 Ok(m) => {
-                    self.test_msg = Some((true, format!("Key works. {} models found.", m.len())));
+                    self.test_msg = Some((true, format!("{} models found.", m.len())));
                     self.models = m;
                 }
                 Err(e) => self.test_msg = Some((false, format!("Failed: {e}"))),
@@ -1952,6 +1957,7 @@ impl BrianApp {
         };
         let pick_msg = self.pick_msg.clone();
         let voice_reason = self.voice_reason(&edit);
+        let voice_note = crate::speak::mic_note();
         let mem_view = if section == Section::Memory { self.mem_view() } else { view::MemView::default() };
         let acts = {
             let mut cx = SettingsCtx {
@@ -1969,6 +1975,7 @@ impl BrianApp {
                 show_cursor: &mut cursor,
                 talk_label: &talk_label,
                 voice_reason: voice_reason.as_deref(),
+                voice_note: voice_note.as_deref(),
                 pick: pick_view,
                 pick_msg: pick_msg.as_ref().map(|(o, m)| (*o, m.as_str())),
                 bubble_on: &mut bub,
@@ -1992,7 +1999,7 @@ impl BrianApp {
                 SAct::TestKey => {
                     self.testing = true;
                     self.test_msg = None;
-                    let key = self.edit.resolve_api_key().unwrap_or_default();
+                    let key = self.settings.read().unwrap().resolve_api_key().unwrap_or_default();
                     let out = self.models_res.clone();
                     let c = ctx.clone();
                     std::thread::spawn(move || {
@@ -2010,6 +2017,7 @@ impl BrianApp {
                         new.push_to_talk = live.push_to_talk.clone();
                         new.bubble_pos = live.bubble_pos;
                         new.onboarded = live.onboarded;
+                        new.api_key = live.api_key.clone();
                         new.tools_dir = live.tools_dir.clone();
                         new.setup_later = live.setup_later.clone();
                         new.setup_mic_ok = live.setup_mic_ok;
@@ -2051,7 +2059,8 @@ impl BrianApp {
                 }
                 SAct::VoiceChanged => self.apply_voice_now(),
                 SAct::PlaySample => self.play_sample(),
-                SAct::ShowSetup => self.reopen_setup(),
+                SAct::ShowSetup => self.go_page(crate::pages::Page::Setup),
+                SAct::ChangeKey => self.change_key(),
                 SAct::MemEditFact(id, t) => {
                     if let Err(e) = self.agent.memory().ui_edit_fact(&crate::memory::UiAction::from_memory_page(), id, &t, &crate::memory::Now::system()) {
                         self.log_now(Kind::Info, e);
@@ -2288,6 +2297,7 @@ impl eframe::App for BrianApp {
         let now = ctx.input(|i| i.time);
         self.window_rules(ctx);
         self.tour_tick(ctx);
+        self.setup_tick();
 
         let events = self.hotkeys.as_ref().map(|h| h.poll()).unwrap_or_default();
         for ev in events {
@@ -2414,6 +2424,7 @@ impl eframe::App for BrianApp {
             Page::Usage => self.usage_screen(ui),
             Page::Remote => self.remote_screen(ui),
             Page::Home if self.setup_showing() => self.onboarding_screen(ui),
+            Page::Setup => self.onboarding_screen(ui),
             Page::Home => self.main_screen(ui, now),
         });
     }
@@ -2798,7 +2809,7 @@ fn render_settings(r: &mut crate::preview::Renderer, w: f32, h: f32, ppp: f32, s
                 show_cursor: &mut cursor,
                 bubble_on: &mut bub,
                 talk_label: label,
-                voice_reason: None,
+                voice_reason: None, voice_note: None,
                 pick,
                 pick_msg: msg,
                 mem: &mem_view,
@@ -2934,6 +2945,7 @@ fn preview_pages(dir: &str, outputs: &mut Vec<String>) -> anyhow::Result<()> {
                     pages::sidebar(ui, page, false, &("Gemini today: 37 / 500".to_string(), pages::Level::Normal), false);
                 });
                 egui::CentralPanel::default().frame(egui::Frame::new().fill(BG()).inner_margin(egui::Margin::same(MARGIN as i8))).show(ui, |ui| match page {
+                    Page::Setup => {}
                     Page::Home => {
                         let busy = mode == "running" || mode == "perm";
                         let rows: Vec<ViewRow> = if busy { rows_data.iter().map(|(k, t, d)| ViewRow { kind: *k, text: t, detail: d, alpha: 1.0 }).collect() } else { vec![] };
@@ -2984,7 +2996,7 @@ fn preview_pages(dir: &str, outputs: &mut Vec<String>) -> anyhow::Result<()> {
                         let mut section = sec.unwrap_or(Section::General);
                         let mem_view = view::MemView::default();
                         let (mut mem_ui, mut rules_ui) = (view::MemUi::default(), view::RulesUi::default());
-                        let mut cx = SettingsCtx { edit: &mut edit, models: &["gemini-3.1-flash-lite".to_string()], mics: &["Microphone Array (Realtek)".to_string()], show_key: &mut show_key, testing: false, test_msg: Some((true, "Key works. 42 models found.")), save_msg: Some((true, "Saved")), live_mode: PermMode::Remember, allowed: &allowed, bypass_confirm: false, reduce_motion: &mut reduce, show_cursor: &mut cursor, bubble_on: &mut bub, talk_label: "F9", voice_reason: None, pick: PickView::Idle, pick_msg: None, mem: &mem_view, mem_ui: &mut mem_ui, rules_ui: &mut rules_ui };
+                        let mut cx = SettingsCtx { edit: &mut edit, models: &["gemini-3.1-flash-lite".to_string()], mics: &["Microphone Array (Realtek)".to_string()], show_key: &mut show_key, testing: false, test_msg: Some((true, "Key works. 42 models found.")), save_msg: Some((true, "Saved")), live_mode: PermMode::Remember, allowed: &allowed, bypass_confirm: false, reduce_motion: &mut reduce, show_cursor: &mut cursor, bubble_on: &mut bub, talk_label: "F9", voice_reason: None, voice_note: None, pick: PickView::Idle, pick_msg: None, mem: &mem_view, mem_ui: &mut mem_ui, rules_ui: &mut rules_ui };
                         view::settings_page(ui, &mut section, &mut cx);
                     }
                 });

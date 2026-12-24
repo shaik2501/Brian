@@ -263,7 +263,6 @@ pub fn answer_clock(started: Instant) -> Instant {
 }
 
 /// Stop any speech at once. Harmless when there is none.
-#[cfg(test)]
 pub fn stop_all() {
     if let Some(s) = current() {
         s.stop();
@@ -333,10 +332,6 @@ pub fn default_output() -> Output {
 
 /// Asked just before a line is said (never for a sample).
 pub type Gate = fn(&str) -> bool;
-
-pub fn surroundings_gate(line: &str) -> bool {
-    crate::speak::may_talk(crate::speak::surroundings(), line)
-}
 
 pub struct Tts {
     tx: Sender<Msg>,
@@ -599,6 +594,14 @@ fn fill(data: &mut [f32], channels: usize, out_rate: f64, pos: &mut f64, sh: &Sh
     if played {
         LAST_SOUND.store(clock(), Ordering::SeqCst);
     }
+}
+
+/// Speech in another voice as 16 kHz sound, standing in for a person in tests.
+#[cfg(test)]
+pub fn person_says(voice: &str, text: &str) -> Vec<f32> {
+    let p = find(&Settings::default()).expect("Kokoro is needed for this test");
+    let e = Engine::load(&p, lang_of(voice), THREADS).unwrap();
+    crate::audio::resample(&e.synth(text, sid(voice), 1.0).unwrap(), e.rate, 16_000)
 }
 
 /// The voice tests share one "is Brian talking?" state, so they take turns. Those that need the Kokoro files are

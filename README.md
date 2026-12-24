@@ -26,7 +26,7 @@ The steps are:
 4. **Hands-free.** A small voice detector, installed and checked the same way.
 5. **Extras** (optional). Everything for faster file search and Ollama for better memory. Brian links to them and checks them. It does not install them.
 
-Speech, microphone and hands-free have a "Do this later" button. To come back, open Settings, Advanced, "Show the welcome setup again".
+Speech, microphone and hands-free have a "Do this later" button. The **Setup** page in the sidebar shows what works and when it was last checked. There you can change the key, the speech model and folder, and the microphone.
 
 ## What you need
 
@@ -44,7 +44,7 @@ The setup downloads these when you press "Install". Sizes are approximate.
 | What | Size | From |
 |---|---|---|
 | Whisper for NVIDIA cards, with the large turbo model | 1.3 GB | github.com (ggml-org), huggingface.co |
-| Without an NVIDIA card: Whisper for the processor, with the small English model | 500 MB | the same |
+| Without an NVIDIA card: Whisper for the processor, with the small English model | 200 MB | the same |
 | Silero voice detector and ONNX Runtime | 100 MB | github.com (snakers4, microsoft) |
 
 They go into a `tools` folder next to `brian.exe`. If that folder cannot be written to, into `%LOCALAPPDATA%\Brian\tools`. You can change the folder on the speech step.
@@ -74,6 +74,12 @@ If a speech program says Windows is missing a runtime, the setup offers Microsof
 
 **Faster steps (optional).** Settings, General, "Watch the screen for faster steps (hybrid)". This is new and off by default.
 
+## Spoken replies
+
+Brian can say results, questions and permission questions out loud. This is off by default: the switch is "Speak replies out loud" in Settings > Voice. Everything is still shown as text.
+
+It needs the Kokoro voice files, which the setup does not install yet. Without them the switch is greyed out and says why. During a call or a full-screen video, replies are only shown.
+
 ## Safety and privacy
 
 - With the normal setting, **pictures of your screen and your commands are sent to Google Gemini**.
@@ -83,7 +89,7 @@ If a speech program says Windows is missing a runtime, the setup offers Microsof
 - Each person uses their own key. Never share it, email it or commit it to Git.
 - The key you paste is saved as plain text in `settings.toml`, next to `brian.exe`. Do not send that file to anyone.
 - With Whisper installed, your speech is turned into text on your PC. Without it, your voice is sent to Gemini.
-- Memory and logs are kept next to `brian.exe`. The job logs in the `logs` folder include the text of your commands, so look through a log before you send it to anyone. Things Brian remembers may be sent to Gemini as background for a command.
+- Memory and logs are kept next to `brian.exe`. The job logs in the `logs` folder hold only how long each command or typed text was, unless you turn on "Write typed commands and typed text into the job logs" or "Write what I say into the log" in Settings, Advanced. Both are off for new installs. If you used Brian before this setting existed, command logging stays on. Logs can still name apps, windows and buttons, so look through a log before you send it to anyone. Things Brian remembers may be sent to Gemini as background for a command.
 - By default Brian asks before every risky action. Keep it on **Ask every time** (Settings, Permissions). **Bypass permissions** never asks.
 - Supervise Brian. It can misread the screen or click the wrong thing.
 
@@ -104,7 +110,7 @@ If a speech program says Windows is missing a runtime, the setup offers Microsof
 
 **Speech is slow.** You may be running Whisper on the processor. Plug in your laptop and check your graphics card is on.
 
-**"I can't listen".** Read the rest of the message. Open Settings, Advanced, "Show the welcome setup again" and check the Speech and Hands-free steps.
+**"I can't listen".** Read the rest of the message. Open the Setup page and check Speech and Hands-free.
 
 **"Waiting for free-tier quota" or "quota exhausted".** You hit the free limit. Wait and try again later.
 

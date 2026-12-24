@@ -140,6 +140,42 @@ pub fn permission_line(desc: &str) -> &'static str {
     }
 }
 
+/// Which shown lines are also said: the result, a question and an error. Never a step, "on it" or the lines about a
+/// permission answer (the permission question itself is said from `permission_line`).
+pub fn kind_is_spoken(kind: crate::reply::LineKind) -> bool {
+    use crate::reply::LineKind::*;
+    matches!(kind, Done | Question | Error)
+}
+
+/// The last reply was kept as text because another app had the microphone.
+static HELD_FOR_MIC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Asked just before a line is said.
+pub fn gate(line: &str) -> bool {
+    let now = surroundings();
+    HELD_FOR_MIC.store(now.mic_in_use, std::sync::atomic::Ordering::SeqCst);
+    may_talk(now, line)
+}
+
+pub fn mic_note_line(app: &str) -> String {
+    let who = if app.is_empty() { String::new() } else { format!(" ({app})") };
+    format!("Not speaking now: another app is using the microphone{who}.")
+}
+
+/// For Settings > Voice: why the last reply was only shown, while that is still so (looked at every 2 s at most).
+pub fn mic_note() -> Option<String> {
+    use std::time::{Duration, Instant};
+    static SEEN: std::sync::Mutex<Option<(Instant, Option<String>)>> = std::sync::Mutex::new(None);
+    if !HELD_FOR_MIC.load(std::sync::atomic::Ordering::SeqCst) {
+        return None;
+    }
+    let mut seen = SEEN.lock().unwrap();
+    if seen.as_ref().map_or(true, |(at, _)| at.elapsed() >= Duration::from_secs(2)) {
+        *seen = Some((Instant::now(), crate::playing::mic_user().map(|a| mic_note_line(&a))));
+    }
+    seen.as_ref().and_then(|s| s.1.clone())
+}
+
 /// What the computer is doing that a voice must not talk over.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Surroundings {
@@ -166,7 +202,7 @@ pub fn surroundings() -> Surroundings {
         presenting: state == Some(QUNS_PRESENTATION_MODE) || state == Some(QUNS_RUNNING_D3D_FULL_SCREEN),
         full_screen: state == Some(QUNS_BUSY),
         playing: crate::playing::playing_apps().iter().any(|a| Some(a) != own.as_ref()),
-        mic_in_use: crate::playing::mic_in_use(),
+        mic_in_use: crate::playing::mic_user().is_some(),
     }
 }
 
@@ -217,6 +253,16 @@ mod tests {
             assert!(q.len() < 60, "{q}");
         }
         assert_eq!(permission_line("Send this email to a@b.c?"), "Should I send this email?");
+    }
+
+    #[test]
+    fn only_results_questions_and_errors_are_said() {
+        use crate::reply::LineKind::*;
+        for (kind, said) in [(Done, true), (Question, true), (Error, true), (Ack, false), (Permission, false)] {
+            assert_eq!(kind_is_spoken(kind), said, "{kind:?}");
+        }
+        assert_eq!(mic_note_line("discord"), "Not speaking now: another app is using the microphone (discord).");
+        assert_eq!(mic_note_line(""), "Not speaking now: another app is using the microphone.");
     }
 
     #[test]

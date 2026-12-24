@@ -89,6 +89,10 @@ pub fn later_names(s: &Settings) -> Vec<&'static str> {
 const LEGACY: &str = r"D:\Brian\tools";
 
 pub fn legacy() -> PathBuf {
+    #[cfg(test)]
+    if let Some(p) = std::env::var_os("BRIAN_TEST_LEGACY") {
+        return PathBuf::from(p);
+    }
     PathBuf::from(LEGACY)
 }
 
@@ -117,6 +121,10 @@ pub fn default_tools(exe_dir: &Path, local_app_data: Option<&Path>) -> PathBuf {
 pub fn tools_dir(s: &Settings) -> PathBuf {
     if !s.tools_dir.trim().is_empty() {
         return PathBuf::from(s.tools_dir.trim());
+    }
+    #[cfg(test)]
+    if let Some(p) = std::env::var_os("BRIAN_TEST_TOOLS") {
+        return PathBuf::from(p);
     }
     let exe = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_else(|| PathBuf::from("."));
     default_tools(&exe, std::env::var_os("LOCALAPPDATA").map(PathBuf::from).as_deref())
@@ -208,18 +216,24 @@ impl SpeechPlan {
 }
 
 pub fn speech_plan(s: &Settings, tools: &Path, nvidia: bool) -> SpeechPlan {
+    speech_plan_with(s, tools, nvidia, None)
+}
+
+/// As `speech_plan`, with the model the user picked ("model-turbo" or "model-small").
+pub fn speech_plan_with(s: &Settings, tools: &Path, nvidia: bool, picked: Option<&str>) -> SpeechPlan {
     let configured = PathBuf::from(&s.whisper_dir);
     let own = tools.join("whisper");
     let english = matches!(s.whisper_language.trim(), "" | "en");
     let server_id = if nvidia { "whisper-cuda" } else { "whisper-cpu" };
-    let model = component(if nvidia || !english { "model-turbo" } else { "model-small" });
+    let model = component(picked.unwrap_or(if nvidia || !english { "model-turbo" } else { "model-small" }));
     let mut missing = Vec::new();
     let dir = [&configured, &own].into_iter().find(|d| crate::stt::find_server(d).is_some()).cloned().unwrap_or_else(|| {
         missing.push(component(server_id));
         own.clone()
     });
     // the model already named in the settings, then the one this computer would get
-    let have = [model_in(&configured, &s.whisper_model), configured.join(model.file_name()), own.join(model.file_name())].into_iter().find(|p| p.is_file());
+    let named = if picked.is_none() { model_in(&configured, &s.whisper_model) } else { configured.join(model.file_name()) };
+    let have = [named, configured.join(model.file_name()), own.join(model.file_name())].into_iter().find(|p| p.is_file());
     let model_path = have.unwrap_or_else(|| {
         missing.push(model);
         own.join(model.file_name())
@@ -379,3 +393,6 @@ pub fn check_memory_model(s: &Settings) -> Result<(), String> {
 #[cfg(test)]
 #[path = "setup_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "setup_net_tests.rs"]
+pub(crate) mod net_tests;

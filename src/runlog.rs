@@ -47,16 +47,59 @@ pub fn verbose() -> bool {
     LEVEL.load(std::sync::atomic::Ordering::Relaxed) >= 2
 }
 
-/// Start a job trace. `input` is the typed text (or a transcript only when the user allowed that).
+/// May the job logs hold what the user typed or said?
+static TEXT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// This job's command and typed texts, taken out of every line while TEXT is off.
+static PRIVATE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+pub fn set_text_logging(on: bool) {
+    TEXT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Text of the user's that log lines must not repeat (a command, an answer, something typed).
+pub fn private(text: &str) {
+    let t = text.trim().replace(['\r', '\n'], " ");
+    if t.chars().count() >= 3 {
+        let mut p = PRIVATE.lock().unwrap_or_else(|e| e.into_inner());
+        if !p.contains(&t) {
+            p.push(t);
+            // longest first, so a part never hides the whole
+            p.sort_by_key(|x| std::cmp::Reverse(x.len()));
+        }
+    }
+}
+
+fn scrub(line: &str) -> String {
+    let mut out = line.to_string();
+    if !TEXT.load(std::sync::atomic::Ordering::Relaxed) {
+        for t in PRIVATE.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            out = out.replace(t.as_str(), &format!("<{} chars>", t.chars().count()));
+            // a line cut short may hold only the start of it
+            let start: String = t.chars().take(24).collect();
+            if start.len() < t.len() {
+                if let Some(i) = out.find(&start) {
+                    out.truncate(i);
+                    out.push_str("<text cut>");
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Start a job trace. `input` is the command; it is written only when text logging is on.
 pub fn job_begin(id: &str, input: &str, engine: &str) {
-    let first = format!("{} job {id} input={} engine={engine}", stamp(), crate::memory::secrets::redact(input));
+    PRIVATE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    private(input);
+    let shown = if TEXT.load(std::sync::atomic::Ordering::Relaxed) { crate::memory::secrets::redact(input) } else { format!("<{} chars>", input.chars().count()) };
+    let first = format!("{} job {id} input={shown} engine={engine}", stamp());
     *JOB.lock().unwrap_or_else(|e| e.into_inner()) = Some((id.to_string(), vec![first]));
 }
 
 /// Finish: write last-job.log (overwritten) and append the trace to the day's jobs file.
 pub fn job_end(outcome: &str, ms: u128) {
     let Some((id, mut lines)) = JOB.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
-    lines.push(format!("{} job {id} outcome={} total={ms}ms", stamp(), crate::memory::secrets::redact(outcome)));
+    lines.push(format!("{} job {id} outcome={} total={ms}ms", stamp(), scrub(&crate::memory::secrets::redact(outcome))));
     if LEVEL.load(std::sync::atomic::Ordering::Relaxed) == 0 {
         return;
     }
@@ -83,6 +126,7 @@ pub fn line(msg: &str) {
     if LEVEL.load(std::sync::atomic::Ordering::Relaxed) == 0 {
         return;
     }
+    let msg = &scrub(&msg.replace(['\r', '\n'], " "));
     if let Some((_, v)) = JOB.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         if v.len() < 5000 {
             v.push(format!("{} {}", stamp(), crate::memory::secrets::redact(&msg.replace(['\r', '\n'], " "))));
@@ -190,10 +234,12 @@ mod tests {
 
     #[test]
     fn a_job_trace_has_its_fields_hides_keys_and_last_job_is_overwritten() {
+        let _one = TRACE.lock().unwrap_or_else(|e| e.into_inner());
         let d = std::env::temp_dir().join(format!("brian-trace-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&d);
         init(d.clone());
         set_level("normal");
+        set_text_logging(true);
         job_begin("j1", "open notepad key AIzaSyA1234567890abcdefghijklmnopqrstu", "gemini");
         line("tool click ok 12ms");
         line("error: key=AIzaSyA1234567890abcdefghijklmnopqrstu rejected");
@@ -214,6 +260,35 @@ mod tests {
         set_level("normal");
         let _ = std::fs::remove_dir_all(&d);
     }
+
+    #[test]
+    fn without_text_logging_the_command_and_typed_text_stay_out() {
+        let _one = TRACE.lock().unwrap_or_else(|e| e.into_inner());
+        let d = std::env::temp_dir().join(format!("brian-private-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        init(d.clone());
+        set_level("normal");
+        set_text_logging(false);
+        job_begin("p1", "write my secret diary entry about Tuesday", "gemini");
+        private("dear diary, today was long and strange");
+        line("Instant: write my secret diary entry about Tuesday (3 ms)");
+        line("tool type_text error 5ms: type \"dear diary, today was long and strange\": no field");
+        line("tool type_text ok 5ms: type \"dear diary, today was long and...");
+        line("window choice done in 12 ms");
+        job_end("failed: could not write my secret diary entry about Tuesday", 9);
+        let mut all = std::fs::read_to_string(d.join("last-job.log")).unwrap();
+        all += &std::fs::read_to_string(d.join("brian.log")).unwrap();
+        assert!(!all.contains("secret diary") && !all.contains("dear diary"), "{all}");
+        assert!(all.contains("input=<41 chars>") && all.contains("window choice done in 12 ms") && all.contains("tool type_text error"), "{all}");
+        set_text_logging(true);
+        job_begin("p2", "open notepad", "gemini");
+        job_end("finished", 1);
+        assert!(std::fs::read_to_string(d.join("last-job.log")).unwrap().contains("input=open notepad"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// the log's settings are shared by the whole program: tests that change them take turns
+    static TRACE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn sanitize_redacts_and_truncates() {

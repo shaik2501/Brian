@@ -70,6 +70,7 @@ mod safety;
 mod screen;
 mod settings;
 mod setup;
+mod setup_record;
 mod fetch;
 mod speech;
 mod stt;

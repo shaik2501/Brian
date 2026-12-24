@@ -12,7 +12,7 @@ impl BrianApp {
         if self.voice.is_none() {
             let paths = tts::find(s).ok()?;
             let idle = crate::idle::limit(crate::idle::VOICE_IDLE, "BRIAN_TEST_VOICE_IDLE_SECS");
-            self.voice = Some(Tts::start(paths, tts::THREADS, tts::default_output(), tts::surroundings_gate, idle));
+            self.voice = Some(Tts::start(paths, tts::THREADS, tts::default_output(), crate::speak::gate, idle));
         }
         self.voice.as_ref()
     }
@@ -35,7 +35,8 @@ impl BrianApp {
     /// Say a line that is already on the screen. Never while the talk key records.
     pub(super) fn speak(&mut self, line: Option<String>) {
         let s = self.settings.read().unwrap().clone();
-        let Some(text) = line.filter(|_| Self::may_speak(&s) && self.recorder.is_none() && !self.key_talk) else { return };
+        let listening_to_you = self.recorder.is_some() || self.key_talk || self.setup.mic_recording();
+        let Some(text) = line.filter(|_| Self::may_speak(&s) && !listening_to_you) else { return };
         if let Some(t) = self.voice_engine(&s) {
             t.say(Speak { text, voice: s.voice_name.clone(), speed: s.voice_speed, volume: s.voice_volume, sample: false });
         }
@@ -43,7 +44,7 @@ impl BrianApp {
 
     pub(super) fn play_sample(&mut self) {
         let s = self.edit.clone();
-        if self.recorder.is_some() {
+        if self.recorder.is_some() || self.setup.mic_recording() {
             return;
         }
         if let Some(t) = self.voice_engine(&s) {

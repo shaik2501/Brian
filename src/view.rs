@@ -756,6 +756,8 @@ pub struct SettingsCtx<'a> {
     pub talk_label: &'a str,
     /// why replies cannot be spoken on this computer; None when they can
     pub voice_reason: Option<&'a str>,
+    /// why the last reply was only shown although speaking is on
+    pub voice_note: Option<&'a str>,
     pub pick: PickView<'a>,
     pub pick_msg: Option<(bool, &'a str)>,
     pub mem: &'a MemView,
@@ -792,6 +794,7 @@ pub enum SAct {
     TalkWarnYes,
     TalkWarnNo,
     ShowSetup,
+    ChangeKey,
     ForgetRecent,
     MemEditFact(u64, String),
     MemEditEpisode(u64, String, String),
@@ -908,15 +911,17 @@ fn general(ui: &mut Ui, c: &mut SettingsCtx, acts: &mut Vec<SAct>) {
         }
     });
     field(ui, "Gemini API key");
-    ui.add(egui::TextEdit::singleline(&mut e.api_key).password(!*c.show_key).desired_width(ui.available_width().min(360.0)).hint_text("Uses GEMINI_API_KEY if empty").margin(Vec2::new(S3, 8.0)));
-    ui.horizontal(|ui| {
-        ui.checkbox(c.show_key, "Show");
-        if button(ui, "Test key", Btn::Secondary, None, !c.testing, None).clicked() {
+    label_muted(ui, if e.api_key.trim().is_empty() { "No key is saved here." } else { "A key is saved." });
+    ui.horizontal_wrapped(|ui| {
+        if button(ui, "Change key", Btn::Secondary, None, true, None).clicked() {
+            acts.push(SAct::ChangeKey);
+        }
+        if button(ui, "Load model list", Btn::Secondary, None, !c.testing, None).clicked() {
             acts.push(SAct::TestKey);
         }
     });
     if c.testing {
-        label_muted(ui, "Testing the key");
+        label_muted(ui, "Asking Google");
     }
     if let Some((ok, m)) = c.test_msg {
         ui.label(RichText::new(format!("{} {m}", if ok { "Works:" } else { "Failed:" })).color(if ok { SUCCESS() } else { ERROR() }));
@@ -1395,6 +1400,9 @@ fn spoken_replies(ui: &mut Ui, c: &mut SettingsCtx, acts: &mut Vec<SAct>) {
         return;
     }
     label_muted(ui, "Results, questions and permission questions are said. During a call or a full-screen video they are only shown.");
+    if let Some(note) = c.voice_note.filter(|_| on) {
+        ui.label(RichText::new(note).color(WARNING()));
+    }
     let mut changed = false;
     ui.horizontal(|ui| {
         field(ui, "Voice");
@@ -1515,6 +1523,8 @@ fn advanced(ui: &mut Ui, c: &mut SettingsCtx, acts: &mut Vec<SAct>) {
         }
     });
     ui.checkbox(&mut e.log_transcripts, "Write what I say into the log (off by default)");
+    ui.checkbox(&mut e.log_commands, "Write typed commands and typed text into the job logs");
+    label_muted(ui, "Off for new installs. With both off, the job logs hold only how long each text was.");
     ui.horizontal(|ui| {
         if button(ui, "Open logs folder", Btn::Secondary, None, true, None).clicked() {
             let _ = std::process::Command::new("explorer.exe").arg(crate::runlog::log_dir()).spawn();
@@ -1524,11 +1534,7 @@ fn advanced(ui: &mut Ui, c: &mut SettingsCtx, acts: &mut Vec<SAct>) {
         }
     });
     ui.add_space(S1);
-    let later = crate::setup::later_names(e);
-    if !later.is_empty() {
-        label_muted(ui, &format!("Not set up: {}", later.join(", ")));
-    }
-    if button(ui, "Show the welcome setup again", Btn::Quiet, None, true, None).clicked() {
+    if button(ui, "Open Setup", Btn::Quiet, None, true, None).clicked() {
         acts.push(SAct::ShowSetup);
     }
     ui.checkbox(&mut e.routines_on, "Replay saved routines when I repeat a typed command");

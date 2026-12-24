@@ -2,12 +2,62 @@
 //! all the screen shows, so `draw` can also be rendered without a window from made-up states.
 use super::*;
 use crate::fetch::{self, FetchError};
+use crate::settings::KeySource;
 use crate::setup::{self, Component, KeyCheck, Marks, Step};
+use crate::setup_record::{self as record, Record, State};
 use crate::stt::CheckError;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const MIC_SECS: u64 = 6;
+pub(super) const BUSY: &str = "Brian is working on a job. Wait for it to finish or press Stop, then change this.";
+
+/// Everything the screen asks of the computer, so that tests can stand in for the parts that need one.
+pub(super) struct Backend {
+    mics: fn() -> Vec<String>,
+    speech_check: fn(&Path, &Path, &str) -> Result<(), CheckError>,
+    after_speech: fn(&Settings),
+    vad_check: fn() -> Result<(), String>,
+    transcribe: fn(&[u8], &Settings) -> Result<String, ()>,
+    component: fn(&'static Component) -> &'static Component,
+    nvidia: fn() -> bool,
+    /// a wav that stands in for the microphone
+    record_file: Option<PathBuf>,
+    local_http: bool,
+    /// where the settings and the record are kept; None = beside brian.exe
+    dir: Option<PathBuf>,
+}
+
+impl Default for Backend {
+    fn default() -> Self {
+        let test = test_instance();
+        Backend {
+            mics: audio::input_devices,
+            speech_check: crate::stt::check,
+            after_speech: crate::stt::restart,
+            vad_check: || crate::vad::check().map_err(|e| e.to_string()),
+            transcribe: |w, s| crate::blocking::block_on(crate::stt::transcribe(w, s)).map_err(|_| ()),
+            component: |c| c,
+            nvidia: || crate::stt::nvidia_listed(true),
+            record_file: test.then(|| std::env::current_exe().ok().and_then(|p| Some(p.parent()?.join("mic.wav")))).flatten(),
+            local_http: test,
+            dir: None,
+        }
+    }
+}
+
+impl Backend {
+    fn record_dir(&self) -> PathBuf {
+        self.dir.clone().unwrap_or_else(|| Settings::path().parent().map(Path::to_path_buf).unwrap_or_default())
+    }
+}
+
+/// What the screen is shown with: the shared settings and whether a job is running.
+pub(super) struct Env {
+    pub(super) settings: Arc<RwLock<Settings>>,
+    pub(super) ctx: egui::Context,
+    pub(super) busy: bool,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Fix {
@@ -23,6 +73,8 @@ pub(super) enum Check {
     Busy(String),
     Passed(String),
     Failed(String, Fix),
+    /// left for later: neither passed nor an error
+    Later(String),
 }
 
 impl Check {
@@ -50,11 +102,11 @@ struct Job {
 }
 
 enum Msg {
-    Key(KeyCheck, String),
+    Key(u32, KeyCheck, String),
     Local(Result<(), String>),
     Speech(Result<(String, String), CheckError>),
     Vad(Result<(), String>),
-    Mic(Check),
+    Mic(Check, &'static str),
     Memory(Result<(), String>),
     Installed(Step, Result<(), FetchError>),
     Folder(PathBuf),
@@ -62,6 +114,19 @@ enum Msg {
 
 #[derive(Default)]
 pub(super) struct SetupUi {
+    backend: Arc<Backend>,
+    /// the settings changed: the app has to take them over
+    pub(super) saved: bool,
+    pub(super) error: Option<String>,
+    notice: Option<&'static str>,
+    mics: Vec<String>,
+    record: Record,
+    /// the cheap looks of the Setup page, taken again after anything changes
+    present: Option<[Option<bool>; 6]>,
+    key_edit: bool,
+    key_gen: u32,
+    model_pick: Option<&'static str>,
+    folder_pick: Option<PathBuf>,
     step: Step,
     entered: bool,
     /// shown again by someone who had already finished: it blocks nothing and can be closed
@@ -88,6 +153,13 @@ pub(super) struct SetupUi {
 #[derive(Default)]
 pub(super) struct Info {
     marks: Marks,
+    reopened: bool,
+    key_source: Option<KeySource>,
+    current_model: String,
+    english: bool,
+    /// "Working. Checked ..." for the step shown, when there is something to say
+    line: Option<Check>,
+    rows: Vec<Row>,
     key_saved: bool,
     local_model: String,
     tools: String,
@@ -97,7 +169,19 @@ pub(super) struct Info {
     talk_key: String,
 }
 
+pub(super) struct Row {
+    name: &'static str,
+    state: State,
+    checked: Option<String>,
+}
+
 enum Act {
+    Open2(usize),
+    CheckRow(usize),
+    CheckAll,
+    ChangeKey,
+    CancelKey,
+    PickModel(&'static str),
     Go(Step),
     Later,
     Close,
@@ -149,6 +233,7 @@ fn status(ui: &mut egui::Ui, c: &Check) {
         Check::Busy(t) => (view::Icon::Dots, MUTED(), t),
         Check::Passed(t) => (view::Icon::Check, SUCCESS(), t),
         Check::Failed(t, _) => (view::Icon::Warn, ERROR(), t),
+        Check::Later(t) => (view::Icon::Dots, MUTED(), t),
     };
     ui.horizontal_top(|ui| {
         let (r, _) = ui.allocate_exact_size(Vec2::new(18.0, 18.0), egui::Sense::hover());
@@ -166,7 +251,7 @@ fn steps_line(ui: &mut egui::Ui, step: Step, info: &Info, acts: &mut Vec<Act>) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
         for s in Step::ALL {
-            let open = info.marks.can_open(s);
+            let open = info.reopened || info.marks.can_open(s);
             let done = open && info.marks.passed[s.index()];
             let font = egui::FontId::proportional(13.5);
             let col = if s == step { TEXT() } else { MUTED() };
@@ -205,7 +290,7 @@ fn download_list(ui: &mut egui::Ui, list: &[&Component], go: &str, info: &Info, 
         if view::button(ui, go, view::Btn::Primary, None, !busy, Some(96.0)).clicked() {
             acts.push(Act::Install);
         }
-        if small_button(ui, "Change folder", !busy) {
+        if !info.reopened && small_button(ui, "Change folder", !busy) {
             acts.push(Act::ChangeFolder);
         }
     });
@@ -231,6 +316,9 @@ fn install_part(ui: &mut egui::Ui, s: &SetupUi, step: Step, missing: &[&Componen
         return;
     }
     status(ui, check);
+    if missing.is_empty() && *check == Check::Idle && small_button(ui, "Check again", true) {
+        acts.push(Act::Recheck);
+    }
     if !missing.is_empty() {
         let go = if matches!(check, Check::Failed(..)) { "Try again" } else { "Install" };
         download_list(ui, missing, go, info, s.job.is_some(), acts);
@@ -250,19 +338,43 @@ fn install_part(ui: &mut egui::Ui, s: &SetupUi, step: Step, missing: &[&Componen
 
 fn key_step(ui: &mut egui::Ui, s: &mut SetupUi, info: &Info, acts: &mut Vec<Act>) {
     text(ui, "Brian uses Google's Gemini to see your screen and decide what to do. You need your own key. It is free.");
+    if info.reopened {
+        match info.key_source {
+            Some(KeySource::Saved) => text(ui, "A key is saved."),
+            Some(KeySource::Environment) => text(ui, "This key comes from Windows settings (GEMINI_API_KEY). A key saved here is used instead."),
+            Some(KeySource::File) => text(ui, "This key comes from another file on this computer. A key saved here is used instead."),
+            None => text(ui, "No key is saved."),
+        }
+        if !s.key_edit {
+            ui.horizontal_wrapped(|ui| {
+                if view::button(ui, "Change key", view::Btn::Primary, None, true, None).clicked() {
+                    acts.push(Act::ChangeKey);
+                }
+                if small_button(ui, "Check again", !s.key_check.busy() && info.key_saved) {
+                    acts.push(Act::CheckKey);
+                }
+            });
+            status(ui, &s.key_check);
+            return;
+        }
+        muted(ui, "The key in use stays until the new one passes the check.");
+    }
     if small_button(ui, "Get a free key", true) {
         acts.push(Act::Open(setup::KEY_URL));
     }
-    let hint = if info.key_saved { "A key is already saved" } else { "Paste your key here" };
+    let hint = if info.key_saved && !info.reopened { "A key is already saved" } else { "Paste your key here" };
     let w = ui.available_width().min(380.0);
     let edit = ui.add(egui::TextEdit::singleline(&mut s.key).password(!s.show_key).hint_text(hint).desired_width(w).margin(Vec2::new(view::S3, 8.0)));
     let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-    let can = !s.key_check.busy() && (info.key_saved || !s.key.trim().is_empty());
+    let can = !s.key_check.busy() && (!s.key.trim().is_empty() || (info.key_saved && !info.reopened));
     ui.horizontal(|ui| {
         if view::button(ui, "Check key", view::Btn::Primary, None, can, None).clicked() || (enter && can) {
             acts.push(Act::CheckKey);
         }
         ui.checkbox(&mut s.show_key, "Show");
+        if info.reopened && small_button(ui, "Cancel", true) {
+            acts.push(Act::CancelKey);
+        }
     });
     status(ui, &s.key_check);
     ui.add_space(view::S2);
@@ -277,6 +389,25 @@ fn key_step(ui: &mut egui::Ui, s: &mut SetupUi, info: &Info, acts: &mut Vec<Act>
         if small_button(ui, "Check local model", !s.key_check.busy()) {
             acts.push(Act::CheckLocal);
         }
+    }
+}
+
+fn speech_choice(ui: &mut egui::Ui, s: &SetupUi, info: &Info, acts: &mut Vec<Act>) {
+    let chosen = s.model_pick.map(|id| setup::component(id).file_name().to_string()).unwrap_or_else(|| info.current_model.clone());
+    for (id, name) in [("model-turbo", "Accurate (large turbo)"), ("model-small", "Small and fast (small English)")] {
+        let c = setup::component(id);
+        if ui.radio(chosen.ends_with(c.file_name()), format!("{name}, {} MB", mb(c.size))).clicked() {
+            acts.push(Act::PickModel(id));
+        }
+    }
+    if !info.english {
+        muted(ui, "Small and fast understands English only.");
+    }
+    muted(ui, "The speech program that works now stays in use until the new one passes.");
+    let folder = s.folder_pick.as_ref().map_or_else(|| info.tools.clone(), |p| p.to_string_lossy().into_owned());
+    muted(ui, &format!("Downloads go into {folder}"));
+    if small_button(ui, "Change folder", s.job.is_none()) {
+        acts.push(Act::ChangeFolder);
     }
 }
 
@@ -353,7 +484,7 @@ fn extras_step(ui: &mut egui::Ui, s: &SetupUi, info: &Info, acts: &mut Vec<Act>)
 fn ready_step(ui: &mut egui::Ui, info: &Info) {
     for (step, what) in [(Step::Key, "Gemini key: Brian can see and act"), (Step::Speech, "Speech: what you say is turned into text here"), (Step::Mic, "Microphone: you can talk to Brian"), (Step::Vad, "Hands-free: you can start with \"Brian\"")] {
         let ok = info.marks.passed[step.index()];
-        status(ui, &if ok { Check::Passed(what.to_string()) } else { Check::Failed(format!("{}: Not set up", step.name()), Fix::None) });
+        status(ui, &if ok { Check::Passed(what.to_string()) } else { Check::Later(format!("{}: Not set up", step.name())) });
     }
     ui.add_space(view::S3);
     text(ui, "Two things to try:");
@@ -391,10 +522,14 @@ fn draw(ui: &mut egui::Ui, s: &mut SetupUi, info: &Info) -> Vec<Act> {
             }
         });
     }
+    if let Some(n) = s.notice {
+        status(ui, &Check::Failed(n.to_string(), Fix::None));
+    }
     steps_line(ui, s.step, info, &mut acts);
     ui.separator();
     let step = s.step;
-    let footer = 48.0;
+    // a step opened again from the Setup page has its Close button and no first-run buttons
+    let footer = if s.reopened { 0.0 } else { 48.0 };
     let h = (ui.available_height() - footer).max(100.0);
     ui.scope(|ui| {
         // a bar that stays in sight when there is more below
@@ -403,10 +538,16 @@ fn draw(ui: &mut egui::Ui, s: &mut SetupUi, info: &Info) -> Vec<Act> {
         ui.set_width(ui.available_width().min(560.0));
         ui.spacing_mut().item_spacing.y = view::S2;
         ui.label(RichText::new(heading(step)).size(17.0).strong());
+        if let Some(l) = &info.line {
+            status(ui, l);
+        }
         match step {
             Step::Key => key_step(ui, s, info, &mut acts),
             Step::Speech => {
                 text(ui, "Brian turns your voice into text on this computer, with Whisper.");
+                if info.reopened {
+                    speech_choice(ui, s, info, &mut acts);
+                }
                 install_part(ui, s, step, &s.speech_missing, &s.speech, info, &mut acts);
             }
             Step::Mic => mic_step(ui, s, info, &mut acts),
@@ -419,6 +560,9 @@ fn draw(ui: &mut egui::Ui, s: &mut SetupUi, info: &Info) -> Vec<Act> {
         }
     });
     });
+    if s.reopened {
+        return acts;
+    }
     ui.add_space(view::S2);
     ui.horizontal(|ui| {
         let i = step.index();
@@ -437,6 +581,59 @@ fn draw(ui: &mut egui::Ui, s: &mut SetupUi, info: &Info) -> Vec<Act> {
                 acts.push(Act::Later);
             }
         }
+    });
+    acts
+}
+
+/// The Setup page once the setup is finished: one row per step, words and a mark.
+fn draw_overview(ui: &mut egui::Ui, s: &SetupUi, info: &Info) -> Vec<Act> {
+    let mut acts = Vec::new();
+    ui.label(RichText::new("Setup").size(22.0).strong());
+    if let Some(n) = s.notice {
+        status(ui, &Check::Failed(n.to_string(), Fix::None));
+    }
+    egui::ScrollArea::vertical().id_salt("setup-overview").auto_shrink([false, false]).show(ui, |ui| {
+        ui.set_width(ui.available_width().min(620.0));
+        ui.spacing_mut().item_spacing.y = view::S2;
+        for (i, row) in info.rows.iter().enumerate() {
+            ui.separator();
+            ui.label(RichText::new(row.name).strong());
+            let words = row.state.words();
+            status(ui, &match row.state {
+                State::Working => Check::Passed(words),
+                State::Attention(_) => Check::Failed(words, Fix::None),
+                State::NotSetUp | State::NotChecked => Check::Later(words),
+            });
+            if let Some(t) = &row.checked {
+                muted(ui, &format!("Checked {t}"));
+            }
+            ui.horizontal_wrapped(|ui| {
+                let change = ["Change key", "Change speech", "Change microphone"].get(i);
+                if row.state == State::NotSetUp {
+                    if small_button(ui, &format!("Set up {}", row.name.to_lowercase()), true) {
+                        acts.push(Act::Open2(i));
+                    }
+                } else {
+                    if i == 2 {
+                        if small_button(ui, "Test microphone", true) {
+                            acts.push(Act::Open2(i));
+                        }
+                    } else if small_button(ui, "Check again", true) {
+                        acts.push(Act::CheckRow(i));
+                    }
+                    if let Some(c) = change {
+                        if small_button(ui, c, true) {
+                            acts.push(Act::Open2(i));
+                        }
+                    }
+                }
+            });
+        }
+        ui.separator();
+        if view::button(ui, "Check all", view::Btn::Primary, None, true, None).clicked() {
+            acts.push(Act::CheckAll);
+        }
+        muted(ui, "Checking the key uses one request. The microphone is tested only when you press Test.");
     });
     acts
 }
@@ -490,49 +687,37 @@ fn silent_check() -> Check {
     Check::Failed("I heard only silence. Check that the right microphone is picked and not muted, then speak right after pressing Test.".into(), Fix::None)
 }
 
-impl BrianApp {
-    fn save_settings(&mut self, f: impl FnOnce(&mut Settings)) {
-        let mut s = self.settings.read().unwrap().clone();
+impl SetupUi {
+    fn save_settings(&mut self, env: &Env, f: impl FnOnce(&mut Settings)) {
+        let mut s = env.settings.read().unwrap().clone();
         f(&mut s);
-        if let Err(e) = s.save() {
-            let m = format!("Brian could not save its settings ({e}). Move Brian to a folder you can write to, not Program Files.");
-            self.show_text(BoxKind::Error, &m);
+        let done = match &self.backend.dir {
+            Some(d) => toml::to_string_pretty(&s).map_err(anyhow::Error::from).and_then(|t| Ok(std::fs::write(d.join("settings.toml"), t)?)),
+            None => s.save(),
+        };
+        if let Err(e) = done {
+            self.error = Some(format!("Brian could not save its settings ({e}). Move Brian to a folder you can write to, not Program Files."));
         }
-        self.agent.apply_settings(&s);
-        // the Settings page edits a copy: keep it in step
-        self.edit = s.clone();
-        *self.settings.write().unwrap() = s;
+        *env.settings.write().unwrap() = s;
+        self.saved = true;
+        self.present = None;
     }
 
-    /// The setup is on the Home page now.
-    pub(super) fn setup_showing(&self) -> bool {
-        match &self.tour {
-            Some(t) => t.onboarding(),
-            None => self.setup.reopened || !self.settings.read().unwrap().onboarded,
-        }
+    fn note(&mut self, id: &str, result: &str) {
+        let d = self.backend.record_dir();
+        self.record.set(&d, id, result);
+        self.present = None;
     }
 
-    /// Before anything that takes a command: true when the setup is not finished, after saying so and opening it.
-    pub(super) fn gated(&mut self) -> bool {
-        if setup::ready(&self.settings.read().unwrap()) {
-            return false;
-        }
-        self.log_now(Kind::Info, setup::FINISH_FIRST.to_string());
-        self.show_text(BoxKind::Say, setup::FINISH_FIRST);
-        self.go_page(crate::pages::Page::Home);
-        self.window_hidden = false;
-        self.reveal = true;
-        true
+    /// Changes wait while a job runs.
+    fn refused(&mut self, env: &Env) -> bool {
+        self.notice = env.busy.then_some(BUSY);
+        env.busy
     }
 
-    pub(super) fn reopen_setup(&mut self) {
-        self.setup = SetupUi { reopened: true, ..Default::default() };
-        self.go_page(crate::pages::Page::Home);
-    }
-
-    fn setup_send(&self, work: impl FnOnce() -> Msg + Send + 'static) {
-        let inbox = self.setup.inbox.clone();
-        let ctx = self.ctx.clone();
+    fn send(&self, env: &Env, work: impl FnOnce() -> Msg + Send + 'static) {
+        let inbox = self.inbox.clone();
+        let ctx = env.ctx.clone();
         std::thread::Builder::new()
             .name("brian-setup".into())
             .spawn(move || {
@@ -543,80 +728,145 @@ impl BrianApp {
             .ok();
     }
 
-    fn check_key(&mut self) {
-        let s = self.settings.read().unwrap().clone();
-        let typed = self.setup.key.trim().to_string();
-        let Some(key) = Some(typed.clone()).filter(|k| !k.is_empty()).or_else(|| s.resolve_api_key()) else { return };
-        self.setup.key_check = Check::Busy("Checking the key".into());
-        self.setup_send(move || Msg::Key(setup::check_key(&key, &s.model), typed));
+    fn check_key(&mut self, env: &Env) {
+        let s = env.settings.read().unwrap().clone();
+        let typed = self.key.trim().to_string();
+        if !typed.is_empty() && self.refused(env) {
+            return;
+        }
+        let Some(key) = Some(typed.clone()).filter(|k| !k.is_empty()).or_else(|| s.resolve_api_key()) else {
+            self.key_check = Check::Failed("No key is saved.".into(), Fix::None);
+            return;
+        };
+        self.key_check = Check::Busy("Checking the key".into());
+        self.key_gen += 1;
+        let gen = self.key_gen;
+        self.send(env, move || Msg::Key(gen, setup::check_key(&key, &s.model), typed));
     }
 
-    fn check_local(&mut self) {
-        let model = self.settings.read().unwrap().local_model.clone();
-        self.setup.key_check = Check::Busy("Asking Ollama".into());
-        self.setup_send(move || {
+    fn check_local(&mut self, env: &Env) {
+        if self.refused(env) {
+            return;
+        }
+        let model = env.settings.read().unwrap().local_model.clone();
+        self.key_check = Check::Busy("Asking Ollama".into());
+        self.send(env, move || {
             let ok = crate::blocking::block_on(crate::local::model_installed(&model));
             Msg::Local(if ok { Ok(()) } else { Err(format!("Ollama does not answer on this computer, or does not have the model {model}.")) })
         });
     }
 
-    fn check_speech(&mut self) {
-        let s = self.settings.read().unwrap().clone();
-        let plan = setup::speech_plan(&s, &setup::tools_dir(&s), crate::stt::nvidia_listed(true));
-        self.setup.speech_missing = plan.missing.clone();
+    /// The speech plan with what the user picked on a reopened step (kept apart from what works now).
+    fn plan(&self, env: &Env) -> (Settings, setup::SpeechPlan) {
+        let mut s = env.settings.read().unwrap().clone();
+        let mut tools = setup::tools_dir(&s);
+        if let Some(f) = &self.folder_pick {
+            tools = f.clone();
+            s.whisper_dir = tools.join("whisper").to_string_lossy().into_owned();
+        }
+        let mut plan = setup::speech_plan_with(&s, &tools, (self.backend.nvidia)(), self.model_pick);
+        plan.missing = plan.missing.into_iter().map(self.backend.component).collect();
+        (s, plan)
+    }
+
+    fn check_speech(&mut self, env: &Env) {
+        let (s, plan) = self.plan(env);
+        self.speech_missing = plan.missing.clone();
         if !plan.missing.is_empty() {
             return;
         }
-        self.setup.speech = Check::Busy("Starting the speech program and sending it a test recording. This can take a minute.".into());
-        self.setup_send(move || {
-            let r = crate::stt::check(&plan.dir, &plan.model, &s.whisper_language);
+        self.speech = Check::Busy("Starting the speech program and sending it a test recording. This can take a minute.".into());
+        let check = self.backend.speech_check;
+        self.send(env, move || {
+            let r = check(&plan.dir, &plan.model, &s.whisper_language);
             Msg::Speech(r.map(|_| (plan.dir.to_string_lossy().into_owned(), plan.model_setting())))
         });
     }
 
-    fn check_vad(&mut self) {
-        self.setup.vad_missing = setup::vad_missing();
-        if !self.setup.vad_missing.is_empty() {
+    fn check_vad(&mut self, env: &Env) {
+        self.vad_missing = setup::vad_missing().into_iter().map(self.backend.component).collect();
+        if !self.vad_missing.is_empty() {
             return;
         }
-        self.setup.vad = Check::Busy("Loading the voice detector".into());
-        self.setup_send(|| Msg::Vad(crate::vad::check().map_err(|e| e.to_string())));
+        self.vad = Check::Busy("Loading the voice detector".into());
+        let check = self.backend.vad_check;
+        self.send(env, move || Msg::Vad(check()));
     }
 
     fn check_search(&mut self) {
-        self.setup.search = if crate::everything::available() { Check::Passed("File search is installed.".into()) } else { Check::Failed("everything.exe and es.exe are not both in that folder.".into(), Fix::None) };
+        let ok = crate::everything::available();
+        self.search = if ok { Check::Passed("File search is installed.".into()) } else { Check::Failed("everything.exe and es.exe are not both in that folder.".into(), Fix::None) };
+        self.note("search", if ok { record::OK } else { "missing" });
     }
 
-    fn check_memory(&mut self) {
-        let s = self.settings.read().unwrap().clone();
-        self.setup.memory = Check::Busy("Asking Ollama".into());
-        self.setup_send(move || Msg::Memory(setup::check_memory_model(&s)));
+    fn check_memory(&mut self, env: &Env) {
+        let s = env.settings.read().unwrap().clone();
+        self.memory = Check::Busy("Asking Ollama".into());
+        self.send(env, move || Msg::Memory(setup::check_memory_model(&s)));
     }
 
-    /// First time the screen is shown: run the checks, so that a half-done setup carries on where it was.
-    fn enter_setup(&mut self) {
-        self.setup.entered = true;
-        self.setup.resume = !self.setup.reopened;
-        self.mics = audio::input_devices();
-        let s = self.settings.read().unwrap().clone();
-        if s.vision_engine == "local" {
-            self.check_local();
-        } else if s.resolve_api_key().is_some() {
-            self.check_key();
+    /// First time the screen is shown: in the first run, run the checks, so that a half-done setup carries on where
+    /// it was. A step opened again only looks, and checks on a click.
+    fn enter(&mut self, env: &Env) {
+        self.entered = true;
+        self.mics = (self.backend.mics)();
+        self.record = Record::load(&self.backend.record_dir());
+        let s = env.settings.read().unwrap().clone();
+        if self.reopened {
+            self.speech_missing = self.plan(env).1.missing;
+            self.vad_missing = setup::vad_missing().into_iter().map(self.backend.component).collect();
+            return;
         }
-        self.check_speech();
-        self.check_vad();
+        self.resume = true;
+        if s.vision_engine == "local" {
+            self.check_local(env);
+        } else if s.resolve_api_key().is_some() {
+            self.check_key(env);
+        }
+        self.check_speech(env);
+        self.check_vad(env);
         if s.setup_mic_ok && !self.mics.is_empty() {
-            self.setup.mic = Check::Passed("The microphone was tested before.".into());
+            self.mic = Check::Passed("The microphone was tested before.".into());
         }
         if crate::everything::available() {
             self.check_search();
         }
     }
 
-    fn marks(&self) -> Marks {
-        let later = self.settings.read().unwrap().setup_later.clone();
-        let u = &self.setup;
+    /// Open one step of a finished setup; it blocks nothing and can be closed.
+    pub(super) fn open_step(&mut self, step: Step) {
+        self.close();
+        self.reopened = true;
+        self.step = step;
+    }
+
+    fn close(&mut self) {
+        if let Some(j) = &self.job {
+            j.cancel.store(true, Ordering::SeqCst);
+        }
+        *self = SetupUi { backend: self.backend.clone(), saved: self.saved, error: self.error.take(), ..Default::default() };
+    }
+
+    /// The Setup entry of the sidebar was pressed: show the list, looking again.
+    pub(super) fn open_page(&mut self) {
+        if self.reopened {
+            self.close();
+        } else {
+            self.present = None;
+        }
+    }
+
+    pub(super) fn is_open(&self) -> bool {
+        self.reopened
+    }
+
+    fn marks(&self, env: &Env) -> Marks {
+        self.marks_with(&env.settings.read().unwrap())
+    }
+
+    fn marks_with(&self, settings: &Settings) -> Marks {
+        let later = &settings.setup_later;
+        let u = self;
         let mut m = Marks::default();
         for (step, c) in [(Step::Key, &u.key_check), (Step::Speech, &u.speech), (Step::Mic, &u.mic), (Step::Vad, &u.vad)] {
             m.passed[step.index()] = c.passed();
@@ -625,22 +875,41 @@ impl BrianApp {
         m
     }
 
-    fn passed_step(&mut self, step: Step) {
+    fn passed_step(&mut self, env: &Env, step: Step) {
         let Some(id) = step.id() else { return };
-        if self.settings.read().unwrap().setup_later.iter().any(|l| l == id) {
-            self.save_settings(|s| s.setup_later.retain(|l| l != id));
+        if env.settings.read().unwrap().setup_later.iter().any(|l| l == id) {
+            self.save_settings(env, |s| s.setup_later.retain(|l| l != id));
         }
     }
 
-    fn setup_inbox(&mut self) {
-        let msgs: Vec<Msg> = std::mem::take(&mut *self.setup.inbox.lock().unwrap());
+    /// Results from the checks and downloads; the app calls this every tick, whatever page is shown.
+    pub(super) fn pump(&mut self, env: &Env) {
+        let msgs: Vec<Msg> = std::mem::take(&mut *self.inbox.lock().unwrap());
         for m in msgs {
             match m {
-                Msg::Key(k, typed) => {
-                    self.setup.key_check = if k.passed() { Check::Passed(k.message()) } else { Check::Failed(k.message(), Fix::None) };
-                    if k.passed() {
+                Msg::Key(gen, k, typed) => {
+                    if gen != self.key_gen {
+                        continue; // cancelled
+                    }
+                    self.key_check = if k.passed() { Check::Passed(k.message()) } else { Check::Failed(k.message(), Fix::None) };
+                    // a new key that fails says nothing about the one in use
+                    if typed.is_empty() || k.passed() {
+                        self.note("key", match k {
+                            KeyCheck::Works => record::OK,
+                            KeyCheck::LimitReached => "limit",
+                            KeyCheck::WrongKey => "wrong-key",
+                            KeyCheck::NoInternet => "no-internet",
+                            KeyCheck::NotAllowed => "not-allowed",
+                            KeyCheck::ModelUnavailable => "model",
+                            KeyCheck::Timeout => "timeout",
+                            KeyCheck::ServerBusy => "busy",
+                            KeyCheck::Other(_) => "error",
+                        });
+                    }
+                    let local = env.settings.read().unwrap().vision_engine == "local";
+                    if k.passed() && (!typed.is_empty() || local) {
                         // only a key that passed is kept
-                        self.save_settings(|s| {
+                        self.save_settings(env, |s| {
                             if !typed.is_empty() {
                                 s.api_key = typed.clone();
                             }
@@ -648,102 +917,132 @@ impl BrianApp {
                                 s.vision_engine = "gemini".into();
                             }
                         });
-                        self.setup.key.clear();
+                        self.key.clear();
+                        self.key_edit = false;
                     }
                 }
                 Msg::Local(Ok(())) => {
-                    self.setup.key_check = Check::Passed("The local model is ready.".into());
-                    self.save_settings(|s| s.vision_engine = "local".into());
+                    self.key_check = Check::Passed("The local model is ready.".into());
+                    self.note("key", record::OK);
+                    self.save_settings(env, |s| s.vision_engine = "local".into());
                 }
-                Msg::Local(Err(e)) => self.setup.key_check = Check::Failed(e, Fix::None),
+                Msg::Local(Err(e)) => self.key_check = Check::Failed(e, Fix::None),
                 Msg::Speech(Ok((dir, model))) => {
-                    self.setup.speech = Check::Passed("Speech recognition works.".into());
-                    self.save_settings(|s| {
-                        s.whisper_dir = dir;
-                        s.whisper_model = model;
-                        s.stt = "whisper".into();
-                    });
-                    self.passed_step(Step::Speech);
-                    crate::stt::restart(&self.settings.read().unwrap().clone());
+                    self.speech = Check::Passed("Speech recognition works.".into());
+                    self.note("speech", record::OK);
+                    self.model_pick = None;
+                    self.folder_pick = None;
+                    let (first, changed) = {
+                        let s = env.settings.read().unwrap();
+                        (!s.onboarded, s.whisper_dir != dir || s.whisper_model != model)
+                    };
+                    // a mere "Check again" of what is in use changes nothing
+                    if first || changed {
+                        self.save_settings(env, |s| {
+                            s.whisper_dir = dir;
+                            s.whisper_model = model;
+                            s.stt = "whisper".into();
+                        });
+                        (self.backend.after_speech)(&env.settings.read().unwrap().clone());
+                    }
+                    self.passed_step(env, Step::Speech);
                 }
-                Msg::Speech(Err(e)) => self.setup.speech = Check::Failed(e.to_string(), if e == CheckError::NeedsRuntime { Fix::Runtime } else { Fix::None }),
+                Msg::Speech(Err(e)) => {
+                    self.note("speech", match e {
+                        CheckError::Missing => "missing",
+                        CheckError::NeedsRuntime => "runtime",
+                        CheckError::Stopped => "stopped",
+                        CheckError::NoAnswer => "no-answer",
+                    });
+                    self.speech = Check::Failed(e.to_string(), if e == CheckError::NeedsRuntime { Fix::Runtime } else { Fix::None });
+                }
                 Msg::Vad(Ok(())) => {
-                    self.setup.vad = Check::Passed("Hands-free listening works.".into());
-                    self.passed_step(Step::Vad);
+                    self.vad = Check::Passed("Hands-free listening works.".into());
+                    self.note("hands-free", record::OK);
+                    self.passed_step(env, Step::Vad);
                 }
                 Msg::Vad(Err(e)) => {
+                    self.note("hands-free", "load-failed");
                     crate::runlog::line(&format!("setup: voice detector did not load: {}", crate::runlog::sanitize(&e)));
-                    self.setup.vad = Check::Failed("The voice detector did not load. Usually Windows is missing the Microsoft Visual C++ runtime.".into(), Fix::Runtime);
+                    self.vad = Check::Failed("The voice detector did not load. Usually Windows is missing the Microsoft Visual C++ runtime.".into(), Fix::Runtime);
                 }
-                Msg::Mic(c) => {
+                Msg::Mic(c, result) => {
                     let ok = c.passed();
-                    self.setup.mic = c;
+                    self.mic = c;
+                    self.note("microphone", result);
                     if ok {
-                        self.save_settings(|s| s.setup_mic_ok = true);
-                        self.passed_step(Step::Mic);
+                        self.save_settings(env, |s| s.setup_mic_ok = true);
+                        self.passed_step(env, Step::Mic);
                     }
                 }
                 Msg::Memory(r) => {
-                    self.setup.memory = match r {
+                    self.note("memory", if r.is_ok() { record::OK } else { "not-answering" });
+                    self.memory = match r {
                         Ok(()) => Check::Passed("Better memory is ready.".into()),
                         Err(e) => Check::Failed(e, Fix::None),
                     }
                 }
                 Msg::Installed(step, r) => {
-                    self.setup.job = None;
+                    self.job = None;
                     match r {
-                        Ok(()) if step == Step::Speech => self.check_speech(),
-                        Ok(()) => self.check_vad(),
+                        Ok(()) if step == Step::Speech => self.check_speech(env),
+                        Ok(()) => self.check_vad(env),
                         Err(e) => {
                             let c = Check::Failed(e.to_string(), Fix::None);
-                            let s = self.settings.read().unwrap().clone();
                             if step == Step::Speech {
-                                self.setup.speech_missing = setup::speech_plan(&s, &setup::tools_dir(&s), crate::stt::nvidia_listed(true)).missing;
-                                self.setup.speech = c;
+                                self.speech_missing = self.plan(env).1.missing;
+                                self.speech = c;
                             } else {
-                                self.setup.vad_missing = setup::vad_missing();
-                                self.setup.vad = c;
+                                self.vad_missing = setup::vad_missing().into_iter().map(self.backend.component).collect();
+                                self.vad = c;
                             }
                         }
                     }
                 }
                 Msg::Folder(p) => {
-                    self.save_settings(|s| s.tools_dir = p.to_string_lossy().into_owned());
-                    self.setup.speech = Check::Idle;
-                    self.setup.vad = Check::Idle;
-                    self.check_speech();
-                    self.check_vad();
+                    if self.reopened {
+                        // used for this step only; nothing is saved until the check passes there
+                        self.folder_pick = Some(p);
+                    } else {
+                        self.save_settings(env, |s| s.tools_dir = p.to_string_lossy().into_owned());
+                    }
+                    self.speech = Check::Idle;
+                    self.vad = Check::Idle;
+                    self.check_speech(env);
+                    if !self.reopened {
+                        self.check_vad(env);
+                    }
                 }
             }
         }
     }
 
-    fn install(&mut self) {
-        if self.setup.job.is_some() {
+    fn install(&mut self, env: &Env) {
+        if self.job.is_some() || self.refused(env) {
             return;
         }
-        let step = self.setup.step;
+        let step = self.step;
         let list = match step {
-            Step::Speech => self.setup.speech_missing.clone(),
-            Step::Vad => self.setup.vad_missing.clone(),
+            Step::Speech => self.speech_missing.clone(),
+            Step::Vad => self.vad_missing.clone(),
             _ => return,
         };
         if list.is_empty() {
             return;
         }
-        let tools = setup::tools_dir(&self.settings.read().unwrap());
+        let tools = self.folder_pick.clone().filter(|_| step == Step::Speech).unwrap_or_else(|| setup::tools_dir(&env.settings.read().unwrap()));
         let cancel = Arc::new(AtomicBool::new(false));
         let total: u64 = list.iter().map(|c| c.size).sum();
         let state = Arc::new(Mutex::new(Download { name: list[0].name.to_string(), total, ..Default::default() }));
-        self.setup.job = Some(Job { step, cancel: cancel.clone(), state: state.clone() });
+        self.job = Some(Job { step, cancel: cancel.clone(), state: state.clone() });
         if step == Step::Speech {
-            self.setup.speech = Check::Idle;
+            self.speech = Check::Idle;
         } else {
-            self.setup.vad = Check::Idle;
+            self.vad = Check::Idle;
         }
-        let ctx = self.ctx.clone();
-        let test = test_instance();
-        self.setup_send(move || {
+        let ctx = env.ctx.clone();
+        let local_http = self.backend.local_http;
+        self.send(env, move || {
             let mut before = 0;
             let started = Instant::now();
             // bytes that were already on disk do not count towards the speed
@@ -758,7 +1057,7 @@ impl BrianApp {
                 r = fetch::install(
                     c,
                     &tools,
-                    test,
+                    local_http,
                     &cancel,
                     &mut |n| {
                         let done = before + n;
@@ -784,179 +1083,385 @@ impl BrianApp {
         });
     }
 
-    fn test_mic(&mut self) {
-        if !self.setup.speech.passed() {
-            self.setup.mic = Check::Failed("The test needs speech recognition. Finish the Speech step first, or do this later.".into(), Fix::None);
+    /// The setup's microphone test is recording.
+    pub(super) fn mic_recording(&self) -> bool {
+        self.recording.is_some()
+    }
+
+    fn test_mic(&mut self, env: &Env) {
+        crate::tts::stop_all(); // the test must hear the user, not Brian
+        let speech_works = self.speech.passed() || (self.reopened && self.speech_missing.is_empty());
+        if !speech_works {
+            self.mic = Check::Failed("The test needs speech recognition. Finish the Speech step first, or do this later.".into(), Fix::None);
             return;
         }
-        // a test instance never opens the real microphone: `mic.wav` next to the program stands in
-        let rec = if test_instance() {
+        // a test never opens the real microphone: a wav file stands in
+        let rec = if self.backend.record_file.is_some() {
             None
         } else {
-            match Recorder::start(&self.settings.read().unwrap().mic_device) {
+            match Recorder::start(&env.settings.read().unwrap().mic_device) {
                 Ok(r) => Some(r),
                 Err(_) => {
-                    self.setup.mic = if mic_blocked() { blocked_check() } else { Check::Failed("The microphone could not be opened. Pick another one and try again.".into(), Fix::None) };
+                    let blocked = mic_blocked();
+                    self.mic = if blocked { blocked_check() } else { Check::Failed("The microphone could not be opened. Pick another one and try again.".into(), Fix::None) };
+                    self.note("microphone", if blocked { "blocked" } else { "no-microphone" });
                     return;
                 }
             }
         };
-        self.setup.recording = Some((rec, Instant::now()));
-        self.setup.mic = Check::Busy("Listening. Say a few words, then press Stop.".into());
+        self.recording = Some((rec, Instant::now()));
+        self.mic = Check::Busy("Listening. Say a few words, then press Stop.".into());
     }
 
     /// The recording goes to the Whisper on this computer only; neither it nor the words are saved or logged.
-    fn stop_mic(&mut self) {
-        let Some((rec, _)) = self.setup.recording.take() else { return };
-        let s = self.settings.read().unwrap().clone();
-        self.setup.mic = Check::Busy("Working out what you said".into());
-        self.setup_send(move || {
+    fn stop_mic(&mut self, env: &Env) {
+        let Some((rec, _)) = self.recording.take() else { return };
+        let s = env.settings.read().unwrap().clone();
+        self.mic = Check::Busy("Working out what you said".into());
+        let (file, transcribe) = (self.backend.record_file.clone(), self.backend.transcribe);
+        self.send(env, move || {
             let wav = match rec {
                 Some(r) => {
                     let (wav, stats) = r.stop_quiet();
                     wav.ok().filter(|_| stats.peak_db > -55.0)
                 }
-                None => std::env::current_exe().ok().and_then(|p| std::fs::read(p.parent()?.join("mic.wav")).ok()),
+                None => file.and_then(|p| std::fs::read(p).ok()),
             };
-            Msg::Mic(match wav {
-                None if mic_blocked() => blocked_check(),
-                None => silent_check(),
-                Some(w) => match crate::blocking::block_on(crate::stt::transcribe(&w, &s)) {
-                    Ok(t) if !t.trim().is_empty() => Check::Passed(format!("I heard: \"{}\"", t.trim())),
-                    Ok(_) => silent_check(),
-                    Err(_) => Check::Failed("Speech recognition did not answer. Try again in a moment.".into(), Fix::None),
+            let silent = || Msg::Mic(silent_check(), "silence");
+            match wav {
+                None if mic_blocked() => Msg::Mic(blocked_check(), "blocked"),
+                None => silent(),
+                Some(w) => match transcribe(&w, &s) {
+                    Ok(t) if !t.trim().is_empty() => Msg::Mic(Check::Passed(format!("I heard: \"{}\"", t.trim())), record::OK),
+                    Ok(_) => silent(),
+                    Err(()) => Msg::Mic(Check::Failed("Speech recognition did not answer. Try again in a moment.".into(), Fix::None), "no-answer"),
                 },
-            })
+            }
         });
     }
 
-    fn info(&self) -> Info {
-        let s = self.settings.read().unwrap();
+    /// The cheap looks only: files and a saved key. Nothing is started and nothing is sent.
+    fn look(&self, env: &Env) -> [Option<bool>; 6] {
+        let s = env.settings.read().unwrap().clone();
+        let key = s.vision_engine == "local" || s.resolve_api_key().is_some();
+        let speech = setup::speech_plan(&s, &setup::tools_dir(&s), (self.backend.nvidia)()).missing.is_empty();
+        [Some(key), Some(speech), Some(!self.mics.is_empty()), Some(setup::vad_missing().is_empty()), Some(crate::everything::available()), None]
+    }
+
+    fn rows(&mut self, env: &Env) -> Vec<Row> {
+        let present = match self.present {
+            Some(p) => p,
+            None => {
+                let p = self.look(env);
+                self.present = Some(p);
+                p
+            }
+        };
+        let s = env.settings.read().unwrap();
+        record::ROWS
+            .iter()
+            .zip(present)
+            .map(|((id, name), here)| {
+                let e = self.record.get(id);
+                let later = s.setup_later.iter().any(|l| l == id);
+                Row { name, state: record::state(e, here, later, s.onboarded), checked: e.map(|e| e.at.clone()) }
+            })
+            .collect()
+    }
+
+    /// The result line of a finished step that is opened again.
+    fn line(&self, env: &Env) -> Option<Check> {
+        let id = self.step.id().or((self.step == Step::Key).then_some("key"))?;
+        let later = env.settings.read().unwrap().setup_later.iter().any(|l| l == id);
+        match self.record.get(id) {
+            Some(e) if e.result == record::OK || e.result == "limit" => Some(Check::Later(format!("Worked when checked {}", e.at))),
+            Some(e) => Some(Check::Later(format!("Needed attention when checked {}: {}", e.at, record::reason(&e.result)))),
+            None if later => Some(Check::Later("Not set up".into())),
+            None => None,
+        }
+    }
+
+    fn info(&self, env: &Env) -> Info {
+        let line = self.line(env);
+        let s = env.settings.read().unwrap();
         let tools = setup::tools_dir(&s);
         Info {
-            marks: self.marks(),
+            marks: self.marks_with(&s),
+            reopened: self.reopened,
+            key_source: s.key_source(),
+            current_model: s.whisper_model.clone(),
+            english: matches!(s.whisper_language.trim(), "" | "en"),
+            line,
+            rows: Vec::new(),
             key_saved: s.resolve_api_key().is_some(),
             local_model: s.local_model.clone(),
             everything: crate::everything::dir().to_string_lossy().into_owned(),
             tools: tools.to_string_lossy().into_owned(),
             mics: self.mics.clone(),
             mic: s.mic_device.clone(),
-            talk_key: self.talk_key(),
+            talk_key: crate::hotkey::display_hotkey(&s.push_to_talk),
         }
     }
 
-    pub(super) fn onboarding_screen(&mut self, ui: &mut egui::Ui) {
-        if let Some(t) = &self.tour {
-            // the tour shows made-up states and runs no check
-            let (mut u, info) = sample(t.stop_name());
-            draw(ui, &mut u, &info);
-            return;
+    /// The Setup page of a finished setup.
+    pub(super) fn overview(&mut self, ui: &mut egui::Ui, env: &Env) {
+        if !self.entered {
+            // only cheap looks here: the key check and the microphone test run on a click
+            self.entered = true;
+            self.mics = (self.backend.mics)();
+            self.record = Record::load(&self.backend.record_dir());
+            self.present = None;
         }
-        if !self.setup.entered {
-            self.enter_setup();
+        self.pump(env);
+        let info = Info { rows: self.rows(env), ..Default::default() };
+        for a in draw_overview(ui, self, &info) {
+            match a {
+                Act::Open2(i) => self.open_step(row_step(i)),
+                Act::CheckRow(i) => self.check_row(env, i),
+                Act::CheckAll => {
+                    for i in [0, 1, 3, 4, 5] {
+                        self.check_row(env, i);
+                    }
+                }
+                _ => {}
+            }
         }
-        self.setup_inbox();
-        if let Some((_, at)) = &self.setup.recording {
+    }
+
+    fn check_row(&mut self, env: &Env, i: usize) {
+        match i {
+            0 if env.settings.read().unwrap().vision_engine == "local" => self.check_local(env),
+            0 => {
+                self.key.clear();
+                self.check_key(env);
+            }
+            1 => {
+                self.check_speech(env);
+                if !self.speech_missing.is_empty() {
+                    self.note("speech", "missing");
+                }
+            }
+            3 => {
+                self.check_vad(env);
+                if !self.vad_missing.is_empty() {
+                    self.note("hands-free", "missing");
+                }
+            }
+            4 => self.check_search(),
+            5 => self.check_memory(env),
+            _ => {}
+        }
+    }
+
+    pub(super) fn show(&mut self, ui: &mut egui::Ui, env: &Env) {
+        if !self.entered {
+            self.enter(env);
+        }
+        self.pump(env);
+        if let Some((_, at)) = &self.recording {
             ui.ctx().request_repaint_after(Duration::from_millis(200));
             if at.elapsed() > Duration::from_secs(MIC_SECS) {
-                self.stop_mic();
+                self.stop_mic(env);
             }
         }
-        if self.setup.resume {
-            let marks = self.marks();
-            let u = &self.setup;
-            let busy = match u.step {
-                Step::Key => u.key_check.busy(),
-                Step::Speech => u.speech.busy(),
-                Step::Vad => u.vad.busy(),
+        if self.resume {
+            let marks = self.marks(env);
+            let busy = match self.step {
+                Step::Key => self.key_check.busy(),
+                Step::Speech => self.speech.busy(),
+                Step::Vad => self.vad.busy(),
                 _ => false,
             };
-            if marks.done(u.step) && u.step.index() < Step::Extras.index() {
-                self.setup.step = Step::ALL[self.setup.step.index() + 1];
+            if marks.done(self.step) && self.step.index() < Step::Extras.index() {
+                self.step = Step::ALL[self.step.index() + 1];
                 ui.ctx().request_repaint();
             } else if !busy {
-                self.setup.resume = false;
+                self.resume = false;
             }
         }
-        let info = self.info();
-        let mut u = std::mem::take(&mut self.setup);
-        let acts = draw(ui, &mut u, &info);
-        self.setup = u;
+        let info = self.info(env);
+        let acts = draw(ui, self, &info);
         for a in acts {
-            self.setup.resume = false;
+            self.resume = false;
             match a {
                 Act::Go(step) => {
-                    if self.marks().can_open(step) {
-                        if let Some((rec, _)) = self.setup.recording.take() {
+                    if self.reopened || self.marks(env).can_open(step) {
+                        if let Some((rec, _)) = self.recording.take() {
                             if let Some(r) = rec {
                                 let _ = r.stop_quiet();
                             }
-                            self.setup.mic = Check::Idle;
+                            self.mic = Check::Idle;
                         }
-                        self.setup.step = step;
+                        self.notice = None;
+                        self.step = step;
                     }
                 }
                 Act::Later => {
-                    if let Some(id) = self.setup.step.id() {
-                        self.save_settings(|s| {
+                    if let Some(id) = self.step.id() {
+                        self.save_settings(env, |s| {
                             if !s.setup_later.iter().any(|l| l == id) {
                                 s.setup_later.push(id.to_string());
                             }
                         });
-                        self.setup.step = Step::ALL[self.setup.step.index() + 1];
+                        self.step = Step::ALL[self.step.index() + 1];
                     }
                 }
-                Act::Close => {
-                    if let Some(j) = &self.setup.job {
-                        j.cancel.store(true, Ordering::SeqCst);
-                    }
-                    self.setup = SetupUi::default();
-                }
+                Act::Close => self.close(),
                 Act::Finish => {
-                    if self.marks().can_finish() {
-                        self.save_settings(|s| s.onboarded = true);
-                        if self.settings.read().unwrap().onboarded {
-                            self.setup = SetupUi::default();
-                        }
+                    if self.marks(env).can_finish() {
+                        self.save_settings(env, |s| s.onboarded = true);
+                        self.close();
                     }
                 }
                 Act::Open(t) => open(t),
-                Act::CheckKey => self.check_key(),
-                Act::CheckLocal => self.check_local(),
-                Act::Install => self.install(),
+                Act::ChangeKey => {
+                    if !self.refused(env) {
+                        self.key_edit = true;
+                        self.key_check = Check::Idle;
+                    }
+                }
+                Act::CancelKey => {
+                    self.key_edit = false;
+                    self.key.clear();
+                    self.key_check = Check::Idle;
+                    self.key_gen += 1;
+                }
+                Act::PickModel(id) => {
+                    if !self.refused(env) {
+                        self.model_pick = Some(id);
+                        self.speech = Check::Idle;
+                        self.speech_missing = self.plan(env).1.missing;
+                        if self.speech_missing.is_empty() {
+                            self.check_speech(env);
+                        }
+                    }
+                }
+                Act::CheckKey => self.check_key(env),
+                Act::CheckLocal => self.check_local(env),
+                Act::Install => self.install(env),
                 Act::Cancel => {
-                    if let Some(j) = &self.setup.job {
+                    if let Some(j) = &self.job {
                         j.cancel.store(true, Ordering::SeqCst);
                     }
                 }
-                Act::Recheck => match self.setup.step {
-                    Step::Speech => self.check_speech(),
-                    Step::Vad => self.check_vad(),
-                    _ => self.mics = audio::input_devices(),
+                Act::Recheck => match self.step {
+                    Step::Speech => self.check_speech(env),
+                    Step::Vad => self.check_vad(env),
+                    _ => self.mics = (self.backend.mics)(),
                 },
                 Act::ChangeFolder => {
-                    let inbox = self.setup.inbox.clone();
-                    let ctx = self.ctx.clone();
-                    std::thread::spawn(move || {
-                        if let Some(p) = pick_folder() {
-                            inbox.lock().unwrap().push(Msg::Folder(p));
-                            ctx.request_repaint();
-                        }
-                    });
+                    if !self.refused(env) {
+                        let inbox = self.inbox.clone();
+                        let ctx = env.ctx.clone();
+                        std::thread::spawn(move || {
+                            if let Some(p) = pick_folder() {
+                                inbox.lock().unwrap().push(Msg::Folder(p));
+                                ctx.request_repaint();
+                            }
+                        });
+                    }
                 }
                 Act::PickMic(m) => {
-                    self.setup.mic = Check::Idle;
-                    self.save_settings(|s| {
-                        s.mic_device = m;
-                        s.setup_mic_ok = false;
-                    });
+                    if !self.refused(env) {
+                        self.mic = Check::Idle;
+                        self.save_settings(env, |s| {
+                            s.mic_device = m;
+                            s.setup_mic_ok = false;
+                        });
+                    }
                 }
-                Act::TestMic => self.test_mic(),
-                Act::StopMic => self.stop_mic(),
-                Act::CheckMemory => self.check_memory(),
+                Act::TestMic => self.test_mic(env),
+                Act::StopMic => self.stop_mic(env),
+                Act::CheckMemory => self.check_memory(env),
                 Act::CheckSearch => self.check_search(),
+                Act::Open2(_) | Act::CheckRow(_) | Act::CheckAll => {}
             }
         }
+    }
+}
+
+fn row_step(i: usize) -> Step {
+    [Step::Key, Step::Speech, Step::Mic, Step::Vad, Step::Extras, Step::Extras][i.min(5)]
+}
+
+impl BrianApp {
+    fn setup_env(&self) -> Env {
+        Env { settings: self.settings.clone(), ctx: self.ctx.clone(), busy: self.busy || self.agent.is_busy() }
+    }
+
+    /// Take over what the setup saved, so that the next job and the Settings page use it (no restart).
+    fn setup_after(&mut self) {
+        if std::mem::take(&mut self.setup.saved) {
+            let s = self.settings.read().unwrap().clone();
+            self.agent.apply_settings(&s);
+            self.edit = s;
+        }
+        if let Some(e) = self.setup.error.take() {
+            self.show_text(BoxKind::Error, &e);
+        }
+    }
+
+    pub(super) fn setup_tick(&mut self) {
+        if self.tour.is_none() {
+            let env = self.setup_env();
+            self.setup.pump(&env);
+            self.setup_after();
+        }
+    }
+
+    /// Home shows the setup only until it is finished.
+    pub(super) fn setup_showing(&self) -> bool {
+        match &self.tour {
+            Some(t) => t.onboarding(),
+            None => !self.settings.read().unwrap().onboarded,
+        }
+    }
+
+    /// Before anything that takes a command: true when the setup is not finished, after saying so and opening it.
+    pub(super) fn gated(&mut self) -> bool {
+        if setup::ready(&self.settings.read().unwrap()) {
+            return false;
+        }
+        self.log_now(Kind::Info, setup::FINISH_FIRST.to_string());
+        self.show_text(BoxKind::Say, setup::FINISH_FIRST);
+        self.go_page(crate::pages::Page::Home);
+        self.window_hidden = false;
+        self.reveal = true;
+        true
+    }
+
+    /// Settings > General "Change key".
+    pub(super) fn change_key(&mut self) {
+        self.go_page(crate::pages::Page::Setup);
+        if self.settings.read().unwrap().onboarded {
+            self.setup.open_step(Step::Key);
+        }
+    }
+
+    /// The Setup page: the running setup until it is finished, then the list, or a step opened from it.
+    pub(super) fn onboarding_screen(&mut self, ui: &mut egui::Ui) {
+        if let Some(t) = &self.tour {
+            // the tour shows made-up states and runs no check
+            draw_sample(ui, t.stop_name());
+            return;
+        }
+        let env = self.setup_env();
+        if self.settings.read().unwrap().onboarded && !self.setup.is_open() {
+            self.setup.overview(ui, &env);
+        } else {
+            self.setup.show(ui, &env);
+        }
+        self.setup_after();
+    }
+}
+
+/// One made-up state, for the tour and the pictures.
+fn draw_sample(ui: &mut egui::Ui, name: &str) {
+    let (mut u, info) = sample(name);
+    if name.starts_with("overview") {
+        draw_overview(ui, &u, &info);
+    } else {
+        draw(ui, &mut u, &info);
     }
 }
 
@@ -966,13 +1471,28 @@ fn test_instance() -> bool {
 
 // ---------------------------------------------------------------- made-up states for the tour and the pictures
 
-pub(super) const SAMPLES: [&str; 21] = [
+pub(super) const SAMPLES: [&str; 26] = [
+    "overview-mixed", "overview-existing", "key-change", "speech-change", "speech-busy",
     "key-empty", "key-checking", "key-error", "key-done", "speech-empty", "speech-downloading", "speech-checking", "speech-error", "speech-done",
     "mic-empty", "mic-checking", "mic-error", "mic-done", "vad-empty", "vad-downloading", "vad-error", "vad-done", "extras-empty", "extras-done", "ready-later", "ready-done",
 ];
 
 pub(super) fn sample(name: &str) -> (SetupUi, Info) {
     let (step_name, state) = name.split_once('-').unwrap_or((name, "empty"));
+    if step_name == "overview" {
+        let rows = record::ROWS.iter().enumerate().map(|(i, (_, name))| {
+            let (state, at) = match (state, i) {
+                ("existing", 5) => (State::NotChecked, None),
+                ("existing", 4) => (State::NotSetUp, None),
+                ("existing", _) => (State::NotChecked, None),
+                (_, 1) => (State::Attention(record::reason("runtime")), Some("24 Dec 2026, 14:05")),
+                (_, 3 | 4) => (State::NotSetUp, None),
+                _ => (State::Working, Some("24 Dec 2026, 14:05")),
+            };
+            Row { name, state, checked: at.map(String::from) }
+        });
+        return (SetupUi::default(), Info { rows: rows.collect(), ..Default::default() });
+    }
     let step = match step_name {
         "speech" => Step::Speech,
         "mic" => Step::Mic,
@@ -994,6 +1514,7 @@ pub(super) fn sample(name: &str) -> (SetupUi, Info) {
     let mut u = SetupUi { step, ..Default::default() };
     let check = |busy: &str, error: &str, ok: &str, fix: Fix| match state {
         "checking" => Check::Busy(busy.into()),
+        "change" | "busy" => Check::Idle,
         "error" => Check::Failed(error.into(), fix),
         "done" => Check::Passed(ok.into()),
         _ => Check::Idle,
@@ -1032,7 +1553,13 @@ pub(super) fn sample(name: &str) -> (SetupUi, Info) {
         let d = Download { name: list(&[if step == Step::Speech { "whisper-cuda" } else { "onnxruntime" }])[0].name.into(), done: 312_000_000, total: 1_309_612_409, left_secs: Some(190), unpacking: false };
         u.job = Some(Job { step, cancel: Default::default(), state: Arc::new(Mutex::new(if step == Step::Speech { d } else { Download { done: 41_000_000, total: 99_149_234, left_secs: Some(25), ..d } })) });
     }
-    let info = Info { marks, key_saved: false, local_model: "holo3.1-4b".into(), tools: r"C:\Apps\Brian\tools".into(), everything: r"C:\Apps\Brian\tools\everything".into(), mics: vec!["Microphone Array (Realtek High Definition Audio)".into()], mic: String::new(), talk_key: "F9".into() };
+    let reopened = matches!(state, "change" | "busy");
+    if reopened {
+        u.reopened = true;
+        u.key_edit = true;
+        u.notice = (state == "busy").then_some(BUSY);
+    }
+    let info = Info { marks, reopened, key_source: Some(KeySource::Environment), current_model: "ggml-large-v3-turbo-q5_0.bin".into(), english: true, line: reopened.then(|| Check::Later("Worked when checked 24 Dec 2026, 14:05".into())), rows: Vec::new(), key_saved: false, local_model: "holo3.1-4b".into(), tools: r"C:\Apps\Brian\tools".into(), everything: r"C:\Apps\Brian\tools\everything".into(), mics: vec!["Microphone Array (Realtek High Definition Audio)".into()], mic: String::new(), talk_key: "F9".into() };
     (u, info)
 }
 
@@ -1053,15 +1580,14 @@ pub(super) fn pictures(dir: &str) -> anyhow::Result<()> {
         view::apply_theme(&r.ctx);
         for (tag, w, h) in [("wide", 900.0f32, 760.0f32), ("small", 380.0, 480.0)] {
             for name in SAMPLES {
-                let (mut u, info) = sample(name);
                 let collapsed = pages::collapsed_for(w, false);
                 let side = if collapsed { pages::SIDEBAR_W_COLLAPSED } else { pages::SIDEBAR_W };
                 let img = r.render(w, h, 1.0, |ui| {
                     egui::Panel::left("sidebar").exact_size(side).resizable(false).frame(egui::Frame::new().fill(PANEL()).stroke(egui::Stroke::new(1.0, BORDER()))).show(ui, |ui| {
-                        pages::sidebar(ui, Page::Home, collapsed, &("Gemini today: 0 / 500".to_string(), pages::Level::Normal), true);
+                        pages::sidebar(ui, Page::Setup, collapsed, &("Gemini today: 0 / 500".to_string(), pages::Level::Normal), true);
                     });
                     egui::CentralPanel::default().frame(egui::Frame::new().fill(BG()).inner_margin(egui::Margin::same(MARGIN as i8))).show(ui, |ui| {
-                        draw(ui, &mut u, &info);
+                        draw_sample(ui, name);
                     });
                 });
                 img.save(format!("{dir}/{theme}-{tag}-{name}.png"))?;
@@ -1072,3 +1598,7 @@ pub(super) fn pictures(dir: &str) -> anyhow::Result<()> {
     println!("saved {} pictures in {dir}", SAMPLES.len() * 4);
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "ui_setup_tests.rs"]
+mod tests;

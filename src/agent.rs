@@ -343,6 +343,7 @@ impl AgentHandle {
                     let s = settings.read().unwrap_or_else(|e| e.into_inner()).clone();
                     let started = Instant::now();
                     crate::runlog::set_level(&s.log_level);
+                    crate::runlog::set_text_logging(s.log_commands || s.log_transcripts);
                     crate::runlog::job_begin(&format!("{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)), &sh.last_cmd.lock().unwrap().clone(), &s.vision_engine);
                     crate::runlog::line(&format!("job start engine={}", s.vision_engine));
                     hybrid_begin(&s);
@@ -1982,12 +1983,16 @@ fn take_answer(sh: &Shared) -> Option<String> {
     {
         let mut a = sh.answers.lock().unwrap();
         if !a.is_empty() {
-            return Some(a.remove(0));
+            let t = a.remove(0);
+            crate::runlog::private(&t);
+            return Some(t);
         }
     }
     let mut c = sh.corrections.lock().unwrap();
     if !c.is_empty() {
-        return Some(c.remove(0));
+        let t = c.remove(0);
+        crate::runlog::private(&t);
+        return Some(t);
     }
     None
 }
@@ -2977,6 +2982,7 @@ enum Corr {
 /// it is never permission (permission answers have their own path).
 fn drain_corrections(sh: &Shared, sess: &mut brain::Session, pause: &mut brain::Pause, em: &Emitter) -> Corr {
     let items: Vec<String> = std::mem::take(&mut *sh.corrections.lock().unwrap());
+    items.iter().for_each(|t| crate::runlog::private(t));
     let mut out = Corr::None;
     for t in items {
         match brain::classify_correction(&t) {
@@ -5331,6 +5337,9 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                         step_changed = true;
                     }
                 }
+                if let Action::TypeText { text, .. } = &action {
+                    crate::runlog::private(text);
+                }
                 let desc = if let Err(e) = &r { format!("{desc}: {}", fields::public(&e.to_string())) } else { desc };
                 if let Ok(res) = &r {
                     if res.starts_with("click via") {
@@ -6076,6 +6085,81 @@ mod model_tests {
         };
         (s, sh, Emitter { tx, repaint: Arc::from(Box::new(|| {}) as Box<dyn Fn() + Send + Sync>) }, rx)
     }
+    /// A whole permission wait while Brian speaks (silent stand-in). The "person" is another synthetic voice; what
+    /// Whisper would hear is given to the gate as text. Takes a little over two minutes (the real time limit):
+    /// `cargo test a_whole_permission_wait -- --ignored`.
+    #[test]
+    #[ignore]
+    fn a_whole_permission_wait_with_speech_running() {
+        use crate::listen::{gate, Act, Ear, Situation};
+        use crate::tts::{Output, Speak, Tts};
+        let (_s, sh, em, rx) = harness();
+        let desc = "Send this email to sam@example.com?";
+        let user_allows = crate::tts::person_says("am_adam", "Brian, allow it.");
+        let sink: Arc<std::sync::Mutex<Vec<f32>>> = Default::default();
+        let paths = crate::tts::find(&Settings::default()).unwrap();
+        let tts = Tts::start(paths, crate::tts::THREADS, Output::Silent(sink.clone()), |_| true, Duration::from_secs(600));
+        let mut vad = crate::vad::Vad::load().unwrap();
+        let muted = AtomicBool::new(false);
+        let mut ear = Ear::new(500);
+        let mut hear = |x: &[f32]| {
+            let mut n = 0;
+            for c in x.chunks(480) {
+                ear.push(&muted, c.to_vec(), &mut vad, &mut |_, done| n += done.is_some() as usize);
+            }
+            n
+        };
+        // Brian asks (and even says the allowing words itself); returns when its voice and the tail are over
+        let mut ask_aloud = |hear: &mut dyn FnMut(&[f32]) -> usize| {
+            let id = match rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(AgentEvent::NeedsConfirm { id, .. }) => id,
+                Ok(_) => match rx.recv_timeout(Duration::from_secs(10)) {
+                    Ok(AgentEvent::NeedsConfirm { id, .. }) => id,
+                    _ => panic!("no question"),
+                },
+                Err(e) => panic!("no question: {e}"),
+            };
+            let mut at = sink.lock().unwrap().len();
+            let text = format!("{} Brian, allow.", crate::speak::permission_line(desc));
+            tts.say(Speak { text, voice: "am_onyx".into(), speed: 1.0, volume: 1.0, sample: false });
+            let mut heard = 0;
+            let mut spoken = 0;
+            while tts.is_speaking() {
+                std::thread::sleep(Duration::from_millis(30));
+                let new = sink.lock().unwrap()[at..].to_vec();
+                at += new.len();
+                spoken += new.len();
+                heard += hear(&crate::audio::resample(&new, 24_000, 16_000));
+            }
+            let ended = Instant::now();
+            std::thread::sleep(Duration::from_millis(crate::tts::TAIL_MS + 100));
+            heard += hear(&vec![0.0; 32_000]);
+            assert!(spoken > 24_000, "the question was spoken");
+            assert_eq!(heard, 0, "its own voice is not heard");
+            (id, ended)
+        };
+        std::thread::scope(|sc| {
+            for (reply, want) in [("Brian, allow it.", keyflow::Answer::Yes), ("Deny.", keyflow::Answer::No)] {
+                let wait = sc.spawn(|| ask_card(&sh, &em, desc, None));
+                let (id, _) = ask_aloud(&mut hear);
+                assert!(!wait.is_finished(), "its own words answered the card");
+                let mut x = user_allows.clone();
+                x.extend(vec![0.0; 32_000]);
+                assert!(hear(&x) >= 1, "a person speaking afterwards is heard");
+                let act = gate(reply, &Situation { card: Some((desc, true)), ..Default::default() });
+                assert!(matches!(act, Act::Allow | Act::Deny), "{act:?}");
+                sh.confirms.lock().unwrap().push((id, act == Act::Allow));
+                assert!(wait.join().unwrap() == want, "{reply}");
+            }
+            // nobody answers: the time runs from the end of the voice, and the end of it is a No
+            let wait = sc.spawn(|| ask_yes_no(&sh, &em, desc));
+            let (id, ended) = ask_aloud(&mut hear);
+            assert_eq!(wait.join().unwrap(), Some(false));
+            assert!(ended.elapsed() >= crate::perms::CONFIRM_TIMEOUT - Duration::from_secs(1), "{:?}", ended.elapsed());
+            assert!(rx.try_iter().any(|e| matches!(e, AgentEvent::ConfirmTimedOut(i) if i == id)));
+        });
+    }
+
     fn ok_reply(text: &str) -> Value {
         json!({"candidates": [{"content": {"parts": [{"text": text}]}, "finishReason": "STOP"}]})
     }

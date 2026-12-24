@@ -57,3 +57,4 @@ remote_devices.json
 /bench/live*/
 /bench/ui-tour*/
 bench/work/
+setup-record.toml
