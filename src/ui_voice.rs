@@ -5,7 +5,12 @@ use crate::tts::{self, Speak, Tts};
 impl BrianApp {
     /// Why replies cannot be spoken with these settings; None when they can.
     pub(super) fn voice_reason(&self, s: &Settings) -> Option<String> {
-        tts::find(s).err().or_else(|| self.voice.as_ref().and_then(Tts::failure))
+        tts::find(s).err()
+    }
+
+    /// What went wrong last time, or why the last reply was only shown. The controls stay, so it can be tried again.
+    pub(super) fn voice_note(&self, s: &Settings) -> Option<String> {
+        self.voice.as_ref().and_then(Tts::failure).or_else(|| crate::speak::mic_note().filter(|_| s.speak_replies))
     }
 
     fn voice_engine(&mut self, s: &Settings) -> Option<&Tts> {

@@ -442,6 +442,7 @@ fn worker(paths: Paths, threads: i32, rx: Receiver<Msg>, sh: Arc<Shared>, player
                 sh.rate.store(e.rate, Ordering::SeqCst);
                 *engine = Some(e);
                 sh.loaded.store(true, Ordering::SeqCst);
+                *sh.failed.lock().unwrap() = None;
                 true
             }
             Err(e) => {
@@ -569,7 +570,9 @@ fn run_device<S>(sh: &Arc<Shared>, open: impl Fn() -> Option<S>) {
             quiet = Instant::now();
             if stream.is_none() {
                 stream = open();
-                if stream.is_none() {
+                if stream.is_some() {
+                    *sh.failed.lock().unwrap() = None;
+                } else {
                     *sh.failed.lock().unwrap() = Some("The speakers could not be opened, so replies are shown as text only.".into());
                     sh.stop();
                 }
@@ -721,7 +724,15 @@ mod tests {
         }
         let works = Arc::new(AtomicBool::new(true));
         let p = Paths { model: "Z:/no".into(), engine_lib: "Z:/no".into() };
-        let tts = Tts::start(p, THREADS, Output::Fake(works), open, Duration::from_secs(60));
+        let tts = Tts::start(p, THREADS, Output::Fake(works.clone()), open, Duration::from_secs(60));
+        works.store(false, Ordering::SeqCst);
+        tts.play_for_test(24_000);
+        wait("the failed open", 3, || tts.failure().is_some());
+        // a later line that can be played clears it
+        works.store(true, Ordering::SeqCst);
+        tts.play_for_test(24_000);
+        wait("the failure to clear", 3, || tts.failure().is_none());
+        wait("the stall", 5, || !tts.is_speaking());
         for _ in 0..2 {
             tts.play_for_test(24_000);
             assert!(speaking_within(0));

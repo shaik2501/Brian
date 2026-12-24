@@ -1957,7 +1957,7 @@ impl BrianApp {
         };
         let pick_msg = self.pick_msg.clone();
         let voice_reason = self.voice_reason(&edit);
-        let voice_note = crate::speak::mic_note();
+        let voice_note = self.voice_note(&edit);
         let mem_view = if section == Section::Memory { self.mem_view() } else { view::MemView::default() };
         let acts = {
             let mut cx = SettingsCtx {

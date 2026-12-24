@@ -1400,7 +1400,7 @@ fn spoken_replies(ui: &mut Ui, c: &mut SettingsCtx, acts: &mut Vec<SAct>) {
         return;
     }
     label_muted(ui, "Results, questions and permission questions are said. During a call or a full-screen video they are only shown.");
-    if let Some(note) = c.voice_note.filter(|_| on) {
+    if let Some(note) = c.voice_note {
         ui.label(RichText::new(note).color(WARNING()));
     }
     let mut changed = false;
