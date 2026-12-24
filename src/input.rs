@@ -1,7 +1,8 @@
 use anyhow::{anyhow, Result};
 use std::{thread::sleep, time::Duration};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetGUIThreadInfo, GetWindowThreadProcessId, SendMessageTimeoutW, SetCursorPos, GUITHREADINFO, SMTO_ABORTIFHUNG};
 
 /// Maps normalized 0-1000 coordinates to physical pixels of the captured monitor.
 pub fn to_px(x: i64, y: i64, sx: i32, sy: i32, sw: u32, sh: u32) -> (i32, i32) {
@@ -112,9 +113,56 @@ pub fn log_click(x: i32, y: i32) {
     crate::runlog::line(&format!("click -> {}", crate::screenlock::describe_window(crate::apps::root_at_point(x, y))));
 }
 
+/// The text area that has the focus when it is a RichEdit control (Notepad, WordPad). The newest Notepad drops or
+/// repeats letters that arrive as fast key presses, so there every letter is handed over and waited for.
+fn focused_richedit() -> Option<HWND> {
+    unsafe {
+        let mut pid = 0u32;
+        let thread = GetWindowThreadProcessId(crate::apps::fg(), Some(&mut pid));
+        let mut info = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        GetGUIThreadInfo(thread, &mut info).ok()?;
+        let mut class = [0u16; 64];
+        let n = GetClassNameW(info.hwndFocus, &mut class).max(0) as usize;
+        is_richedit(&String::from_utf16_lossy(&class[..n])).then_some(info.hwndFocus)
+    }
+}
+
+fn is_richedit(class: &str) -> bool {
+    class.to_ascii_lowercase().starts_with("richedit")
+}
+
+/// Hand `text` to a RichEdit control letter by letter. Each call returns only when the control has taken the letter.
+fn type_into_richedit(hwnd: HWND, text: &str, delay_ms: u64) -> Result<()> {
+    const EM_REPLACESEL: u32 = 0x00C2;
+    const WM_CHAR: u32 = 0x0102;
+    let give = |msg: u32, w: usize, l: isize| -> Result<()> {
+        let ok = unsafe { SendMessageTimeoutW(hwnd, msg, WPARAM(w), LPARAM(l), SMTO_ABORTIFHUNG, 2000, None) };
+        anyhow::ensure!(ok.0 != 0, "the text area did not take the text");
+        Ok(())
+    };
+    let line_end = [0x0Du16, 0];
+    for ch in text.chars().filter(|c| *c != '\r') {
+        crate::screenlock::check_front()?;
+        if ch == '\n' {
+            give(EM_REPLACESEL, 1, line_end.as_ptr() as isize)?;
+        } else {
+            for u in ch.encode_utf16(&mut [0u16; 2]).iter() {
+                give(WM_CHAR, *u as usize, 1)?;
+            }
+        }
+        if delay_ms > 0 {
+            sleep(Duration::from_millis(delay_ms));
+        }
+    }
+    Ok(())
+}
+
 pub fn type_text(text: &str, delay_ms: u64) -> Result<()> {
     crate::screenlock::check_front()?;
     crate::runlog::line(&format!("type_text -> {}", crate::screenlock::describe_window(crate::apps::fg().0 as isize)));
+    if let Some(h) = focused_richedit() {
+        return type_into_richedit(h, text, delay_ms);
+    }
     for ch in text.chars() {
         let mut buf = [0u16; 2];
         if ch == '\n' {
@@ -306,4 +354,10 @@ pub fn click_fast(x: i32, y: i32, button: &str, count: u32) -> Result<()> {
 /// One mouse event with no movement and no button: Windows then lets this process change the front window.
 pub fn empty_mouse_event() {
     let _ = send(&[mouse_input(MOUSE_EVENT_FLAGS(0), 0)]);
-}
+}    #[test]
+    fn only_richedit_controls_get_letters_one_by_one() {
+        assert!(super::is_richedit("RichEditD2DPT") && super::is_richedit("RICHEDIT50W"));
+        assert!(!super::is_richedit("Edit") && !super::is_richedit("Chrome_RenderWidgetHostHWND") && !super::is_richedit(""));
+    }
+
+
