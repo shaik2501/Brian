@@ -5,6 +5,7 @@ use crate::style::{self, Btn, Tone};
 
 /// The optional parts start here.
 const OPTIONAL: usize = 4;
+const BUTTON_W: f32 = crate::style::BUTTON_H * 5.0;
 pub(super) const VOICE_ROW: usize = 6;
 
 fn short(i: usize) -> &'static str {
@@ -103,7 +104,7 @@ fn part(ui: &mut egui::Ui, s: &SetupUi, i: usize, row: &Row, acts: &mut Vec<Act>
         ui.set_width(ui.available_width());
         let narrow = ui.available_width() < style::SECTIONS_NARROW;
         let right = |ui: &mut egui::Ui, acts: &mut Vec<Act>| {
-            if style::button(ui, &label, if mark(&row.state) == Mark::Attention && !optional { Btn::Primary } else { Btn::Secondary }, None, true, Some(style::FIELD_W - style::S6)).clicked() {
+            if style::button(ui, &label, if mark(&row.state) == Mark::Attention && !optional { Btn::Primary } else { Btn::Secondary }, None, true, Some(BUTTON_W)).clicked() {
                 acts.push(main_button(i, row).1);
             }
             style::pill(ui, mark(&row.state).word(), tone);
@@ -111,18 +112,21 @@ fn part(ui: &mut egui::Ui, s: &SetupUi, i: usize, row: &Row, acts: &mut Vec<Act>
         ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(Vec2::splat(style::BUTTON_H), egui::Sense::hover());
             style::circle_icon(ui.painter(), r.center(), style::BUTTON_H, TILE(), TEXT(), icon_of(i));
-            let taken = if narrow { style::ZERO } else { style::FIELD_W + style::FIELD_W / 2.0 };
+            let taken = if narrow { style::ZERO } else { BUTTON_W + style::FIELD_W / 2.0 + style::S6 };
             let w = (ui.available_width() - taken).max(style::ICON_CIRCLE);
             let text = ui.allocate_ui_with_layout(Vec2::new(w, style::BUTTON_H), egui::Layout::top_down(egui::Align::Min), |ui| {
                 ui.set_width(w);
                 ui.spacing_mut().item_spacing.y = style::ZERO;
                 ui.style_mut().interaction.selectable_labels = false;
-                style::heading(ui, row.name, style::T_CARD);
-                let mut line = if row.state == State::NotChecked { "Not checked yet".to_string() } else { short(i).to_string() };
-                if let Some(t) = &row.checked {
-                    line = format!("{line}  Checked {t}");
-                }
-                ui.add(egui::Label::new(RichText::new(line).size(style::T_MUTED).color(MUTED())).truncate());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = style::S2;
+                    style::heading(ui, row.name, style::T_CARD);
+                    if let Some(t) = &row.checked {
+                        ui.add(egui::Label::new(RichText::new(format!("Checked {t}")).size(style::T_MUTED).color(MUTED())).truncate());
+                    }
+                });
+                let line = if row.state == State::NotChecked { "Not checked yet" } else { short(i) };
+                ui.add(egui::Label::new(RichText::new(line).size(style::T_MUTED).color(MUTED())).wrap());
             });
             let says = format!("{} details", row.name);
             let r = ui.interact(text.response.rect, ui.id().with(("part", i)), egui::Sense::click());
@@ -147,7 +151,6 @@ fn part(ui: &mut egui::Ui, s: &SetupUi, i: usize, row: &Row, acts: &mut Vec<Act>
         style::tile(ui, |ui| {
             ui.set_width(ui.available_width());
             style::body(ui, &row.state.words());
-            style::muted(ui, short(i));
             if matches!(row.state, State::Attention(_)) {
                 style::muted(ui, what_to_do(i));
                 if optional {

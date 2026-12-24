@@ -238,12 +238,12 @@ fn tile(ui: &mut Ui, rect: Rect, id: &str, fill: egui::Color32, open: Option<&st
         ui.painter().rect_stroke(rect, style::R_CARD, Stroke::new(style::S1 / 2.0, LAVENDER()), egui::StrokeKind::Inside);
     }
     let inner = rect.shrink2(Vec2::new(style::S4, style::S3));
-    ui.scope_builder(UiBuilder::new().max_rect(inner).id_salt(id).layout(Layout::top_down(Align::Min)), |ui| {
-        ui.set_clip_rect(rect);
-        ui.style_mut().interaction.selectable_labels = false;
-        ui.spacing_mut().item_spacing.y = style::S1 / 2.0;
-        add(ui);
-    });
+    // a child that takes no room of its own: the grid already allocated it
+    let mut child = ui.new_child(UiBuilder::new().max_rect(inner).id_salt(id).layout(Layout::top_down(Align::Min)));
+    child.set_clip_rect(rect.intersect(ui.clip_rect()));
+    child.style_mut().interaction.selectable_labels = false;
+    child.spacing_mut().item_spacing.y = style::S1 / 2.0;
+    add(&mut child);
     clicked
 }
 

@@ -122,7 +122,7 @@ pub const SECTIONS_W: f32 = 150.0;
 pub const SECTIONS_NARROW: f32 = 520.0;
 pub const FIELD_W: f32 = 220.0;
 /// the bento grid's row height and the last job's strip
-pub const GRID_ROW: f32 = 112.0;
+pub const GRID_ROW: f32 = 124.0;
 /// motion, in seconds
 pub const MOTION: f32 = 0.14;
 /// how long a notice stays
@@ -391,10 +391,25 @@ pub fn toggle(ui: &mut Ui, on: &mut bool, name: &str, enabled: bool) -> Response
 pub fn row(ui: &mut Ui, name: &str, line: &str, control_w: f32, control: impl FnOnce(&mut Ui)) -> bool {
     let mut clicked = false;
     ui.add_space(S2);
+    // too narrow for a name beside its control: the control goes under it
+    if ui.available_width() < control_w + SECTIONS_W {
+        clicked = ui.add(egui::Label::new(strong(ui, name, T_BODY)).wrap().sense(Sense::click())).clicked();
+        if !line.is_empty() {
+            muted(ui, line);
+        }
+        ui.horizontal_wrapped(control);
+        ui.add_space(S2);
+        hline(ui);
+        return clicked;
+    }
     ui.horizontal(|ui| {
         let left = (ui.available_width() - control_w - S4).max(SIDEBAR_W_COLLAPSED);
         ui.vertical(|ui| {
             ui.set_width(left);
+            // a name on its own stands level with its control
+            if line.is_empty() {
+                ui.add_space((BUTTON_H - T_BODY) / 2.0 - S1);
+            }
             let r = strong(ui, name, T_BODY);
             clicked = ui.add(egui::Label::new(r).wrap().sense(Sense::click())).clicked();
             if !line.is_empty() {
@@ -650,7 +665,7 @@ mod tests {
             for (n, line) in code.lines().enumerate() {
                 // halves and doubles of a named size are arithmetic, not sizes
                 let mut line = line.split("//").next().unwrap().to_string();
-                for f in [" / 2.0", " * 2.0", " / 4.0", "3.0 * ", " * 3.0", " - 1.0", " + 1.0", "clamp(0.0, 1.0)"] {
+                for f in [" / 2.0", " * 2.0", " / 4.0", "3.0 * ", " * 3.0", " - 1.0", " + 1.0", " * 5.0;", "clamp(0.0, 1.0)"] {
                     line = line.replace(f, "");
                 }
                 assert!(!line.contains("Color32::from") && !line.contains("Color32::WHITE") && !line.contains("Color32::BLACK"), "{name}:{}: a colour literal: {line}", n + 1);

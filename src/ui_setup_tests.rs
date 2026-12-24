@@ -434,3 +434,31 @@ fn testing_the_microphone_stops_the_voice_and_nothing_is_said_while_it_records()
     assert!(!super::super::voicing::may_start(&on, sc.ui.mic_recording()));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn first_run_has_every_step_in_order_and_no_other_way_out() {
+    use crate::pages::Page;
+    let fresh = Marks::default();
+    assert_eq!(first_run::look(Step::Key, Step::Key, &fresh), first_run::Look::Now);
+    for step in &Step::ALL[1..] {
+        assert_eq!(first_run::look(*step, Step::Key, &fresh), first_run::Look::Later, "{step:?}");
+        assert!(!fresh.can_open(*step), "{step:?} cannot be opened before the key");
+    }
+    assert_eq!(first_run::ring_text(Step::Speech), "2 of 5");
+    for p in [Page::Activity, Page::Setup, Page::Settings, Page::Usage, Page::Remote] {
+        assert!(super::super::page_while(true, p) == Page::Home, "no other page during the first run");
+        assert!(super::super::page_while(false, p) == p, "a finished setup never sees the first run in the way");
+    }
+}
+
+#[test]
+fn opening_home_checks_nothing_and_never_says_working_unchecked() {
+    let dir = std::env::temp_dir().join(format!("brian-home-parts-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ui = SetupUi { backend: Arc::new(backend(&dir)), ..Default::default() };
+    let parts = ui.home_parts(&Settings::default(), &[]);
+    assert_eq!(parts.len(), 7);
+    assert!(parts.iter().all(|p| p.mark != crate::home::Mark::Working));
+    assert!(!dir.join("setup-record.toml").exists(), "nothing was checked or written down");
+    let _ = std::fs::remove_dir_all(&dir);
+}

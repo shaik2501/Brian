@@ -66,8 +66,7 @@ fn head(ui: &mut egui::Ui, s: &SetupUi, step: Step, look: Look, can_open: bool) 
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), if open { egui::Sense::click() } else { egui::Sense::hover() });
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, open, step.name()));
     let line = match look {
-        // a passed check says so on its own line under the head
-        Look::Done if result(s, step).is_some() => "",
+        Look::Done => result(s, step).unwrap_or(plain(step)),
         _ => plain(step),
     };
     let grey = look == Look::Later;
@@ -106,14 +105,12 @@ fn head(ui: &mut egui::Ui, s: &SetupUi, step: Step, look: Look, can_open: bool) 
     p.galley(Pos2::new(x, rect.center().y - name.size().y), name, TEXT());
     p.galley(Pos2::new(x, rect.center().y + style::S1 / 4.0), sub, MUTED());
     p.galley(Pos2::new(rect.right() - style::S3 - word.size().x, rect.center().y - word.size().y / 2.0), word, MUTED());
-    let clicked = resp.clicked();
+    // the painted result of a passed check, said to a screen reader too
     if let (Look::Done, Some(t)) = (look, result(s, step)) {
-        ui.horizontal(|ui| {
-            ui.add_space(style::S6 * 2.0);
-            ui.add(egui::Label::new(RichText::new(t).size(style::T_MUTED).color(MUTED())).wrap());
-        });
+        let said = ui.interact(rect, resp.id.with("result"), egui::Sense::hover());
+        said.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, t));
     }
-    clicked
+    resp.clicked()
 }
 
 pub(super) fn draw(ui: &mut egui::Ui, s: &mut SetupUi, info: &Info) -> Vec<Act> {
@@ -122,6 +119,7 @@ pub(super) fn draw(ui: &mut egui::Ui, s: &mut SetupUi, info: &Info) -> Vec<Act> 
     egui::ScrollArea::vertical().id_salt("first-run").auto_shrink([false, false]).show(ui, |ui| {
         let w = ui.available_width().min(style::COLUMN_W);
         let side = (ui.available_width() - w) / 2.0;
+        ui.add_space(style::S1);
         ui.horizontal_top(|ui| {
             ui.add_space(side);
             ui.vertical(|ui| {
@@ -170,15 +168,15 @@ fn step_body(ui: &mut egui::Ui, s: &mut SetupUi, info: &Info, acts: &mut Vec<Act
     if let Some(l) = &info.line {
         status(ui, l);
     }
+    // the last button is above the list, so it is in view without scrolling
+    if step == Step::Ready && style::button(ui, "Start using Brian", Btn::Primary, None, info.marks.can_finish(), None).clicked() {
+        acts.push(Act::Finish);
+    }
     content(ui, s, info, step, acts);
     let i = step.index();
     ui.horizontal(|ui| {
         match step {
-            Step::Ready => {
-                if style::button(ui, "Start using Brian", Btn::Primary, None, info.marks.can_finish(), None).clicked() {
-                    acts.push(Act::Finish);
-                }
-            }
+            Step::Ready => {}
             Step::Extras => {
                 if style::button(ui, "Continue", Btn::Primary, None, true, None).clicked() {
                     acts.push(Act::Go(Step::Ready));

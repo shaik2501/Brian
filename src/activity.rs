@@ -112,7 +112,7 @@ fn duration(secs: u32) -> String {
 }
 
 fn export_list(ui: &mut Ui, all: &[Entry], st: &mut State, act: &mut Option<Act>) {
-    let b = style::button(ui, "Export", Btn::Primary, Some(crate::view::Icon::Play), !all.is_empty(), None);
+    let b = style::button(ui, "Export", Btn::Primary, None, !all.is_empty(), None);
     if b.clicked() {
         st.export_open = !st.export_open;
     }
@@ -153,7 +153,7 @@ fn entry(ui: &mut Ui, e: &Entry, st: &mut State, tz_min: i32, act: &mut Option<A
         ui.horizontal_top(|ui| {
             let pill_w = style::ICON_CIRCLE * 2.0;
             let w = (ui.available_width() - pill_w).max(style::ICON_CIRCLE);
-            ui.allocate_ui(Vec2::new(w, style::S4), |ui| {
+            ui.allocate_ui_with_layout(Vec2::new(w, style::S4), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(w);
                 let mut job = egui::text::LayoutJob::single_section(e.command.clone(), egui::TextFormat::simple(style::semi(ui, style::T_CARD), TEXT()));
                 job.wrap.max_width = w;
@@ -161,7 +161,8 @@ fn entry(ui: &mut Ui, e: &Entry, st: &mut State, tz_min: i32, act: &mut Option<A
                 if !open {
                     job.wrap.max_rows = 2;
                 }
-                ui.add(egui::Label::new(job));
+                let galley = ui.painter().layout_job(job);
+                ui.add(egui::Label::new(galley));
             });
             ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
                 style::pill(ui, &e.outcome, outcome_tone(&e.outcome));

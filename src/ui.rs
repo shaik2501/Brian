@@ -1433,7 +1433,7 @@ impl BrianApp {
     fn go_page(&mut self, p: crate::pages::Page) {
         use crate::pages::Page;
         // before the setup is finished there is no other page
-        let p = if self.tour.is_none() && self.setup_showing() { Page::Home } else { p };
+        let p = page_while(self.tour.is_none() && self.setup_showing(), p);
         self.home_at = None;
         self.hist_ui.export_open = false;
         if self.page == Page::Settings && p != Page::Settings {
@@ -2541,6 +2541,15 @@ impl eframe::App for BrianApp {
                 ctx.request_repaint_after(Duration::from_secs_f32(left));
             }
         }
+    }
+}
+
+/// The page a request for `p` leads to: while the first run shows there is no other one.
+pub(super) fn page_while(first_run: bool, p: crate::pages::Page) -> crate::pages::Page {
+    if first_run {
+        crate::pages::Page::Home
+    } else {
+        p
     }
 }
 
