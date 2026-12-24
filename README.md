@@ -44,7 +44,7 @@ The setup downloads these when you press "Install". Sizes are approximate.
 | What | Size | From |
 |---|---|---|
 | Whisper for NVIDIA cards, with the large turbo model | 1.3 GB | github.com (ggml-org), huggingface.co |
-| Without an NVIDIA card: Whisper for the processor, with the small English model | 500 MB | the same |
+| Without an NVIDIA card: Whisper for the processor, with the small English model | 200 MB | the same |
 | Silero voice detector and ONNX Runtime | 100 MB | github.com (snakers4, microsoft) |
 
 They go into a `tools` folder next to `brian.exe`. If that folder cannot be written to, into `%LOCALAPPDATA%\Brian\tools`. You can change the folder on the speech step.
