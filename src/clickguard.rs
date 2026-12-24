@@ -815,7 +815,10 @@ pub fn close_asked(command: &str) -> bool {
     if ["don't close", "do not close", "without closing", "never close"].iter().any(|p| c.contains(p)) {
         return false;
     }
-    words(&c).iter().any(|w| matches!(w.as_str(), "close" | "closes" | "closing" | "quit" | "exit"))
+    let w = words(&c);
+    // "restaurants close to me", "close by", "a close friend" ask for nothing to be closed
+    let near = |i: usize| w[i] == "close" && (w.get(i + 1).is_some_and(|n| matches!(n.as_str(), "to" | "by" | "friend" | "friends" | "enough" | "up")) || (i > 0 && matches!(w[i - 1].as_str(), "how" | "very" | "so")));
+    (0..w.len()).any(|i| matches!(w[i].as_str(), "close" | "closes" | "closing" | "quit" | "exit") && !near(i))
 }
 
 /// The title bar or tab strip: this far down from a window's top edge.
@@ -848,6 +851,10 @@ mod close_tests {
 
     #[test]
     fn only_the_users_own_words_ask_for_closing() {
+        for c in ["find restaurants close to me", "message my close friend", "how close is the station"] {
+            assert!(!close_asked(c), "{c}");
+        }
+        assert!(close_asked("find restaurants close to me and close this tab"));
         assert!(close_asked("close this tab"));
         assert!(close_asked("Quit notepad"));
         assert!(!close_asked("write an email to the closest branch"));
