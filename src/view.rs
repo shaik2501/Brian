@@ -553,10 +553,6 @@ pub enum SAct {
     MemRestore(u64),
 }
 
-fn field(ui: &mut Ui, label: &str) {
-    ui.label(RichText::new(label).size(13.0).color(MUTED()));
-}
-
 pub fn settings_page(ui: &mut Ui, section: &mut Section, c: &mut SettingsCtx) -> Vec<SAct> {
     use crate::style;
     let mut acts = Vec::new();
