@@ -192,15 +192,31 @@ pub fn wake(s: &Settings) {
     }
 }
 
+/// The last load: how long it took and whether it ran on the graphics card.
+static LAST_LOAD: Mutex<Option<(u128, bool)>> = Mutex::new(None);
+/// A server that took longer than this to load is not stopped to save memory.
+const QUICK_LOAD_MS: u128 = 4000;
+
+/// The graphics card is there and in use, as far as known now.
+fn card_now() -> bool {
+    CARD_KNOWN.load(Ordering::SeqCst) && CARD_HERE.load(Ordering::SeqCst) && !ON_CPU.load(Ordering::SeqCst)
+}
+
+fn quick_to_reload(last: Option<(u128, bool)>, card: bool) -> bool {
+    card && last.is_some_and(|(ms, on_card)| on_card && ms < QUICK_LOAD_MS)
+}
+
 /// One look at the idle rule. With the setting off, a server stopped earlier comes back.
 fn idle_tick(s: &Settings, recording: bool, limit: Duration) {
     idle_tick_with(s, recording, limit, false, Duration::MAX);
 }
 
-/// `low`: memory is short, so a server quiet for `low_limit` is stopped too (also while listening: speech wakes it).
+/// `low`: memory is short, so a server quiet for `low_limit` is stopped too (also while listening: speech wakes it),
+/// but only one that is quick to load again.
 /// The "Free memory when idle" setting keeps its own rule and limit.
 fn idle_tick_with(s: &Settings, recording: bool, limit: Duration, low: bool, low_limit: Duration) {
-    if !s.free_idle_memory && !low {
+    // without the card a load is slow: one stopped for memory is then loaded again before it is needed
+    if !s.free_idle_memory && (!low || !card_now()) {
         let idle = matches!(*state().lock().unwrap(), State::Idle);
         if idle {
             start(s);
@@ -212,7 +228,7 @@ fn idle_tick_with(s: &Settings, recording: bool, limit: Duration, low: bool, low
     let ready = matches!(*st, State::Ready(_));
     let busy = recording || IN_USE.load(Ordering::SeqCst) > 0;
     let by_setting = s.free_idle_memory && crate::idle::due(ready, busy || LISTENING.load(Ordering::SeqCst), quiet, limit);
-    let by_memory = low && crate::idle::due(ready, busy || JOB_BUSY.load(Ordering::SeqCst), quiet, low_limit);
+    let by_memory = low && quick_to_reload(*LAST_LOAD.lock().unwrap(), card_now()) && crate::idle::due(ready, busy || JOB_BUSY.load(Ordering::SeqCst), quiet, low_limit);
     if !by_setting && !by_memory {
         return;
     }
@@ -287,6 +303,7 @@ pub fn start(s: &Settings) {
                             Ok::<(), anyhow::Error>(())
                         });
                         *STARTUP_MS.lock().unwrap() = Some(tl.elapsed().as_millis());
+                        *LAST_LOAD.lock().unwrap() = Some((tl.elapsed().as_millis(), card_now()));
                         return Ok(port);
                     }
                     if t.elapsed() > Duration::from_secs(90) {
@@ -669,11 +686,17 @@ mod tests {
             let t = Instant::now();
             wake(&s);
             crate::blocking::block_on(wait_ready()).unwrap();
-            println!("reload {run}: {} ms", t.elapsed().as_millis());
+            println!("reload {run}: {} ms, on the card: {}", t.elapsed().as_millis(), card_now());
             let pid = child_slot().lock().unwrap().as_ref().unwrap().id();
             touch();
             idle_tick_with(&s, false, Duration::MAX, true, Duration::ZERO);
-            assert!(matches!(*state().lock().unwrap(), State::Idle));
+            if quick_to_reload(*LAST_LOAD.lock().unwrap(), card_now()) {
+                assert!(matches!(*state().lock().unwrap(), State::Idle));
+            } else {
+                println!("slow to load: kept");
+                assert!(matches!(*state().lock().unwrap(), State::Ready(_)));
+                child_slot().lock().unwrap().take();
+            }
             std::thread::sleep(Duration::from_millis(500));
             assert!(crate::helpers::identity(pid).is_none(), "the server is gone");
         }
@@ -718,6 +741,31 @@ mod tests {
         let m = Duration::from_secs(180);
         let ready = || *state().lock().unwrap() = State::Ready(1);
         let is = |idle: bool| assert_eq!(matches!(*state().lock().unwrap(), State::Idle), idle, "{:?}", state().lock().unwrap());
+        let card = |here: bool| {
+            CARD_KNOWN.store(true, Ordering::SeqCst);
+            CARD_HERE.store(here, Ordering::SeqCst);
+            ON_CPU.store(false, Ordering::SeqCst);
+        };
+        card(true);
+        // never measured, slow last time, or loaded without the card: kept
+        for last in [None, Some((12_500, true)), Some((1_800, false))] {
+            *LAST_LOAD.lock().unwrap() = last;
+            ready();
+            idle_tick_with(&s, false, Duration::MAX, true, Duration::ZERO);
+            is(false);
+        }
+        *LAST_LOAD.lock().unwrap() = Some((1_800, true));
+        card(false); // the card went away since
+        idle_tick_with(&s, false, Duration::MAX, true, Duration::ZERO);
+        is(false);
+        // the switch still wins: it stops a slow one too
+        idle_tick_with(&Settings { free_idle_memory: true, ..s.clone() }, false, Duration::ZERO, true, Duration::ZERO);
+        is(true);
+        // stopped for memory, then the card goes: loaded again ahead of use
+        idle_tick_with(&s, false, Duration::MAX, true, m);
+        assert!(!matches!(*state().lock().unwrap(), State::Idle));
+        std::thread::sleep(Duration::from_millis(100));
+        card(true);
         ready();
         touch();
         idle_tick_with(&s, false, Duration::MAX, true, m);
@@ -743,6 +791,8 @@ mod tests {
         is(false); // memory is back: loaded again
         std::thread::sleep(Duration::from_millis(100));
         *state().lock().unwrap() = State::NotStarted;
+        *LAST_LOAD.lock().unwrap() = None;
+        assert!(quick_to_reload(Some((3_999, true)), true) && !quick_to_reload(Some((4_000, true)), true));
     }
 
     #[test]
