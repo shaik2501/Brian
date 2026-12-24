@@ -10,7 +10,6 @@ use egui::{RichText, Ui};
 pub fn apply_general(edit: &Settings, live: &mut Settings) {
     live.appearance = edit.appearance.clone();
     live.model = edit.model.clone();
-    live.always_on_top_while_running = edit.always_on_top_while_running;
     live.instant_commands = edit.instant_commands;
     live.hybrid = edit.hybrid;
     live.local_verify = edit.local_verify;
@@ -244,10 +243,9 @@ pub fn general(ui: &mut Ui, c: &mut SettingsCtx, acts: &mut Vec<SAct>) {
             ui.selectable_value(&mut e.where_brian_works, "other".to_string(), "Always the other screen");
         });
     });
-    style::toggle_row(ui, "Shrink to a corner bar while running", "", &mut e.always_on_top_while_running);
     style::toggle_row(ui, "Reduce motion", "", c.reduce_motion);
     style::toggle_row(ui, "Run simple commands instantly", "Open, switch and scroll without asking Gemini.", &mut e.instant_commands);
-    style::toggle_row(ui, "Watch the screen for faster steps", "Keeps track of the window in memory during a job, while listening, and for a minute after.", &mut e.hybrid);
+    style::toggle_row(ui, "Hybrid mode: watch the screen for faster steps", "Keeps track of the window in memory during a job, while listening, and for a minute after.", &mut e.hybrid);
     style::toggle_row(ui, "Verify results on this computer", "Before asking Gemini again.", &mut e.local_verify);
     style::toggle_row(ui, "Pause when I use Brian's window", "The window Brian is working in.", &mut e.pause_on_input);
     style::toggle_row(ui, "Use a stronger model when stuck", "A stronger free model, for a moment, when a step keeps failing.", &mut e.smart_when_stuck);
@@ -420,10 +418,9 @@ mod tests {
 
     #[test]
     fn every_toggle_saves_the_setting_its_tick_box_saved() {
-        let fields: [(&str, fn(&Settings) -> bool); 8] = [
-            ("Shrink to a corner bar while running", |s| s.always_on_top_while_running),
+        let fields: [(&str, fn(&Settings) -> bool); 7] = [
             ("Run simple commands instantly", |s| s.instant_commands),
-            ("Watch the screen for faster steps", |s| s.hybrid),
+            ("Hybrid mode: watch the screen for faster steps", |s| s.hybrid),
             ("Verify results on this computer", |s| s.local_verify),
             ("Pause when I use Brian's window", |s| s.pause_on_input),
             ("Use a stronger model when stuck", |s| s.smart_when_stuck),

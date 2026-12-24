@@ -43,7 +43,7 @@ pub fn run(settings: Settings, instance: crate::single::Instance) -> anyhow::Res
         egui::IconData { rgba, width: 128, height: 128 }
     };
     let mut viewport = egui::ViewportBuilder::default().with_title("Brian").with_inner_size([900.0, 760.0]).with_min_inner_size([380.0, 480.0]).with_icon(icon);
-    // never "active" to winit: it would activate the window again on every later change (the corner bar, a reveal).
+    // never "active" to winit: it would activate the window again on every later change (a reveal).
     // A normal launch asks for the focus once instead (see `launch_focus`).
     viewport = viewport.with_active(false);
     if let Some((x, y)) = test_window_at() {
@@ -119,12 +119,6 @@ enum Why {
 /// Whether the main window may take the keyboard focus: only when the user asked to see it.
 fn may_activate(why: Why) -> bool {
     matches!(why, Why::Launch | Why::Tray | Why::Bubble | Why::SecondLaunch)
-}
-
-/// Whether the corner bar may be put up or taken down now. Not on a minimised window: showing it without the focus
-/// would bring it back up, so the change waits until the user restores it.
-fn corner_change(want: bool, compact: bool, minimized: bool) -> bool {
-    want != compact && !minimized
 }
 
 /// The main window (0 before it exists).
@@ -311,16 +305,6 @@ impl BrianApp {
     }
 }
 
-/// A main-window size that is safe to send: finite, at least the minimum, at most the monitor.
-pub fn sane_main_size(s: Vec2, monitor: Vec2) -> Option<Vec2> {
-    if !s.x.is_finite() || !s.y.is_finite() || s.x < 1.0 || s.y < 1.0 {
-        return None;
-    }
-    let mx = if monitor.x.is_finite() && monitor.x > 0.0 { monitor.x } else { 4000.0 };
-    let my = if monitor.y.is_finite() && monitor.y > 0.0 { monitor.y } else { 4000.0 };
-    Some(Vec2::new(s.x.clamp(380.0f32.min(mx), mx), s.y.clamp(480.0f32.min(my), my)))
-}
-
 fn capture_allowed() -> bool {
     // Developer switch: BRIAN_ALLOW_CAPTURE=1 keeps the window visible to screenshots/recordings.
     std::env::var("BRIAN_ALLOW_CAPTURE").is_ok_and(|v| v == "1")
@@ -493,9 +477,6 @@ struct BrianApp {
     test_msg: Option<(bool, String)>,
     window_hidden: bool,
     quitting: bool,
-    // compact mode
-    compact: bool,
-    restore: Option<(Vec2, Option<Pos2>)>,
 }
 
 impl BrianApp {
@@ -604,10 +585,8 @@ impl BrianApp {
             models_res: Arc::new(Mutex::new(None)),
             testing: false,
             test_msg: None,
-            compact: false,
             window_hidden: false,
             quitting: false,
-            restore: None,
             mic_open: recording,
             slow_said: false,
             listening: None,
@@ -1220,7 +1199,7 @@ impl BrianApp {
             let away = !window_visible() || window_minimized();
             quiet_restore();
             if away {
-                quiet_raise(self.compact);
+                quiet_raise(false);
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -1364,10 +1343,6 @@ impl BrianApp {
                 self.say(LineKind::Permission, "Okay, going ahead.");
             }
         }
-    }
-
-    fn confirm_info<'a>(&'a self, hint: &'a str) -> Option<ConfirmInfo<'a>> {
-        self.confirm.as_ref().map(|(id, d, r)| ConfirmInfo { id: *id, desc: d, remember: r.as_deref(), hint })
     }
 
     fn apply_acts(&mut self, acts: Vec<UiAct>) {
@@ -1801,40 +1776,6 @@ impl BrianApp {
         }
     }
 
-    fn update_compact(&mut self, ctx: &egui::Context) {
-        let want = self.busy && self.settings.read().unwrap().always_on_top_while_running;
-        if !corner_change(want, self.compact, window_minimized()) {
-            return;
-        }
-        if want {
-            // winit would leave a maximised window with SW_RESTORE, which takes the focus
-            quiet_restore();
-            self.compact = true;
-            let (inner, outer) = ctx.input(|i| {
-                let vp = i.viewport();
-                (vp.inner_rect.map(|r| r.size()), vp.outer_rect.map(|r| r.min))
-            });
-            let mon = ctx.input(|i| i.viewport().monitor_size).unwrap_or(Vec2::new(1920.0, 1080.0));
-            let outer = outer.filter(|p| p.x.is_finite() && p.y.is_finite() && p.x > -20000.0 && p.x < 20000.0 && p.y > -20000.0 && p.y < 20000.0);
-            self.restore = Some((inner.and_then(|s| sane_main_size(s, mon)).unwrap_or(Vec2::new(560.0, 720.0)), outer));
-            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(420.0, 170.0)));
-            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(Pos2::new(mon.x - 420.0 - 12.0, 12.0)));
-        } else {
-            self.compact = false;
-            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
-            let mon = ctx.input(|i| i.viewport().monitor_size).unwrap_or(Vec2::new(1920.0, 1080.0));
-            if let Some((size, pos)) = self.restore.take() {
-                if let Some(s) = sane_main_size(size, mon) {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(s));
-                }
-                if let Some(p) = pos {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(p));
-                }
-            }
-        }
-    }
-
     fn tick_meter(&mut self) {
         let target = if let Some(r) = self.recorder.as_ref() {
             (r.level() * 4.0).clamp(0.0, 1.0)
@@ -1953,27 +1894,6 @@ impl BrianApp {
         }
         self.apply_acts(acts);
         self.question_panel(ui);
-    }
-
-    fn compact_ui(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(&self.status).size(16.0));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if view::button(ui, "Stop", view::Btn::Secondary, Some(view::Icon::Square), true, Some(88.0)).clicked() {
-                    self.stop_task();
-                }
-            });
-        });
-        let mut acts = Vec::new();
-        let hint = self.perm_note.clone().unwrap_or_else(|| self.card_hint_line());
-        if let Some(cf) = self.confirm_info(&hint) {
-            view::permission_card(ui, &cf, &mut acts);
-        }
-        self.question_panel(ui);
-        if let Some(r) = self.log.iter().rev().find(|r| !matches!(r.kind, Kind::Latency)) {
-            ui.add(egui::Label::new(RichText::new(&r.text).color(MUTED())).truncate());
-        }
-        self.apply_acts(acts);
     }
 
     fn set_mode(&mut self, mode: PermMode) {
@@ -2432,9 +2352,6 @@ impl eframe::App for BrianApp {
         ctx.all_styles_mut(|s| s.animation_time = motion);
         self.bubble_tick(ctx);
         self.box_tick(ctx);
-        if !self.window_hidden {
-            self.update_compact(ctx);
-        }
         self.tick_meter();
         self.export_tick(ctx);
         self.usage_alert_tick();
@@ -2458,10 +2375,6 @@ impl eframe::App for BrianApp {
             view::pal::choose(&want);
             view::apply_theme(ctx);
             self.theme_applied = want;
-        }
-        if self.compact {
-            egui::CentralPanel::default().frame(egui::Frame::new().fill(BG()).inner_margin(egui::Margin::same(MARGIN as i8))).show(root, |ui| self.compact_ui(ui));
-            return;
         }
         use crate::pages::Page;
         if !self.setup_showing() {
@@ -2582,15 +2495,6 @@ mod close_tests {
         let line = || ("Gemini today: 1 / 500".to_string(), Level::Normal);
         assert!(sidebar_line(Page::Home, line()).0.is_empty());
         assert_eq!(sidebar_line(Page::Activity, line()).0, "Gemini today: 1 / 500");
-    }
-
-    #[test]
-    fn main_size_is_sane() {
-        let mon = Vec2::new(1920.0, 1080.0);
-        assert_eq!(sane_main_size(Vec2::new(f32::NAN, 700.0), mon), None);
-        assert_eq!(sane_main_size(Vec2::new(0.0, 0.0), mon), None);
-        assert_eq!(sane_main_size(Vec2::new(99999.0, 99999.0), mon), Some(mon));
-        assert_eq!(sane_main_size(Vec2::new(560.0, 720.0), mon), Some(Vec2::new(560.0, 720.0)));
     }
 }
 
@@ -2835,16 +2739,6 @@ mod answer_tests {
         for why in [Why::Card, Why::Question, Why::JobStart, Why::JobEnd] {
             assert!(!may_activate(why), "{why:?}");
         }
-    }
-
-    #[test]
-    fn the_corner_bar_waits_for_a_minimised_window() {
-        assert!(corner_change(true, false, false), "job start");
-        assert!(corner_change(false, true, false), "job end");
-        assert!(!corner_change(true, false, true), "not put up while minimised");
-        assert!(!corner_change(false, true, true), "not taken down while minimised");
-        assert!(!corner_change(true, true, false));
-        assert!(!corner_change(false, false, false));
     }
 
     #[test]
