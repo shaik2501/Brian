@@ -179,6 +179,19 @@ pub fn per_minute() -> usize {
     })
 }
 
+/// Gemini requests made today, all models: the "used" of "Gemini today: x / 500".
+pub fn requests_today() -> u64 {
+    let day = today_key();
+    with(|l| l.store.today(&day).values().map(|c| c.requests).sum())
+}
+
+/// The two limits of Settings > General > "Gemini limits". They say what AI Studio shows for the project and drive
+/// the footer line and the 80 % notice; the pacing between requests is `rpm_limit`, which is separate.
+pub fn set_limits(s: &mut crate::settings::Settings, per_minute: u32, per_day: u32) {
+    s.usage_rpm = per_minute.clamp(1, 100_000);
+    s.usage_rpd = per_day.clamp(1, 10_000_000);
+}
+
 pub fn tokens_today() -> u64 {
     let day = today_key();
     with(|l| l.store.total_tokens_today(&day))
@@ -233,6 +246,13 @@ mod tests {
         assert_eq!(s.local["2026-12-22"], 1);
         assert_eq!(left_today(37, 500), 463);
         assert_eq!(left_today(600, 500), 0);
+    }
+
+    #[test]
+    fn limits_are_kept_in_range() {
+        let mut s = crate::settings::Settings::default();
+        set_limits(&mut s, 0, 20_000_000);
+        assert_eq!((s.usage_rpm, s.usage_rpd, s.rpm_limit), (1, 10_000_000, 15));
     }
 
     #[test]
