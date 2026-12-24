@@ -3232,6 +3232,10 @@ fn short(s: &str) -> String {
 /// Most older steps listed in the "Earlier steps" note; the rest are only counted, so late rounds stay small.
 const MAX_LISTED_STEPS: usize = 15;
 
+fn text_fields(elems: &[uia::Elem]) -> Vec<&str> {
+    elems.iter().filter(|e| matches!(e.ctype, "Edit" | "ComboBox")).map(|e| e.name.as_str()).collect()
+}
+
 fn trim_history(contents: &mut Vec<Value>, keep: usize, summaries: &[String]) {
     let keep = keep.max(1);
     if contents.len() < 3 {
@@ -3734,6 +3738,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
     let mut done_rejected = false;
     let mut play_rejected = false;
     let mut recent_acts: Vec<crate::clickguard::ActionEvt> = Vec::new();
+    let mut clicks = crate::clickguard::ClickJob::default();
     let mut state_rounds = 0u32;
     let mut commit_unchanged: Option<String> = None;
     let mut commit_rounds = 0u32;
@@ -4153,25 +4158,25 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                     a => a,
                 };
                 // a click by coordinates that names a listed control but lands outside it: click the control instead
-                let missed: Option<crate::clickguard::Redirect> = match (&action, direct) {
+                let missed: Option<crate::clickguard::ClickPlan> = match (&action, direct) {
                     (Action::Click { x, y, button, count, target }, None) if button == "left" && *count == 1 && !target.trim().is_empty() => {
                         let (px, py) = input::to_px(*x, *y, frame.screen_x, frame.screen_y, frame.screen_w, frame.screen_h);
-                        let list: Vec<(crate::clickguard::Rect, &str)> = elems.iter().map(|e| (e.rect, e.name.as_str())).collect();
-                        Some(crate::clickguard::redirect(&list, target, px, py))
+                        let list: Vec<(crate::clickguard::Rect, &str, &str)> = elems.iter().map(|e| (e.rect, e.ctype, e.name.as_str())).collect();
+                        let ids: Vec<usize> = elems.iter().map(|e| e.id).collect();
+                        Some(clicks.plan(&list, &ids, target, px, py, step))
                     }
                     _ => None,
                 };
                 match missed {
-                    Some(crate::clickguard::Redirect::To(i)) => {
+                    Some(crate::clickguard::ClickPlan::To(i)) => {
                         em.log(format!("The click missed '{}'; clicking that control instead", elems[i].name));
                         direct = Some(i);
                         let (nx, ny) = norm_xy(&frame, elems[i].cx, elems[i].cy);
                         action = Action::Click { x: nx, y: ny, button: "left".into(), count: 1, target: elems[i].name.clone() };
                     }
-                    Some(crate::clickguard::Redirect::Ask(v)) => {
-                        let ids: Vec<String> = v.iter().map(|i| format!("{} (id {})", elems[*i].name, elems[*i].id)).collect();
-                        em.log("A click named a control that exists several times; asking the model which");
-                        responses.push(fr(name, &format!("not clicked: several controls match that name: {}. Say which one and use click_element with its id.", ids.join(", ")), None));
+                    Some(crate::clickguard::ClickPlan::Say(msg)) => {
+                        em.log("A click was not moved onto the control it names; telling the model");
+                        responses.push(fr(name, &msg, None));
                         step_problem = true;
                         continue;
                     }
@@ -4714,6 +4719,12 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                     _ => None,
                 };
                 match verdict {
+                    Some((brain::TargetVerdict::Switch(id), _)) if elems.iter().any(|e| e.id == id && crate::clickguard::never_redirect_to(&e.name)) => {
+                        em.log("Refused click: the element under the point is not the one described");
+                        step_problem = true;
+                        responses.push(fr(name, &format!("not clicked: the point is not on the control you described. If you mean it, use click_element with id {id}."), None));
+                        continue;
+                    }
                     Some((brain::TargetVerdict::Switch(id), under)) => {
                         if let (Some(i), Action::Click { button, count, target: old, .. }) = (elems.iter().position(|e| e.id == id), action.clone()) {
                             let (nx, ny) = norm_xy(&frame, elems[i].cx, elems[i].cy);
@@ -4733,6 +4744,18 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                         continue;
                     }
                     _ => {}
+                }
+                // the form this control opened earlier is still there: say so instead of opening another
+                let press_name: String = match &action {
+                    Action::Click { button, .. } if button == "left" => direct.map(|i| elems[i].name.clone()).or_else(|| real_under.as_ref().map(|p| p.1.clone())).unwrap_or_default(),
+                    _ => String::new(),
+                };
+                if let Some(msg) = clicks.already_open(&press_name, &text_fields(&elems), &sess.user_text) {
+                    em.log("Not pressed: the form it opened is still there");
+                    em.send(AgentEvent::Action { step, desc: format!("{desc} (not pressed: already open)"), ok: false, ms: 0 });
+                    step_problem = true;
+                    responses.push(fr(name, &msg, None));
+                    continue;
                 }
                 // the user took over the mouse or keyboard, or spoke a correction: hold, then look again before acting
                 match user_gate(sh, em, &mut sess, &mut pause, &mut input_seen, orig_s.pause_on_input) {
@@ -5213,6 +5236,9 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                 recent_acts.push(crate::clickguard::ActionEvt { typed: if let Action::TypeText { text, .. } = &action { Some(text.clone()) } else { None }, ok });
                 if let Action::TypeText { text, .. } = &action {
                     sess.note_type(text, ok);
+                }
+                if ok {
+                    clicks.pressed(&press_name, &text_fields(&elems), step);
                 }
                 if let Err(e) = &r {
                     // an app that does not exist: end the job with the plain question, the user answers it next
@@ -5717,6 +5743,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
         let (ne, ems, etext) = gather_elems(s, em, &frame);
         elems = ne;
         elem_ms = ems;
+        clicks.looked(&text_fields(&elems));
         strip_old_media(&mut contents);
         let mut up = responses;
         up.push(image_part(&frame));
