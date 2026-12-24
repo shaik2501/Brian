@@ -137,7 +137,7 @@ mod after26_tests {
         assert_eq!(s.iter().filter(|x| !x.0.starts_with("setup-")).count(), 2 + crate::pages::Page::TOP.len() - 1 + crate::view::Section::ALL.len());
         assert!(s.iter().any(|x| x.3 && x.0 == "setup-speech-downloading") && s.iter().any(|x| x.0 == "setup-ready-done"));
         assert!(s.iter().any(|x| x.3 && x.0 == "first-run"));
-        assert!(s.iter().any(|x| x.0 == "settings-advanced"));
+        assert!(!s.iter().any(|x| x.0 == "settings-advanced" || x.0 == "usage"), "both are gone");
         assert_eq!(s.iter().any(|x| x.0 == "remote-control"), cfg!(feature = "remote"));
     }
 

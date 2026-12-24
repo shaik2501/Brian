@@ -212,7 +212,7 @@ static TOUR_SHOT: std::sync::Mutex<Option<std::sync::Arc<egui::ColorImage>>> = s
 pub fn tour_stops() -> Vec<(String, crate::pages::Page, view::Section, bool)> {
     use crate::pages::Page;
     let mut v = vec![("first-run".to_string(), Page::Home, view::Section::General, true), ("home".to_string(), Page::Home, view::Section::General, false)];
-    for p in [Page::Activity, Page::Usage, #[cfg(feature = "remote")] Page::Remote] {
+    for p in [Page::Activity, #[cfg(feature = "remote")] Page::Remote] {
         v.push((p.label().to_lowercase().replace(' ', "-"), p, view::Section::General, false));
     }
     for s in view::Section::ALL {
@@ -471,7 +471,6 @@ struct BrianApp {
     notice: Option<(bool, String, Option<std::path::PathBuf>, Instant)>,
     /// a save of the activity list that is running
     export_rx: Option<std::sync::mpsc::Receiver<Result<std::path::PathBuf, String>>>,
-    usage_limits: (u32, u32),
     alert_at: Option<Instant>,
     setup: setup_screen::SetupUi,
     vad: Option<crate::vad::EndDetector>,
@@ -587,7 +586,6 @@ impl BrianApp {
             job_from: 0,
             notice: None,
             export_rx: None,
-            usage_limits: (0, 0),
             alert_at: None,
             setup: Default::default(),
             vad: None,
@@ -1106,17 +1104,16 @@ impl BrianApp {
     fn set_bubble(&mut self, on: bool, pos: Option<(i32, i32)>) {
         self.bubble_on = on;
         self.bubble.set_open(on);
-        let mut s = self.settings.read().unwrap().clone();
-        s.bubble = on;
-        if pos.is_some() {
-            s.bubble_pos = pos;
-        }
-        let _ = s.save();
+        let _ = Settings::change(&self.settings, |s| {
+            s.bubble = on;
+            if pos.is_some() {
+                s.bubble_pos = pos;
+            }
+        });
         self.edit.bubble = on;
         if pos.is_some() {
             self.edit.bubble_pos = pos;
         }
-        *self.settings.write().unwrap() = s;
     }
 
     fn bubble_tick(&mut self, ctx: &egui::Context) {
@@ -1265,18 +1262,12 @@ impl BrianApp {
         match h.commit_capture(hk) {
             Ok(()) => {
                 let spec = crate::hotkey::format_hotkey(&hk);
-                let mut s = self.settings.read().unwrap().clone();
-                s.push_to_talk = spec.clone();
-                match s.save() {
+                match Settings::change(&self.settings, |s| s.push_to_talk = spec.clone()) {
                     Ok(()) => {
                         self.edit.push_to_talk = spec.clone();
-                        *self.settings.write().unwrap() = s;
                         self.pick_msg = Some((true, format!("Talk key is now {}.", crate::hotkey::display_hotkey(&spec))));
                     }
-                    Err(e) => {
-                        *self.settings.write().unwrap() = s;
-                        self.pick_msg = Some((false, format!("The key works, but saving failed: {e}")));
-                    }
+                    Err(e) => self.pick_msg = Some((false, format!("The key works, but saving failed: {e}"))),
                 }
             }
             Err(e) => self.pick_msg = Some((false, e)),
@@ -1453,10 +1444,6 @@ impl BrianApp {
                 self.hist = crate::history::load();
                 self.hist_at = Some(Instant::now());
             }
-            Page::Usage => {
-                let s = self.settings.read().unwrap();
-                self.usage_limits = (s.usage_rpm, s.usage_rpd);
-            }
             Page::Setup => {
                 if self.page != Page::Setup {
                     self.setup.open_page();
@@ -1619,26 +1606,6 @@ impl BrianApp {
         if let Some(line) = crate::usage::alert(rpd) {
             self.show_text(BoxKind::Progress, &line);
             self.say(LineKind::Done, "Heads up, I have used most of today's Gemini requests.");
-        }
-    }
-
-    fn usage_screen(&mut self, ui: &mut egui::Ui) {
-        let (engine, rpm, rpd) = {
-            let s = self.settings.read().unwrap();
-            (s.vision_engine.clone(), s.usage_rpm, s.usage_rpd)
-        };
-        let now = crate::memory::Now::system();
-        let day = crate::usage::day_key(now.unix, now.tz_min);
-        let store = crate::usage::snapshot();
-        let v = crate::pages::UsageView { mem: crate::memmon::snapshot(), store: &store, month: day[..7].to_string(), today: day, per_minute: crate::usage::per_minute(), rpm, rpd, last_429: store.last_429.map(|t| crate::history::when(t, now.tz_min)), engine: &engine };
-        let mut limits = self.usage_limits;
-        let act = crate::pages::usage_page(ui, &v, &mut limits);
-        self.usage_limits = limits;
-        if let Some(crate::pages::UsageAct::SaveLimits(a, b)) = act {
-            let mut s = self.settings.write().unwrap();
-            s.usage_rpm = a;
-            s.usage_rpd = b;
-            let _ = s.save();
         }
     }
 
@@ -2007,26 +1974,23 @@ impl BrianApp {
     }
 
     fn set_mode(&mut self, mode: PermMode) {
-        let mut s = self.settings.read().unwrap().clone();
-        s.permission_mode = mode.as_str().into();
-        let _ = s.save();
-        self.edit.permission_mode = s.permission_mode.clone();
-        *self.settings.write().unwrap() = s;
+        let _ = Settings::change(&self.settings, |s| s.permission_mode = mode.as_str().into());
+        self.edit.permission_mode = mode.as_str().into();
     }
 
     fn apply_voice_now(&mut self) {
-        let mut s = self.settings.read().unwrap().clone();
-        s.mic_device = self.edit.mic_device.clone();
-        s.free_idle_memory = self.edit.free_idle_memory;
-        s.speak_replies = self.edit.speak_replies;
-        s.voice_name = self.edit.voice_name.clone();
-        s.voice_speed = self.edit.voice_speed;
-        s.voice_volume = self.edit.voice_volume;
-        if !s.speak_replies {
+        let e = self.edit.clone();
+        if !e.speak_replies {
             self.stop_voice();
         }
-        let _ = s.save();
-        *self.settings.write().unwrap() = s;
+        let _ = Settings::change(&self.settings, |s| {
+            s.mic_device = e.mic_device;
+            s.free_idle_memory = e.free_idle_memory;
+            s.speak_replies = e.speak_replies;
+            s.voice_name = e.voice_name;
+            s.voice_speed = e.voice_speed;
+            s.voice_volume = e.voice_volume;
+        });
     }
 
     fn settings_screen(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -2097,14 +2061,12 @@ impl BrianApp {
         for a in acts {
             match a {
                 SAct::GeneralChanged => {
-                    let mut new = self.settings.read().unwrap().clone();
-                    crate::settings_rows::apply_general(&self.edit, &mut new);
-                    let (ok, said) = match new.save() {
+                    let (ok, said) = match Settings::change(&self.settings, |live| crate::settings_rows::apply_general(&self.edit, live)) {
                         Ok(()) => (true, "Saved".to_string()),
                         Err(e) => (false, format!("Could not save: {e}")),
                     };
-                    self.agent.apply_settings(&new);
-                    *self.settings.write().unwrap() = new;
+                    let now = self.settings.read().unwrap().clone();
+                    self.agent.apply_settings(&now);
                     self.notice = Some((ok, said, None, Instant::now()));
                 }
                 SAct::Close => {
@@ -2125,23 +2087,11 @@ impl BrianApp {
                     });
                 }
                 SAct::Save => {
-                    let mut new = self.edit.clone();
-                    {
-                        let live = self.settings.read().unwrap();
-                        new.permission_mode = live.permission_mode.clone();
-                        new.allowed = live.allowed.clone();
-                        new.push_to_talk = live.push_to_talk.clone();
-                        new.bubble_pos = live.bubble_pos;
-                        new.onboarded = live.onboarded;
-                        crate::keys::keep_live(&mut new, &live);
-                        new.tools_dir = live.tools_dir.clone();
-                        new.setup_later = live.setup_later.clone();
-                        new.setup_mic_ok = live.setup_mic_ok;
-                    }
-                    match new.save() {
+                    let edit = self.edit.clone();
+                    match Settings::change(&self.settings, |live| *live = saved_page(edit, live)) {
                         Ok(()) => {
-                            self.agent.apply_settings(&new);
-                            *self.settings.write().unwrap() = new;
+                            let now = self.settings.read().unwrap().clone();
+                            self.agent.apply_settings(&now);
                             self.save_msg = Some((true, "Saved".into()));
                         }
                         Err(err) => self.save_msg = Some((false, format!("Failed: {err}"))),
@@ -2158,24 +2108,19 @@ impl BrianApp {
                     self.set_mode(PermMode::Bypass);
                 }
                 SAct::RemoveAllowed(i) => {
-                    let mut s = self.settings.read().unwrap().clone();
-                    if i < s.allowed.len() {
-                        s.allowed.remove(i);
-                    }
-                    let _ = s.save();
-                    self.edit.allowed = s.allowed.clone();
-                    *self.settings.write().unwrap() = s;
+                    let _ = Settings::change(&self.settings, |s| {
+                        if i < s.allowed.len() {
+                            s.allowed.remove(i);
+                        }
+                    });
+                    self.edit.allowed = self.settings.read().unwrap().allowed.clone();
                 }
                 SAct::ClearAllowed => {
-                    let mut s = self.settings.read().unwrap().clone();
-                    s.allowed.clear();
-                    let _ = s.save();
+                    let _ = Settings::change(&self.settings, |s| s.allowed.clear());
                     self.edit.allowed.clear();
-                    *self.settings.write().unwrap() = s;
                 }
                 SAct::VoiceChanged => self.apply_voice_now(),
                 SAct::PlaySample => self.play_sample(),
-                SAct::ShowSetup => self.go_page(crate::pages::Page::Setup),
                 SAct::ChangeKey => self.change_key(),
                 SAct::MemEditFact(id, t) => {
                     if let Err(e) = self.agent.memory().ui_edit_fact(&crate::memory::UiAction::from_memory_page(), id, &t, &crate::memory::Now::system()) {
@@ -2376,10 +2321,7 @@ impl BrianApp {
                     crate::runlog::line("window hidden to tray");
                     let shown = self.settings.read().unwrap_or_else(|e| e.into_inner()).hide_note_shown;
                     if crate::tray::note_due(shown, crate::tray::ok()) {
-                        let mut s = self.settings.read().unwrap_or_else(|e| e.into_inner()).clone();
-                        s.hide_note_shown = true;
-                        let _ = s.save();
-                        *self.settings.write().unwrap_or_else(|e| e.into_inner()) = s;
+                        let _ = Settings::change(&self.settings, |s| s.hide_note_shown = true);
                         crate::tray::notify(crate::tray::NOTE_TEXT);
                     }
                 }
@@ -2530,9 +2472,7 @@ impl eframe::App for BrianApp {
                 match a {
                     crate::nav::SideAct::Go(p) => self.go_page(p),
                     crate::nav::SideAct::ToggleCollapse => {
-                        let mut s = self.settings.write().unwrap();
-                        s.sidebar_collapsed = !s.sidebar_collapsed;
-                        let _ = s.save();
+                        let _ = Settings::change(&self.settings, |s| s.sidebar_collapsed = !s.sidebar_collapsed);
                     }
                 }
             }
@@ -2541,7 +2481,6 @@ impl eframe::App for BrianApp {
             _ if self.setup_showing() => self.onboarding_screen(ui),
             Page::Settings => self.settings_screen(ui, ctx),
             Page::Activity => self.activity_screen(ui),
-            Page::Usage => self.usage_screen(ui),
             #[cfg(feature = "remote")]
             Page::Remote => self.remote_screen(ui),
             Page::Setup => {
@@ -2571,6 +2510,21 @@ impl eframe::App for BrianApp {
             }
         }
     }
+}
+
+/// What a page's Save writes: its copy of the settings, with everything that is changed elsewhere taken from the
+/// live ones (the keys above all: an older copy never brings back a removed or refused key).
+pub(super) fn saved_page(mut new: Settings, live: &Settings) -> Settings {
+    new.permission_mode = live.permission_mode.clone();
+    new.allowed = live.allowed.clone();
+    new.push_to_talk = live.push_to_talk.clone();
+    new.bubble_pos = live.bubble_pos;
+    new.onboarded = live.onboarded;
+    crate::keys::keep_live(&mut new, live);
+    new.tools_dir = live.tools_dir.clone();
+    new.setup_later = live.setup_later.clone();
+    new.setup_mic_ok = live.setup_mic_ok;
+    new
 }
 
 /// The page a request for `p` leads to: while the first run shows there is no other one.
@@ -2604,6 +2558,27 @@ fn page_area() -> egui::CentralPanel {
 #[cfg(test)]
 mod close_tests {
     use super::*;
+
+    #[test]
+    fn an_older_copy_of_the_settings_never_brings_back_a_removed_or_refused_key() {
+        use crate::keys;
+        let mut live = Settings::default();
+        keys::add(&mut live, "Main key", "made-up-key-AAAA1111").unwrap();
+        let second = keys::add(&mut live, "Spare", "made-up-key-BBBB2222").unwrap();
+        let page = live.clone();
+        keys::remove(&mut live, second, None).unwrap();
+        let first = live.key_id;
+        keys::record_check(&mut live, first, &crate::setup::KeyCheck::WrongKey, 5);
+        // the Save button's way and General's way
+        let saved = saved_page(page.clone(), &live);
+        let mut general = live.clone();
+        crate::settings_rows::apply_general(&page, &mut general);
+        for s in [saved, general] {
+            let rows = keys::rows(&s);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].state, keys::KeyState::Refused);
+        }
+    }
 
     #[test]
     fn main_size_is_sane() {
@@ -2659,8 +2634,7 @@ pub fn ui_preview(dir: &str) -> anyhow::Result<()> {
             ("settings-voice", Section::Voice, PickView::Idle, None, "F9"),
             ("settings-permissions", Section::Permissions, PickView::Idle, None, "F9"),
             ("settings-bubble", Section::Bubble, PickView::Idle, None, "F9"),
-            ("settings-advanced", Section::Advanced, PickView::Idle, None, "F9"),
-        ] {
+                    ] {
             let img = render_settings(&mut r, w, h, ppp, sec, pick, msg, label);
             if name == "settings-general" && ppp == 1.0 {
                 if let Some(rc) = r.ctx.data(|d| d.get_temp::<Rect>(egui::Id::new("rect_talk_key"))) {

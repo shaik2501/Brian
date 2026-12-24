@@ -431,11 +431,10 @@ pub enum Section {
     Rules,
     Connectors,
     Skills,
-    Advanced,
 }
 
 impl Section {
-    pub const ALL: [Section; 9] = [Section::General, Section::Voice, Section::Permissions, Section::Bubble, Section::Memory, Section::Rules, Section::Connectors, Section::Skills, Section::Advanced];
+    pub const ALL: [Section; 8] = [Section::General, Section::Voice, Section::Permissions, Section::Bubble, Section::Memory, Section::Rules, Section::Connectors, Section::Skills];
     pub fn label(&self) -> &'static str {
         match self {
             Section::General => "General",
@@ -446,7 +445,6 @@ impl Section {
             Section::Rules => "Rules",
             Section::Connectors => "Connectors",
             Section::Skills => "Skills",
-            Section::Advanced => "Advanced",
         }
     }
 }
@@ -547,7 +545,6 @@ pub enum SAct {
     TalkReset,
     TalkWarnYes,
     TalkWarnNo,
-    ShowSetup,
     ChangeKey,
     ForgetRecent,
     MemEditFact(u64, String),
@@ -652,7 +649,6 @@ fn section_body(ui: &mut Ui, s: Section, c: &mut SettingsCtx, h: f32, acts: &mut
             Section::Rules => rules_section(ui, c),
             Section::Connectors => crate::connpages::connectors_section(ui),
             Section::Skills => crate::connpages::skills_section(ui),
-            Section::Advanced => advanced(ui, c, acts),
         }
     });
 }
@@ -1027,6 +1023,7 @@ fn memory_section(ui: &mut Ui, c: &mut SettingsCtx, acts: &mut Vec<SAct>) {
             }
         }
     });
+    crate::memory_routines::settings_memory_routines(ui, c);
 }
 
 fn voice(ui: &mut Ui, c: &mut SettingsCtx, acts: &mut Vec<SAct>) {
@@ -1108,106 +1105,6 @@ fn bubble_section(ui: &mut Ui, c: &mut SettingsCtx, acts: &mut Vec<SAct>) {
     egui::ComboBox::from_id_salt("cursor_mode").selected_text(if e.cursor_mode == "real" { "Use my mouse" } else { "Own cursor" }).show_ui(ui, |ui| {
         ui.selectable_value(&mut e.cursor_mode, "own".to_string(), "Own cursor");
         ui.selectable_value(&mut e.cursor_mode, "real".to_string(), "Use my mouse");
-    });
-}
-
-fn advanced(ui: &mut Ui, c: &mut SettingsCtx, acts: &mut Vec<SAct>) {
-    let e = &mut *c.edit;
-    field(ui, "Thinking");
-    egui::ComboBox::from_id_salt("thinking").selected_text(e.thinking.clone()).show_ui(ui, |ui| {
-        for o in ["off", "minimal", "low"] {
-            ui.selectable_value(&mut e.thinking, o.to_string(), o);
-        }
-    });
-    field(ui, "Monitor");
-    egui::ComboBox::from_id_salt("monitor").selected_text(e.monitor.clone()).show_ui(ui, |ui| {
-        for o in ["follow", "primary", "all"] {
-            ui.selectable_value(&mut e.monitor, o.to_string(), o);
-        }
-    });
-    field(ui, "Stop key");
-    ui.add(egui::TextEdit::singleline(&mut e.stop_key).desired_width(160.0).margin(Vec2::new(S3, 8.0)));
-    ui.add_space(S1);
-    field(ui, "Log (technical trace for troubleshooting, stays on this computer)");
-    egui::ComboBox::from_id_salt("loglevel").selected_text(e.log_level.clone()).show_ui(ui, |ui| {
-        for o in ["off", "normal", "verbose"] {
-            ui.selectable_value(&mut e.log_level, o.to_string(), o);
-        }
-    });
-    ui.checkbox(&mut e.log_transcripts, "Write what I say into the log (off by default)");
-    ui.checkbox(&mut e.log_commands, "Write typed commands and typed text into the job logs");
-    label_muted(ui, "Off for new installs. With both off, the job logs hold only how long each text was.");
-    ui.horizontal(|ui| {
-        if button(ui, "Open logs folder", Btn::Secondary, None, true, None).clicked() {
-            let _ = std::process::Command::new("explorer.exe").arg(crate::runlog::log_dir()).spawn();
-        }
-        if button(ui, "Copy last job log", Btn::Secondary, None, true, None).clicked() {
-            ui.ctx().copy_text(crate::runlog::last_job_text());
-        }
-    });
-    ui.add_space(S1);
-    if button(ui, "Open Setup", Btn::Quiet, None, true, None).clicked() {
-        acts.push(SAct::ShowSetup);
-    }
-    ui.checkbox(&mut e.routines_on, "Replay saved routines when I repeat a typed command");
-    if button(ui, "Forget all routines", Btn::Quiet, None, true, None).clicked() {
-        crate::routines::save_to(&crate::routines::path(), &[]);
-    }
-    ui.add_space(S1);
-    let col = ui.available_width() * 0.55; // long labels wrap in a narrow window
-    egui::Grid::new("adv").num_columns(2).max_col_width(col).spacing([S3, S2]).show(ui, |ui| {
-        let mut num = |ui: &mut Ui, l: &str, w: egui::DragValue| {
-            ui.label(l);
-            ui.add(w);
-            ui.end_row();
-        };
-        num(ui, "Max steps", egui::DragValue::new(&mut e.max_steps).range(1..=200));
-        num(ui, "Time limit per task (seconds)", egui::DragValue::new(&mut e.max_total_secs).range(30..=3600));
-        num(ui, "Screenshot max width", egui::DragValue::new(&mut e.screenshot_max_width).range(320..=3840));
-        num(ui, "JPEG quality", egui::DragValue::new(&mut e.jpeg_quality).range(10..=100));
-        num(ui, "Settle delay (ms)", egui::DragValue::new(&mut e.settle_ms).range(0..=5000));
-        num(ui, "Max settle (ms)", egui::DragValue::new(&mut e.max_settle_ms).range(250..=10000));
-        num(ui, "Hedge after (ms)", egui::DragValue::new(&mut e.hedge_after_ms).range(0..=60000));
-        num(ui, "Requests per minute limit", egui::DragValue::new(&mut e.rpm_limit).range(1..=1000));
-        num(ui, "Request timeout (s)", egui::DragValue::new(&mut e.request_timeout_s).range(5..=120));
-        num(ui, "Typing delay (ms/char)", egui::DragValue::new(&mut e.type_delay_ms).range(0..=200));
-        ui.label("Speech-to-text (restart to apply)");
-        egui::ComboBox::from_id_salt("stt").selected_text(e.stt.clone()).show_ui(ui, |ui| {
-            for o in ["whisper", "gemini"] {
-                ui.selectable_value(&mut e.stt, o.to_string(), o);
-            }
-        });
-        ui.end_row();
-        ui.label("Whisper folder");
-        ui.add(egui::TextEdit::singleline(&mut e.whisper_dir).desired_width(200.0));
-        ui.end_row();
-        ui.label("Whisper model file");
-        ui.add(egui::TextEdit::singleline(&mut e.whisper_model).desired_width(200.0));
-        ui.end_row();
-        ui.label("Whisper language (en/auto)");
-        ui.add(egui::TextEdit::singleline(&mut e.whisper_language).desired_width(80.0));
-        ui.end_row();
-        ui.label("Hands-free: stop after silence, ms (0 = off)");
-        ui.add(egui::DragValue::new(&mut e.vad_end_ms).range(0..=3000).speed(50.0));
-        ui.end_row();
-        #[cfg(feature = "remote")]
-        ui.label("Phone remote port (advanced)");
-        #[cfg(feature = "remote")]
-        ui.add(egui::DragValue::new(&mut e.remote_port).range(1024..=65535));
-        #[cfg(feature = "remote")]
-        ui.end_row();
-        ui.label("Check memory before loading models");
-        ui.checkbox(&mut e.memory_guard, "");
-        ui.end_row();
-        ui.label("Free memory when idle");
-        ui.vertical(|ui| {
-            ui.checkbox(&mut e.free_idle_memory, "");
-            ui.add(egui::Label::new(RichText::new("Frees about 900 MB on the graphics card. Your first command after a break is slower.").size(13.0).color(MUTED())).wrap());
-        });
-        ui.end_row();
-        ui.label("Mic pre-roll (restart to apply)");
-        ui.checkbox(&mut e.mic_preroll, "");
-        ui.end_row();
     });
 }
 

@@ -1,5 +1,5 @@
 //! The sidebar: Home and Activity at the top; Setup, Settings and Collapse at the bottom.
-//! Usage and Remote control have no entry (their pages go in the next stage).
+//! Remote control has no entry.
 use crate::pages::{side_icon, Level, Page, SideIcon};
 use crate::style::{self, pal::*};
 use egui::{Align2, Pos2, Sense, Stroke, Ui, Vec2};

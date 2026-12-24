@@ -20,9 +20,16 @@ pub fn apply_general(edit: &Settings, live: &mut Settings) {
     live.vision_engine = edit.vision_engine.clone();
     live.smart_when_stuck = edit.smart_when_stuck;
     live.stop_key = edit.stop_key.clone();
-    live.usage_rpm = edit.usage_rpm;
-    live.usage_rpd = edit.usage_rpd;
+    crate::usage::set_limits(live, edit.usage_rpm, edit.usage_rpd);
     live.log_transcripts = edit.log_transcripts;
+    live.log_commands = edit.log_commands;
+    live.log_level = edit.log_level.clone();
+    live.stt = edit.stt.clone();
+    live.mic_preroll = edit.mic_preroll;
+    live.max_steps = edit.max_steps;
+    live.max_total_secs = edit.max_total_secs;
+    live.rpm_limit = edit.rpm_limit;
+    live.memory_guard = edit.memory_guard;
 }
 
 pub fn model_error(s: &str) -> Option<&'static str> {
@@ -173,6 +180,15 @@ fn help_with_problems(ui: &mut Ui, c: &mut SettingsCtx) {
         });
     }
     style::toggle_row(ui, "Write what I say into the log", "Off by default.", &mut c.edit.log_transcripts);
+    style::toggle_row(ui, "Write typed commands and typed text into the job logs", "With both off, the logs hold only how long each text was.", &mut c.edit.log_commands);
+    let level = c.edit.log_level.clone();
+    style::row(ui, "Technical log", "For troubleshooting. It stays on this computer.", style::FIELD_W, |ui| {
+        style::dropdown(ui, "loglevel", &level, style::FIELD_W - style::S6, |ui| {
+            for o in ["off", "normal", "verbose"] {
+                ui.selectable_value(&mut c.edit.log_level, o.to_string(), o);
+            }
+        });
+    });
 }
 
 pub fn general(ui: &mut Ui, c: &mut SettingsCtx, acts: &mut Vec<SAct>) {
@@ -245,6 +261,25 @@ pub fn general(ui: &mut Ui, c: &mut SettingsCtx, acts: &mut Vec<SAct>) {
     style::toggle_row(ui, "Verify results on this computer", "Before asking Gemini again.", &mut e.local_verify);
     style::toggle_row(ui, "Pause when I use Brian's window", "The window Brian is working in.", &mut e.pause_on_input);
     style::toggle_row(ui, "Use a stronger model when stuck", "A stronger free model, for a moment, when a step keeps failing.", &mut e.smart_when_stuck);
+    let speech = |v: &str| if v == "gemini" { "Google Gemini" } else { "This computer (Whisper)" };
+    let (chosen, note) = (speech(&e.stt), if e.stt == "gemini" { "Your voice is sent to Google. Used from the next start." } else { "Your voice stays here. Used from the next start." });
+    style::row(ui, "Where speech becomes text", note, style::FIELD_W, |ui| {
+        style::dropdown(ui, "stt", chosen, style::FIELD_W - style::S6, |ui| {
+            for v in ["whisper", "gemini"] {
+                ui.selectable_value(&mut e.stt, v.to_string(), speech(v));
+            }
+        });
+    });
+    style::toggle_row(ui, "Keep the microphone open before the talk key", "So the first word is not lost. Used from the next start.", &mut e.mic_preroll);
+    number_row(ui, "Most steps in one job", "Brian stops a job that goes on longer.", &mut e.max_steps, 200);
+    let mut secs = e.max_total_secs.min(3600) as u32;
+    let before_secs = secs;
+    number_row(ui, "Longest job in seconds", "", &mut secs, 3600);
+    if secs != before_secs {
+        e.max_total_secs = secs.max(30) as u64;
+    }
+    number_row(ui, "Most requests Brian sends a minute", "Brian waits rather than go over it.", &mut e.rpm_limit, 1000);
+    style::toggle_row(ui, "Check memory before loading models", "Stops a model from filling up the computer.", &mut e.memory_guard);
     help_with_problems(ui, c);
     style::row(ui, "Quit Brian", "Closing the window only hides Brian to the star icon near the clock.", style::FIELD_W / 2.0, |ui| {
         if style::button(ui, "Quit Brian", Btn::Danger, None, true, None).clicked() {
@@ -386,13 +421,15 @@ mod tests {
 
     #[test]
     fn every_toggle_saves_the_setting_its_tick_box_saved() {
-        let fields: [(&str, fn(&Settings) -> bool); 6] = [
+        let fields: [(&str, fn(&Settings) -> bool); 8] = [
             ("Shrink to a corner bar while running", |s| s.always_on_top_while_running),
             ("Run simple commands instantly", |s| s.instant_commands),
             ("Watch the screen for faster steps", |s| s.hybrid),
             ("Verify results on this computer", |s| s.local_verify),
             ("Pause when I use Brian's window", |s| s.pause_on_input),
             ("Use a stronger model when stuck", |s| s.smart_when_stuck),
+            ("Keep the microphone open before the talk key", |s| s.mic_preroll),
+            ("Check memory before loading models", |s| s.memory_guard),
         ];
         let mut p = Page::new(false);
         p.frame(vec![]);
@@ -408,6 +445,25 @@ mod tests {
             assert_eq!(live.permission_mode, "ask", "General never touches permissions");
             p.acts.clear();
         }
+    }
+
+    #[test]
+    fn what_advanced_held_that_matters_is_saved_from_general() {
+        let mut edit = Settings::default();
+        edit.stt = "gemini".into();
+        edit.log_commands = !edit.log_commands;
+        edit.log_level = "off".into();
+        edit.max_steps = 7;
+        edit.max_total_secs = 90;
+        edit.rpm_limit = 3;
+        edit.usage_rpd = 0;
+        edit.jpeg_quality = 11;
+        let mut live = Settings::default();
+        apply_general(&edit, &mut live);
+        assert_eq!((live.stt.as_str(), live.log_level.as_str(), live.max_steps, live.max_total_secs, live.rpm_limit), ("gemini", "off", 7, 90, 3));
+        assert_eq!(live.log_commands, edit.log_commands);
+        assert_eq!(live.usage_rpd, 1, "kept in range");
+        assert_eq!(live.jpeg_quality, Settings::default().jpeg_quality, "only in settings.toml: General never writes it");
     }
 
     #[test]

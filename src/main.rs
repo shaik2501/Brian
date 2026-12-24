@@ -29,6 +29,7 @@ mod skills;
 mod mcp;
 mod pages;
 mod usage;
+mod memory_routines;
 mod history;
 mod export;
 mod keys;

@@ -255,7 +255,7 @@ mod wired_tests {
         let local = include_str!("local.rs");
         assert!(local.contains("memmon::before_holo") && local.contains("memmon::spill_check") && local.contains("memmon::before_embed"));
         let ui = include_str!("ui.rs");
-        assert!(ui.contains("memmon::check_low_ram") && ui.contains("memmon::snapshot") && ui.contains("memmon::take_notices"));
+        assert!(ui.contains("memmon::check_low_ram") && ui.contains("memmon::take_notices"));
         let agent = include_str!("agent.rs");
         assert!(agent.contains("memmon::configure") && agent.contains("memmon::small_images"));
         assert!(agent.contains("UI_CACHE") && agent.contains("uicache::signature"));

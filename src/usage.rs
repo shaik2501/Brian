@@ -2,7 +2,7 @@
 //! beside the settings. Local-model calls are free and count no Gemini tokens.
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -70,17 +70,6 @@ impl Store {
     pub fn today(&self, day: &str) -> BTreeMap<String, Counts> {
         self.days.get(day).cloned().unwrap_or_default()
     }
-    /// All days that start with "YYYY-MM".
-    pub fn month(&self, ym: &str) -> BTreeMap<String, Counts> {
-        let mut out: BTreeMap<String, Counts> = BTreeMap::new();
-        for (d, m) in self.days.iter().filter(|(d, _)| d.starts_with(ym)) {
-            let _ = d;
-            for (model, c) in m {
-                out.entry(model.clone()).or_default().add(c);
-            }
-        }
-        out
-    }
     pub fn total_tokens_today(&self, day: &str) -> u64 {
         self.today(day).values().map(|c| c.total).sum()
     }
@@ -99,8 +88,6 @@ pub fn path() -> std::path::PathBuf {
 
 struct Live {
     store: Store,
-    /// request times in the last minute (monotonic seconds), for the per-minute meter
-    minute: VecDeque<std::time::Instant>,
     loaded: bool,
     alerted_day: String,
     dirty_since: Option<std::time::Instant>,
@@ -110,7 +97,7 @@ static LIVE: Mutex<Option<Live>> = Mutex::new(None);
 
 fn with<R>(f: impl FnOnce(&mut Live) -> R) -> R {
     let mut g = LIVE.lock().unwrap();
-    let l = g.get_or_insert_with(|| Live { store: Store::default(), minute: VecDeque::new(), loaded: false, alerted_day: String::new(), dirty_since: None });
+    let l = g.get_or_insert_with(|| Live { store: Store::default(), loaded: false, alerted_day: String::new(), dirty_since: None });
     if !l.loaded {
         l.loaded = true;
         l.store = std::fs::read_to_string(path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
@@ -137,7 +124,6 @@ pub fn record_gemini(model: &str, resp: &Value) {
     let day = today_key();
     with(|l| {
         l.store.record(&day, model, &c);
-        l.minute.push_back(std::time::Instant::now());
         save(l);
     });
 }
@@ -167,16 +153,6 @@ pub fn flush() {
 
 pub fn snapshot() -> Store {
     with(|l| l.store.clone())
-}
-
-/// Requests in the last 60 seconds.
-pub fn per_minute() -> usize {
-    with(|l| {
-        while l.minute.front().is_some_and(|t| t.elapsed().as_secs() >= 60) {
-            l.minute.pop_front();
-        }
-        l.minute.len()
-    })
 }
 
 /// Gemini requests made today, all models: the "used" of "Gemini today: x / 500".
@@ -229,7 +205,7 @@ mod tests {
     }
 
     #[test]
-    fn days_and_months_add_up_per_model() {
+    fn days_add_up_per_model() {
         assert_eq!(day_key(0, 0), "1970-01-01");
         assert_eq!(day_key(1_766_400_000, 0), "2025-12-22");
         assert_eq!(day_key(1_766_447_999, 120), "2025-12-23", "the time zone moves the day");
@@ -240,7 +216,6 @@ mod tests {
         s.record("2026-12-22", "lite", &c);
         s.record("2027-01-01", "flash", &c);
         assert_eq!(s.today("2026-12-22").len(), 2);
-        assert_eq!(s.month("2026-12")["flash"].requests, 2);
         assert_eq!(s.total_tokens_today("2026-12-22"), 24);
         s.record_local("2026-12-22");
         assert_eq!(s.local["2026-12-22"], 1);

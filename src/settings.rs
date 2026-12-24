@@ -84,7 +84,7 @@ pub struct Settings {
     pub setup_later: Vec<String>,
     /// the microphone test passed
     pub setup_mic_ok: bool,
-    /// the phone remote's port (Settings > Advanced); the remote itself is always off at start
+    /// the phone remote's port (only in settings.toml); the remote itself is always off at start
     pub remote_port: u16,
     /// check free GPU/RAM before loading the local model, embedder and helpers
     pub memory_guard: bool,
@@ -119,7 +119,7 @@ pub struct Settings {
     pub local_idle_secs: u64,
     /// context window asked from Ollama on every request (its default 4096 would cut Brian's prompt)
     pub local_ctx: u32,
-    /// the limits shown on the Usage page (Google sets them per project; AI Studio shows the real ones)
+    /// the two "Gemini limits" of Settings > General (Google sets them per project; AI Studio shows the real ones)
     pub usage_rpm: u32,
     pub usage_rpd: u32,
     /// "light" (default), "dark" or "system"
@@ -313,6 +313,14 @@ impl Settings {
         let s = toml::to_string_pretty(&v)?;
         std::fs::write(Self::path(), s)?;
         Ok(())
+    }
+
+    /// Change the settings the program runs on, and save them. The lock is held from reading to writing, so a key
+    /// removed or refused meanwhile is never brought back by an older copy.
+    pub fn change(live: &std::sync::RwLock<Settings>, f: impl FnOnce(&mut Settings)) -> anyhow::Result<()> {
+        let mut s = live.write().unwrap_or_else(|e| e.into_inner());
+        f(&mut s);
+        s.save()
     }
 
     /// Where the key in use comes from: the settings file, Windows' environment, or the deskdive env file.

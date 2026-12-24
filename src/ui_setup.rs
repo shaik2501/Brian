@@ -632,16 +632,18 @@ fn silent_check() -> Check {
 
 impl SetupUi {
     fn save_settings(&mut self, env: &Env, f: impl FnOnce(&mut Settings)) {
-        let mut s = env.settings.read().unwrap().clone();
-        f(&mut s);
-        let done = match &self.backend.dir {
-            Some(d) => toml::to_string_pretty(&s).map_err(anyhow::Error::from).and_then(|t| Ok(std::fs::write(d.join("settings.toml"), t)?)),
-            None => s.save(),
+        // changed and saved under one lock: nothing done meanwhile (a key refused or removed) is undone
+        let done = {
+            let mut s = env.settings.write().unwrap();
+            f(&mut s);
+            match &self.backend.dir {
+                Some(d) => toml::to_string_pretty(&*s).map_err(anyhow::Error::from).and_then(|t| Ok(std::fs::write(d.join("settings.toml"), t)?)),
+                None => s.save(),
+            }
         };
         if let Err(e) = done {
             self.error = Some(format!("Brian could not save its settings ({e}). Move Brian to a folder you can write to, not Program Files."));
         }
-        *env.settings.write().unwrap() = s;
         self.saved = true;
         self.present = None;
     }
