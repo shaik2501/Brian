@@ -439,6 +439,36 @@ mod tests {
 }
 
 #[cfg(test)]
+mod files_from_022_tests {
+    use super::*;
+
+    /// Every value of the old file is still there, unchanged, after it is read and written again.
+    fn kept(old: &toml::Table, new: &toml::Table) {
+        for (k, v) in old {
+            assert_eq!(new.get(k), Some(v), "{k}");
+        }
+    }
+
+    #[test]
+    fn made_up_settings_and_rules_files_from_022_load_unchanged() {
+        let settings = "api_key = \"made-up-key-not-real\"\nmodel = \"made-up-model\"\npermission_mode = \"remember\"\nvoice_name = \"bm_george\"\nspeak_replies = true\nonboarded = true\nlog_commands = false\n";
+        let s = Settings::from_toml(settings).expect("settings");
+        kept(&settings.parse().unwrap(), &toml::to_string_pretty(&s).unwrap().parse().unwrap());
+        let rules = "text = [\"Speak slowly\", \"Use the second screen\"]\ntext_off = [\"Speak slowly\"]\n\n[[rules]]\nid = 1\nenabled = true\neffect = \"never\"\nwhat = \"open\"\ntarget = \"WhatsApp\"\n\n[[rules]]\nid = 2\nenabled = false\neffect = \"ask\"\nwhat = \"send\"\ntarget = \"\"\n";
+        let path = std::env::temp_dir().join(format!("brian-022-rules-{}.toml", std::process::id()));
+        std::fs::write(&path, rules).unwrap();
+        let r = crate::rules::load_from(&path);
+        assert_eq!((r.rules.len(), r.text.len(), r.always.len(), r.chrome.is_none()), (2, 2, 0, true));
+        crate::rules::save_to(&path, &r).unwrap();
+        let old: toml::Table = rules.parse().unwrap();
+        let new: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+        assert_eq!(old, new, "nothing added, nothing lost");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("toml.bak"));
+    }
+}
+
+#[cfg(test)]
 mod where_works_tests {
     use super::*;
     #[test]
