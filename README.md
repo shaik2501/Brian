@@ -87,7 +87,13 @@ If a speech program says Windows is missing a runtime, the setup offers Microsof
 
 **Permission cards.** Before risky actions, such as delete, send or buy, Brian shows a card. Click **Allow once** or **Deny**.
 
-**Closing.** Closing the window only hides Brian. It keeps running near the clock. To quit, right-click its star icon and choose **Quit Brian**.
+**Questions.** When Brian needs an answer, the question and its choices stay in the bubble's box until you answer.
+
+**Your windows.** A job does not bring up, move or resize Brian's own window. Brian closes a window or a tab only if your command asked for it, or after you say yes.
+
+**Closing.** Closing Brian's window only hides Brian. It keeps running near the clock. To quit, right-click its star icon and choose **Quit Brian**. The helper programs Brian started (speech recognition, Ollama) end with it. Programs it opened for you, and an Ollama that was already running, stay open.
+
+**Memory.** Speech recognition stays loaded so that it answers fast. When your PC runs low on memory, Brian unloads it only if it can load again quickly, which needs the NVIDIA card. Settings > Voice, "Free memory when idle" unloads it after 10 minutes without use. The Ollama memory model runs on the processor, loads only when there is enough to search, and unloads after about 90 seconds. Right after that, a search uses keywords only while it loads.
 
 **Faster steps (optional).** Settings, General, "Hybrid mode: watch the screen for faster steps". This is new and off by default.
 

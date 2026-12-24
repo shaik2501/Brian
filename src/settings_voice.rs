@@ -35,7 +35,7 @@ pub fn section(ui: &mut Ui, c: &mut SettingsCtx, acts: &mut Vec<SAct>) {
             }
         });
     });
-    parts::switch_row(ui, "Free memory when idle", "Frees about 900 MB on the graphics card. Your first command after a break is slower.", &mut e.free_idle_memory, true);
+    parts::switch_row(ui, "Free memory when idle", "On: speech recognition is unloaded after 10 minutes without use, and your first command after that is slower. Off: it stays ready, unless memory runs low and it can load again quickly.", &mut e.free_idle_memory, true);
     if before != (e.mic_device.clone(), e.free_idle_memory) {
         acts.push(SAct::VoiceChanged);
     }
