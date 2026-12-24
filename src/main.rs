@@ -15,6 +15,10 @@ mod routines;
 mod uicache;
 mod memguard;
 mod memmon;
+#[cfg(feature = "remote")]
+mod remote;
+#[cfg(not(feature = "remote"))]
+#[path = "remote_off.rs"]
 mod remote;
 mod cdp;
 mod ocr;

@@ -9,18 +9,23 @@ pub enum Page {
     Home,
     Activity,
     Usage,
+    #[cfg(feature = "remote")]
     Remote,
     Setup,
     Settings,
 }
 
 impl Page {
+    #[cfg(feature = "remote")]
     pub const TOP: [Page; 4] = [Page::Home, Page::Activity, Page::Usage, Page::Remote];
+    #[cfg(not(feature = "remote"))]
+    pub const TOP: [Page; 3] = [Page::Home, Page::Activity, Page::Usage];
     pub fn label(&self) -> &'static str {
         match self {
             Page::Home => "Home",
             Page::Activity => "Activity",
             Page::Usage => "Usage",
+            #[cfg(feature = "remote")]
             Page::Remote => "Remote control",
             Page::Setup => "Setup",
             Page::Settings => "Settings",
@@ -31,6 +36,7 @@ impl Page {
             Page::Home => SideIcon::Home,
             Page::Activity => SideIcon::List,
             Page::Usage => SideIcon::Chart,
+            #[cfg(feature = "remote")]
             Page::Remote => SideIcon::Phone,
             Page::Setup => SideIcon::Steps,
             Page::Settings => SideIcon::Base(Icon::Gear),
@@ -110,7 +116,7 @@ pub fn sidebar(ui: &mut Ui, current: Page, collapsed: bool, footer: &(String, Le
     let mut act = None;
     let w = ui.available_width();
     let h = 40.0;
-    let ids: Vec<egui::Id> = [Page::Home, Page::Activity, Page::Usage, Page::Remote, Page::Setup, Page::Settings].iter().map(|p| egui::Id::new(("side", p.label()))).collect();
+    let ids: Vec<egui::Id> = [Page::Home, Page::Activity, Page::Usage, #[cfg(feature = "remote")] Page::Remote, Page::Setup, Page::Settings].iter().map(|p| egui::Id::new(("side", p.label()))).collect();
     let mut item = |ui: &mut Ui, p: Page, act: &mut Option<SideAct>| {
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, p.label()));
@@ -522,6 +528,7 @@ mod more_tests {
 
 // ---------------------------------------------------------------- Remote control
 
+#[cfg(feature = "remote")]
 #[derive(Clone, Default)]
 pub struct RemoteView {
     pub running: bool,
@@ -537,6 +544,7 @@ pub struct RemoteView {
     pub remote_job: Option<String>,
 }
 
+#[cfg(feature = "remote")]
 pub enum RemoteAct {
     Toggle(bool),
     NewCode,
@@ -546,6 +554,7 @@ pub enum RemoteAct {
     TurnOff,
 }
 
+#[cfg(feature = "remote")]
 fn qr(ui: &mut Ui, text: &str) {
     let Ok(code) = qrcode::QrCode::new(text.as_bytes()) else {
         label_muted(ui, "Could not draw the code.");
@@ -569,6 +578,7 @@ fn qr(ui: &mut Ui, text: &str) {
     }
 }
 
+#[cfg(feature = "remote")]
 pub fn remote_page(ui: &mut Ui, v: &RemoteView) -> Option<RemoteAct> {
     let mut act = None;
     heading(ui, "Remote control", "Send Brian a command from your phone, on your home Wi-Fi only. Off unless you turn it on.");

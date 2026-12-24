@@ -3,6 +3,11 @@ name = "brian"
 version = "0.2.1"
 edition = "2021"
 
+[features]
+default = []
+# phone control; off in the released app
+remote = ["dep:rustls", "dep:rcgen", "dep:qrcode", "dep:getrandom"]
+
 [dependencies]
 ab_glyph = "0.2.33"
 anyhow = "1.0.105"
@@ -16,11 +21,11 @@ image = { version = "0.25.10", default-features = false, features = ["jpeg", "pn
 raw-window-handle = "0.6"
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic"] }
 tungstenite = { version = "0.26", default-features = false, features = ["handshake"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-rcgen = "0.13"
-qrcode = { version = "0.14", default-features = false }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+rcgen = { version = "0.13", optional = true }
+qrcode = { version = "0.14", default-features = false, optional = true }
 sha2 = "0.10"
-getrandom = "0.3"
+getrandom = { version = "0.3", optional = true }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "multipart"] }
 resvg = { version = "0.51.0", default-features = false }
 serde = { version = "1.0.230", features = ["derive"] }

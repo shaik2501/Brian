@@ -209,7 +209,7 @@ static TOUR_SHOT: std::sync::Mutex<Option<std::sync::Arc<egui::ColorImage>>> = s
 pub fn tour_stops() -> Vec<(String, crate::pages::Page, view::Section, bool)> {
     use crate::pages::Page;
     let mut v = vec![("first-run".to_string(), Page::Home, view::Section::General, true), ("home".to_string(), Page::Home, view::Section::General, false)];
-    for p in [Page::Activity, Page::Usage, Page::Remote] {
+    for p in [Page::Activity, Page::Usage, #[cfg(feature = "remote")] Page::Remote] {
         v.push((p.label().to_lowercase().replace(' ', "-"), p, view::Section::General, false));
     }
     for s in view::Section::ALL {
@@ -1409,7 +1409,9 @@ impl BrianApp {
                     self.setup.open_page();
                 }
             }
-            Page::Home | Page::Remote => {}
+            Page::Home => {}
+            #[cfg(feature = "remote")]
+            Page::Remote => {}
         }
         self.page = p;
     }
@@ -1422,6 +1424,7 @@ impl BrianApp {
 
     /// At 80 % of the daily limit: one notice and one short spoken line, once a day.
     /// The Remote control page and the phone link: what the page shows, what the phone asked for.
+    #[cfg(feature = "remote")]
     fn remote_view(&self) -> crate::pages::RemoteView {
         let now = Instant::now();
         crate::remote::with(|s| {
@@ -1449,6 +1452,7 @@ impl BrianApp {
         })
     }
 
+    #[cfg(feature = "remote")]
     fn remote_screen(&mut self, ui: &mut egui::Ui) {
         let v = self.remote_view();
         if v.code.is_some() || v.running {
@@ -1477,6 +1481,7 @@ impl BrianApp {
     }
 
     /// Every frame: publish what the phone may see, then act on what the phone asked (the same paths as the keyboard).
+    #[cfg(feature = "remote")]
     fn remote_tick(&mut self) {
         if !crate::remote::running() {
             return;
@@ -2231,6 +2236,7 @@ impl BrianApp {
         crate::mcp::disconnect_all();
         crate::everything::stop();
         crate::usage::flush();
+        #[cfg(feature = "remote")]
         crate::remote::stop();
         if self.busy {
             // stop the task first so no action is left half done: the agent checks between actions
@@ -2373,6 +2379,7 @@ impl eframe::App for BrianApp {
         }
         self.tick_meter();
         self.usage_alert_tick();
+        #[cfg(feature = "remote")]
         self.remote_tick();
         self.vad_tick();
 
@@ -2422,6 +2429,7 @@ impl eframe::App for BrianApp {
             Page::Settings => self.settings_screen(ui, ctx),
             Page::Activity => self.activity_screen(ui),
             Page::Usage => self.usage_screen(ui),
+            #[cfg(feature = "remote")]
             Page::Remote => self.remote_screen(ui),
             Page::Home if self.setup_showing() => self.onboarding_screen(ui),
             Page::Setup => self.onboarding_screen(ui),
@@ -2930,9 +2938,13 @@ fn preview_pages(dir: &str, outputs: &mut Vec<String>) -> anyhow::Result<()> {
             ("home-saved-toast".into(), Page::Home, None, "saved"),
             ("activity".into(), Page::Activity, None, ""),
             ("usage".into(), Page::Usage, None, ""),
+            #[cfg(feature = "remote")]
             ("remote-off".into(), Page::Remote, None, "off"),
+            #[cfg(feature = "remote")]
             ("remote-waiting".into(), Page::Remote, None, "waiting"),
+            #[cfg(feature = "remote")]
             ("remote-paired".into(), Page::Remote, None, "paired"),
+            #[cfg(feature = "remote")]
             ("remote-expired".into(), Page::Remote, None, "expired"),
         ];
         for s in Section::ALL {
@@ -2960,6 +2972,7 @@ fn preview_pages(dir: &str, outputs: &mut Vec<String>) -> anyhow::Result<()> {
                         let mut st = pages::HistUi::default();
                         pages::activity_page(ui, &hist, &mut st, 0);
                     }
+                    #[cfg(feature = "remote")]
                     Page::Remote => {
                         let mut v = pages::RemoteView { address: "192.168.1.20:8443".into(), fingerprint: "3F:9A:07:C1:5D:22:E8:41:B0:6C:9D:14:A7:53:0E:BB:72:19:CC:80:4A:F6:35:DE:91:27:68:0B:E4:5C:AD:13".into(), ..Default::default() };
                         match mode {
