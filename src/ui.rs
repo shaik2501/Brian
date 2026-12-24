@@ -3063,6 +3063,10 @@ fn newlook(dir: &str, outputs: &mut Vec<String>) -> anyhow::Result<()> {
 }
 
 #[cfg(test)]
+#[path = "ui_docs_pictures.rs"]
+mod docs_pictures;
+
+#[cfg(test)]
 mod newlook_pictures {
     /// Run by hand: BRIAN_NEWLOOK_DIR=<folder> cargo test newlook_pictures -- --ignored
     #[test]
