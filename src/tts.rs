@@ -282,8 +282,6 @@ struct Shared {
     loaded: AtomicBool,
     quit: AtomicBool,
     failed: Mutex<Option<String>>,
-    /// from asking for the latest line to its first piece being ready, in ms
-    first_ms: AtomicU64,
 }
 
 impl Shared {
@@ -311,7 +309,7 @@ pub struct Speak {
 }
 
 enum Msg {
-    Say { gen: u64, seq: u64, at: Instant, line: Speak },
+    Say { gen: u64, seq: u64, line: Speak },
     Warm(String),
     Quit,
 }
@@ -353,7 +351,6 @@ impl Tts {
             loaded: AtomicBool::new(false),
             quit: AtomicBool::new(false),
             failed: Mutex::new(None),
-            first_ms: AtomicU64::new(0),
         });
         *CURRENT.lock().unwrap() = Arc::downgrade(&sh);
         let s2 = sh.clone();
@@ -369,7 +366,7 @@ impl Tts {
         let gen = self.sh.gen.load(Ordering::SeqCst);
         let seq = self.sh.asked.fetch_add(1, Ordering::SeqCst) + 1;
         self.sh.volume.store(line.volume.clamp(0.0, 1.5).to_bits(), Ordering::Relaxed);
-        let _ = self.tx.send(Msg::Say { gen, seq, at: Instant::now(), line });
+        let _ = self.tx.send(Msg::Say { gen, seq, line });
     }
     /// Load the engine now (or again, if it was freed), so the first reply does not wait for it.
     pub fn warm(&self, voice: &str) {
@@ -384,10 +381,6 @@ impl Tts {
     #[cfg(test)]
     pub fn loaded(&self) -> bool {
         self.sh.loaded.load(Ordering::SeqCst)
-    }
-    #[cfg(test)]
-    pub fn first_ms(&self) -> u64 {
-        self.sh.first_ms.load(Ordering::SeqCst)
     }
     pub fn failure(&self) -> Option<String> {
         self.sh.failed.lock().unwrap().clone()
@@ -448,12 +441,12 @@ fn worker(paths: Paths, threads: i32, rx: Receiver<Msg>, sh: Arc<Shared>, player
                 }
                 used = Instant::now();
             }
-            Ok(Msg::Say { gen, seq, at, line }) => {
+            Ok(Msg::Say { gen, seq, line }) => {
                 let stale = || sh.gen.load(Ordering::SeqCst) != gen;
                 if !stale() && (line.sample || gate(&line.text)) && load(&mut engine, &line.voice) {
                     let eng = engine.as_ref().unwrap();
                     let id = sid(&line.voice);
-                    for (i, chunk) in crate::reply::split_sentences(&line.text).into_iter().enumerate() {
+                    for chunk in crate::reply::split_sentences(&line.text) {
                         if stale() {
                             break;
                         }
@@ -471,9 +464,6 @@ fn worker(paths: Paths, threads: i32, rx: Receiver<Msg>, sh: Arc<Shared>, player
                                 break;
                             }
                             q.extend(samples);
-                        }
-                        if i == 0 {
-                            sh.first_ms.store(at.elapsed().as_millis() as u64, Ordering::SeqCst);
                         }
                         player.unpark();
                     }
