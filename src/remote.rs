@@ -1027,7 +1027,7 @@ mod l_wired_tests {
     fn polish_items_are_wired() {
         assert!(include_str!("ui.rs").contains("tray::set_status") && include_str!("ui.rs").contains("onboarding_screen"));
         assert!(include_str!("agent.rs").contains("s.routines_on") && include_str!("agent.rs").contains("look: window="));
-        assert!(include_str!("view.rs").contains("Forget all routines") && include_str!("view.rs").contains("Copy last job log"));
+        assert!(include_str!("memory_routines.rs").contains("Forget all routines") && include_str!("settings_rows.rs").contains("Copy last job log"));
         assert!(include_str!("settings_rows.rs").contains("Technical details of the last job"));
     }
 }
