@@ -97,11 +97,11 @@ All pictures show made-up data.
 ```mermaid
 flowchart LR
   A[Download and unzip] --> B[Open brian.exe]
-  B --> C[1. Gemini key]
-  C --> D[2. Speech]
-  D --> E[3. Microphone]
-  E --> F[4. Hands-free]
-  F --> G[5. Extras]
+  B --> C["Step 1: Gemini key"]
+  C --> D["Step 2: Speech"]
+  D --> E["Step 3: Microphone"]
+  E --> F["Step 4: Hands-free"]
+  F --> G["Step 5: Extras"]
   G --> H[Start using Brian]
 ```
 
