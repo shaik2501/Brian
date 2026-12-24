@@ -1,8 +1,8 @@
 //! Memory monitor and guard wiring: reads free GPU memory (NVML, loaded from the driver at run time) and free RAM
 //! (GlobalMemoryStatusEx), asks `memguard` what to do before a heavy part loads, and applies the answer. It only
 //! unloads Brian's own parts (the embedder through Ollama keep_alive 0); it never closes the user's apps.
-use crate::memguard::{self, Loaded, Part, Plan, Reading};
-use std::sync::atomic::{AtomicBool, Ordering};
+use crate::memguard::{self, Part, Plan, Reading};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -21,12 +21,17 @@ static NOTICES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static SPILL_SAID: AtomicBool = AtomicBool::new(false);
 static LOW_RAM_SAID: AtomicBool = AtomicBool::new(false);
 static SMALL_IMAGES: AtomicBool = AtomicBool::new(false);
-static EMBED_CPU: AtomicBool = AtomicBool::new(false);
+/// Seconds the memory helper stays loaded after its last use, and its model's name.
+static HELPER_IDLE: AtomicU64 = AtomicU64::new(90);
+static HELPER_MODEL: Mutex<String> = Mutex::new(String::new());
+static FREED: Mutex<Option<Instant>> = Mutex::new(None);
 /// What the guard may do: settings "memory_guard" (on by default).
 static ENABLED: AtomicBool = AtomicBool::new(true);
 
 pub fn configure(s: &crate::settings::Settings) {
     ENABLED.store(s.memory_guard, Ordering::SeqCst);
+    HELPER_IDLE.store(s.memory_helper_idle_secs, Ordering::SeqCst);
+    *HELPER_MODEL.lock().unwrap() = s.embed_model.clone();
 }
 pub fn enabled() -> bool {
     ENABLED.load(Ordering::SeqCst)
@@ -34,8 +39,13 @@ pub fn enabled() -> bool {
 pub fn small_images() -> bool {
     SMALL_IMAGES.load(Ordering::SeqCst)
 }
-pub fn embed_on_cpu() -> bool {
-    EMBED_CPU.load(Ordering::SeqCst)
+/// How long Ollama keeps the memory helper after a request.
+pub fn helper_keep_alive() -> String {
+    format!("{}s", HELPER_IDLE.load(Ordering::SeqCst))
+}
+/// Free physical memory, without asking the graphics card.
+pub fn ram_free_mb() -> u64 {
+    ram().1
 }
 
 fn say_once(flag: &AtomicBool, text: String) {
@@ -133,19 +143,45 @@ pub fn parse_tasklist(text: &str) -> Vec<(String, u64)> {
     }
     let mut v: Vec<(String, u64)> = by.into_iter().collect();
     v.sort_by(|a, b| b.1.cmp(&a.1));
-    v.truncate(3);
+    v.truncate(8);
     v
 }
 
-/// Low RAM: one notice, once per run, naming the heaviest apps. Nothing is closed.
+/// Low RAM: Brian frees its own helpers first; if memory is still short, one notice, once per run, naming the
+/// heaviest other apps. Nothing of the user's is closed.
 pub fn check_low_ram() {
     if !enabled() {
         return;
     }
-    let r = reading();
-    if r.ram_free_mb < memguard::LOW_RAM_MB {
-        say_once(&LOW_RAM_SAID, memguard::heavy_apps_notice(heavy_apps()));
+    let free = reading().ram_free_mb;
+    let mut freed = FREED.lock().unwrap();
+    match memguard::notice_step(free, freed.map(|t| t.elapsed())) {
+        memguard::NoticeStep::Nothing => *freed = None,
+        memguard::NoticeStep::Free => {
+            *freed = Some(Instant::now());
+            let model = HELPER_MODEL.lock().unwrap().clone();
+            // on a thread of its own: this is called from the window
+            std::thread::spawn(move || {
+                crate::stt::free_for_low_memory(Duration::from_secs(60));
+                if !model.is_empty() {
+                    unload(&model);
+                }
+            });
+        }
+        memguard::NoticeStep::Wait => {}
+        memguard::NoticeStep::Say => {
+            if !LOW_RAM_SAID.load(Ordering::SeqCst) {
+                say_once(&LOW_RAM_SAID, memguard::heavy_apps_notice(others(heavy_apps())));
+            }
+        }
     }
+}
+
+/// Without Brian and its helpers.
+fn others(mut apps: Vec<(String, u64)>) -> Vec<(String, u64)> {
+    apps.retain(|a| !["brian", "whisper-server", "ollama", "llama-server"].iter().any(|own| a.0.eq_ignore_ascii_case(own)));
+    apps.truncate(3);
+    apps
 }
 
 fn unload(model: &str) {
@@ -161,24 +197,15 @@ fn unload(model: &str) {
     }
 }
 
-fn loaded_parts(embed_model: &str) -> Vec<Loaded> {
-    vec![Loaded { part: Part::Embedder, gpu_mb: 650, idle: !embed_model.is_empty() }]
-}
-
 /// Before the local model's first use. Err = refuse in plain words (never a silent switch to Gemini).
-pub fn before_holo(embed_model: &str) -> Result<(), String> {
+pub fn before_holo() -> Result<(), String> {
     if !enabled() {
         return Ok(());
     }
     check_low_ram();
-    match memguard::plan(Part::Holo, 3800, 500, reading(), &loaded_parts(embed_model)) {
+    match memguard::plan(Part::Holo, 3800, 500, reading(), &[]) {
         Plan::Load => Ok(()),
-        Plan::FreeThenLoad(parts) => {
-            if parts.contains(&Part::Embedder) {
-                unload(embed_model);
-            }
-            Ok(())
-        }
+        Plan::FreeThenLoad(_) => Ok(()),
         Plan::SmallerImages => {
             SMALL_IMAGES.store(true, Ordering::SeqCst);
             Ok(())
@@ -186,15 +213,6 @@ pub fn before_holo(embed_model: &str) -> Result<(), String> {
         Plan::UseCpu | Plan::Skip(_) => Ok(()),
         Plan::Refuse(m) => Err(m),
     }
-}
-
-/// Before an embedding: on the CPU when the graphics memory is short.
-pub fn before_embed() {
-    if !enabled() {
-        return;
-    }
-    let on_cpu = matches!(memguard::plan(Part::Embedder, 650, 300, reading(), &[]), Plan::UseCpu);
-    EMBED_CPU.store(on_cpu, Ordering::SeqCst);
 }
 
 /// After a local reply: has the model spilled into system RAM (Ollama /api/ps)?
@@ -235,6 +253,11 @@ mod tests {
         assert!(v[0].1 > 2900);
     }
     #[test]
+    fn brians_own_helpers_are_not_named_as_the_reason() {
+        let v = others(vec![("llama-server".into(), 5000), ("chrome".into(), 900), ("Whisper-Server".into(), 800), ("brian".into(), 700)]);
+        assert_eq!(v, vec![("chrome".to_string(), 900)]);
+    }
+    #[test]
     fn spill_is_read_from_api_ps() {
         assert!(spill_in_ps(&serde_json::json!({"models": [{"size": 4000, "size_vram": 3000}]})));
         assert!(!spill_in_ps(&serde_json::json!({"models": [{"size": 4000, "size_vram": 4000}]})));
@@ -253,13 +276,13 @@ mod wired_tests {
     #[test]
     fn modules_are_called_from_the_app() {
         let local = include_str!("local.rs");
-        assert!(local.contains("memmon::before_holo") && local.contains("memmon::spill_check") && local.contains("memmon::before_embed"));
+        assert!(local.contains("memmon::before_holo") && local.contains("memmon::spill_check"));
         let ui = include_str!("ui.rs");
         assert!(ui.contains("memmon::check_low_ram") && ui.contains("memmon::take_notices"));
         let agent = include_str!("agent.rs");
         assert!(agent.contains("memmon::configure") && agent.contains("memmon::small_images"));
         assert!(agent.contains("UI_CACHE") && agent.contains("uicache::signature"));
         assert!(agent.contains("crate::routines::plan") && agent.contains("crate::cdp::locate"));
-        assert!(include_str!("memory/vectors.rs").contains("memmon::embed_on_cpu"));
+        assert!(include_str!("memory/vectors.rs").contains("memmon::helper_keep_alive"));
     }
 }

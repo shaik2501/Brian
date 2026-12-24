@@ -90,6 +90,8 @@ pub struct Settings {
     pub memory_guard: bool,
     /// stop the Whisper server after a while without a voice command, to free graphics memory
     pub free_idle_memory: bool,
+    /// the memory helper is unloaded after this many seconds without use (file only)
+    pub memory_helper_idle_secs: u64,
     /// "off", "normal" or "verbose": the technical job trace in logs\
     pub log_level: String,
     pub bubble: bool,
@@ -242,6 +244,7 @@ impl Default for Settings {
             remote_port: 8443,
             memory_guard: true,
             free_idle_memory: false,
+            memory_helper_idle_secs: 90,
             log_level: "normal".into(),
             bubble: false,
             instant_commands: true,

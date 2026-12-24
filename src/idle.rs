@@ -7,6 +7,9 @@ pub const VOICE_IDLE: Duration = Duration::from_secs(5 * 60);
 /// Whisper is stopped after this long without a voice command ("Free memory when idle").
 pub const WHISPER_IDLE: Duration = Duration::from_secs(10 * 60);
 
+/// With memory short, Whisper is stopped after this long without a voice command.
+pub const WHISPER_LOW_IDLE: Duration = Duration::from_secs(3 * 60);
+
 /// The idle time: `real`, unless a test instance shortens it with `var` (seconds).
 pub fn limit(real: Duration, var: &str) -> Duration {
     let test = std::env::var("BRIAN_TEST_INSTANCE").ok().and_then(|s| crate::single::test_suffix(&s)).is_some();
