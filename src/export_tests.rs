@@ -105,7 +105,7 @@ fn the_word_file_is_a_valid_zip_of_well_formed_xml() {
     let d = dir("docx");
     let parts = unzip(&std::fs::read(saved(Kind::Word, &d)).unwrap());
     let names: Vec<&str> = parts.iter().map(|p| p.0.as_str()).collect();
-    assert_eq!(names, ["[Content_Types].xml", "_rels/.rels", "word/document.xml", "word/_rels/document.xml.rels", "word/styles.xml"]);
+    assert_eq!(names, ["[Content_Types].xml", "_rels/.rels", "word/document.xml", "word/_rels/document.xml.rels", "word/styles.xml", "word/footer1.xml"]);
     for (_, body) in &parts {
         well_formed(body);
     }
@@ -143,6 +143,9 @@ fn the_pdf_has_a_header_and_pages() {
         }
         Ok(p) => {
             assert_eq!(pages(&p), 1);
+            let raw = String::from_utf8_lossy(&std::fs::read(&p).unwrap()).into_owned();
+            let size = raw.split("/MediaBox").nth(1).unwrap().split(']').next().unwrap().to_string();
+            assert!(size.contains(" 595.") && size.contains(" 84"), "A4: {size}");
             let many: Vec<Entry> = (0..60).map(|i| entry(NOW - i * 100, "a long list")).collect();
             let p2 = save_with(PDF_PRINTER, Kind::Pdf, &many.iter().collect::<Vec<_>>(), &d, NOW, 0).unwrap();
             assert_ne!(p, p2);
@@ -151,4 +154,38 @@ fn the_pdf_has_a_header_and_pages() {
         }
     }
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Made-up jobs for looking at the four kinds by hand.
+#[test]
+#[ignore]
+fn sample_exports() {
+    let d = PathBuf::from(r"E:\tmp\brian-021\samples");
+    std::fs::create_dir_all(&d).unwrap();
+    let jobs: [(&str, &str, &str, u32, usize); 12] = [
+        ("open the weekly budget sheet", "excel.exe", "Done", 14, 3),
+        ("find the three newest invoices in my Documents folder, rename each one so it starts with its date, move them into a folder called Invoices 2025 and then tell me which of them are still unpaid according to the sheet called Payments", "explorer.exe", "Done", 312, 12),
+        ("\u{0928}\u{094B}\u{091F}\u{092A}\u{0948}\u{0921} \u{0916}\u{094B}\u{0932}\u{094B} \u{0914}\u{0930} \u{0906}\u{091C} \u{0915}\u{0940} \u{0916}\u{0930}\u{0940}\u{0926}\u{093E}\u{0930}\u{0940} \u{0915}\u{0940} \u{0938}\u{0942}\u{091A}\u{0940} \u{0932}\u{093F}\u{0916}\u{094B}", "notepad.exe", "Done", 41, 4),
+        ("write \"party at 7 \u{1F389}\u{1F680} \u{2764}\u{FE0F}\" in a new note \u{1F600}", "notepad.exe", "Done", 22, 3),
+        ("send the meeting notes to the team", "outlook.exe", "Denied", 9, 2),
+        ("play some quiet music", "chrome.exe", "Stopped", 6, 1),
+        ("turn the report into a PDF", "winword.exe", "Failed", 95, 5),
+        ("search for train times to the coast on Saturday", "chrome.exe", "Done", 38, 4),
+        ("copy the photos from the camera card", "explorer.exe", "Done", 127, 6),
+        ("what is on my calendar tomorrow", "chrome.exe", "Done", 11, 2),
+        ("make the text on screen bigger", "systemsettings.exe", "Done", 17, 3),
+        ("close every open window", "", "Stopped", 4, 0),
+    ];
+    let steps = ["Opened the app", "Clicked the search box", "Typed the words to look for", "Pressed Enter", "Waited for the list to load", "Opened the first result", "Selected the file", "Renamed the file to start with its date, keeping the rest of its long name exactly as it was before", "Moved it into the folder", "Checked the folder", "Saved the file", "Read the answer back"];
+    let v: Vec<Entry> = jobs
+        .iter()
+        .enumerate()
+        .map(|(i, (command, app, outcome, secs, n))| Entry { actions: steps[..*n].iter().map(|s| s.to_string()).collect(), app: app.to_string(), outcome: outcome.to_string(), secs: *secs, steps: *n as u32, ..entry(NOW - (i as i64 / 4) * 86_400 - i as i64 * 600, command) })
+        .collect();
+    let refs: Vec<&Entry> = v.iter().collect();
+    for kind in Kind::ALL {
+        let stem = format!("Brian-activity-{}", crate::usage::day_key(NOW, 0));
+        let _ = std::fs::remove_file(d.join(format!("{stem}.{}", kind.ext())));
+        println!("{}", save_with(PDF_PRINTER, kind, &refs, &d, NOW, 0).unwrap().display());
+    }
 }

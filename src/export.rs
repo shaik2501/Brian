@@ -131,6 +131,7 @@ fn xml(s: &str) -> String {
 }
 
 const XML_HEAD: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n";
+const R_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const W_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 
 fn style_id(s: Style) -> &'static str {
@@ -155,19 +156,30 @@ fn styles_xml() -> String {
 }
 
 fn docx_parts(l: &[(Style, String)]) -> Vec<(&'static str, String)> {
-    let types = format!("{XML_HEAD}<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/><Override PartName=\"/word/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml\"/></Types>");
-    let rel = |kind: &str, target: &str| format!("{XML_HEAD}<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/{kind}\" Target=\"{target}\"/></Relationships>");
-    let mut doc = format!("{XML_HEAD}<w:document xmlns:w=\"{W_NS}\"><w:body>");
-    for (style, t) in l {
-        doc.push_str(&format!("<w:p><w:pPr><w:pStyle w:val=\"{}\"/></w:pPr><w:r><w:t xml:space=\"preserve\">{}</w:t></w:r></w:p>", style_id(*style), xml(t)));
+    let types = format!("{XML_HEAD}<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/><Override PartName=\"/word/footer1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml\"/><Override PartName=\"/word/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml\"/></Types>");
+    let rels = |list: &[(&str, &str)]| {
+        let inner: String = list.iter().enumerate().map(|(i, (kind, target))| format!("<Relationship Id=\"rId{}\" Type=\"{R_NS}/{kind}\" Target=\"{target}\"/>", i + 1)).collect();
+        format!("{XML_HEAD}<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">{inner}</Relationships>")
+    };
+    let mut doc = format!("{XML_HEAD}<w:document xmlns:w=\"{W_NS}\" xmlns:r=\"{R_NS}\"><w:body>");
+    let footer = format!("{XML_HEAD}<w:ftr xmlns:w=\"{W_NS}\"><w:p><w:pPr><w:pStyle w:val=\"Meta\"/><w:jc w:val=\"center\"/></w:pPr><w:r><w:t xml:space=\"preserve\">Page </w:t></w:r><w:fldSimple w:instr=\" PAGE \"><w:r><w:t>1</w:t></w:r></w:fldSimple></w:p></w:ftr>");
+    for (i, (style, t)) in l.iter().enumerate() {
+        // headings, the details line and all steps but the last stay with what follows
+        let keep = match style {
+            Style::Meta | Style::Step => l.get(i + 1).is_some_and(|n| n.0 == Style::Step),
+            _ => true,
+        };
+        let keep = if keep { "<w:keepNext/><w:keepLines/>" } else { "<w:keepLines/>" };
+        doc.push_str(&format!("<w:p><w:pPr><w:pStyle w:val=\"{}\"/>{keep}</w:pPr><w:r><w:t xml:space=\"preserve\">{}</w:t></w:r></w:p>", style_id(*style), xml(t)));
     }
-    doc.push_str("<w:sectPr><w:pgSz w:w=\"11906\" w:h=\"16838\"/><w:pgMar w:top=\"1134\" w:right=\"1134\" w:bottom=\"1134\" w:left=\"1134\"/></w:sectPr></w:body></w:document>");
+    doc.push_str("<w:sectPr><w:footerReference w:type=\"default\" r:id=\"rId2\"/><w:pgSz w:w=\"11906\" w:h=\"16838\"/><w:pgMar w:top=\"1134\" w:right=\"1134\" w:bottom=\"1134\" w:left=\"1134\"/></w:sectPr></w:body></w:document>");
     vec![
         ("[Content_Types].xml", types),
-        ("_rels/.rels", rel("officeDocument", "word/document.xml")),
+        ("_rels/.rels", rels(&[("officeDocument", "word/document.xml")])),
         ("word/document.xml", doc),
-        ("word/_rels/document.xml.rels", rel("styles", "styles.xml")),
+        ("word/_rels/document.xml.rels", rels(&[("styles", "styles.xml"), ("footer", "footer1.xml")])),
         ("word/styles.xml", styles_xml()),
+        ("word/footer1.xml", footer),
     ]
 }
 
@@ -277,7 +289,11 @@ mod print {
     pub(super) fn to_file(printer: &str, output: &std::path::Path, lines: &[(Style, String)]) -> Result<(), ()> {
         let (driver, printer, out, title) = (wide("WINSPOOL"), wide(printer), wide(&output.to_string_lossy()), wide("Brian activity"));
         unsafe {
-            let dc = CreateDCW(PCWSTR(driver.as_ptr()), PCWSTR(printer.as_ptr()), PCWSTR::null(), None);
+            // A4 for this document only; the printer's own settings are left alone
+            let mut paper = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, dmSpecVersion: DM_SPECVERSION.0 as u16, dmFields: DM_PAPERSIZE | DM_ORIENTATION, ..Default::default() };
+            paper.Anonymous1.Anonymous1.dmPaperSize = DMPAPER_A4 as i16;
+            paper.Anonymous1.Anonymous1.dmOrientation = DMORIENT_PORTRAIT as i16;
+            let dc = CreateDCW(PCWSTR(driver.as_ptr()), PCWSTR(printer.as_ptr()), PCWSTR::null(), Some(&paper));
             if dc.is_invalid() {
                 return Err(());
             }
@@ -299,47 +315,110 @@ mod print {
         }
     }
 
+    struct Line {
+        style: Style,
+        font: usize,
+        gap: i32,
+        step: i32,
+        indent: i32,
+        parts: Vec<String>,
+    }
+
+    impl Line {
+        fn height(&self) -> i32 {
+            self.gap + self.step * self.parts.len() as i32
+        }
+    }
+
+    /// The height from line `i` to the end of its job (a day heading goes with the job under it).
+    fn block_height(all: &[Line], i: usize) -> i32 {
+        let mut h = all[i].height();
+        let mut job = all[i].style == Style::Job;
+        for l in &all[i + 1..] {
+            match l.style {
+                Style::Day => break,
+                Style::Job if job => break,
+                Style::Job => job = true,
+                _ => {}
+            }
+            h += l.height();
+        }
+        h
+    }
+
     unsafe fn pages(dc: HDC, lines: &[(Style, String)]) -> Result<(), ()> {
         unsafe {
             let dpi = GetDeviceCaps(Some(dc), LOGPIXELSY).max(72);
             let (w, h) = (GetDeviceCaps(Some(dc), HORZRES), GetDeviceCaps(Some(dc), VERTRES));
             let margin = dpi * 3 / 4;
+            // the page number sits under the text, inside the bottom margin
+            let bottom = h - margin - dpi / 8;
             let face = wide("Segoe UI");
             let font = |points: i32, bold: bool| CreateFontW(-(points * dpi / 72), 0, 0, 0, if bold { 600 } else { 400 }, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, PCWSTR(face.as_ptr()));
             let fonts = [font(18, true), font(9, false), font(13, true), font(11, true), font(9, false), font(10, false)];
             let old = SelectObject(dc, fonts[1].into());
+            let all: Vec<Line> = lines
+                .iter()
+                .map(|(style, text)| {
+                    let (i, points, gap, indent) = match style {
+                        Style::Title => (0, 18, 0, 0),
+                        Style::Sub => (1, 9, 0, 0),
+                        Style::Day => (2, 13, 14, 0),
+                        Style::Job => (3, 11, 8, 0),
+                        Style::Meta => (4, 9, 0, 0),
+                        Style::Step => (5, 10, 0, dpi / 4),
+                    };
+                    SelectObject(dc, fonts[i].into());
+                    Line { style: *style, font: i, gap: gap * dpi / 72, step: points * dpi / 72 * 3 / 2, indent, parts: wrap(dc, text, w - 2 * margin - indent) }
+                })
+                .collect();
+            // a new page forgets the choices made on the last one, so they are made for every line
+            let put = |i: usize, x: i32, y: i32, text: &str| {
+                SelectObject(dc, fonts[i].into());
+                SetBkMode(dc, TRANSPARENT);
+                let u: Vec<u16> = text.encode_utf16().collect();
+                let _ = TextOutW(dc, x, y, &u);
+            };
+            let number = |n: u32| {
+                let t = format!("Page {n}");
+                SelectObject(dc, fonts[1].into());
+                put(1, (w - width(dc, &t)) / 2, h - margin * 2 / 3, &t);
+            };
             if StartPage(dc) <= 0 {
                 return Err(());
             }
-            SetBkMode(dc, TRANSPARENT);
-            let mut y = margin;
-            for (style, text) in lines {
-                let (i, points, gap, indent) = match style {
-                    Style::Title => (0, 18, 0, 0),
-                    Style::Sub => (1, 9, 0, 0),
-                    Style::Day => (2, 13, 14, 0),
-                    Style::Job => (3, 11, 8, 0),
-                    Style::Meta => (4, 9, 0, 0),
-                    Style::Step => (5, 10, 0, dpi / 4),
-                };
-                SelectObject(dc, fonts[i].into());
-                let step = points * dpi / 72 * 3 / 2;
-                y += gap * dpi / 72;
-                for part in wrap(dc, text, w - 2 * margin - indent) {
-                    if y + step > h - margin {
+            let (mut y, mut page) = (margin, 1);
+            let mut after_day = false;
+            for (n, line) in all.iter().enumerate() {
+                // a job (with its day heading) that fits on a page is not cut in two
+                let starts = line.style == Style::Day || (line.style == Style::Job && !after_day);
+                after_day = line.style == Style::Day;
+                if starts && y > margin {
+                    let need = block_height(&all, n);
+                    if y + need > bottom && need - line.gap <= bottom - margin {
+                        number(page);
                         if EndPage(dc) <= 0 || StartPage(dc) <= 0 {
                             return Err(());
                         }
-                        // a new page forgets the choices made on the last one
-                        SelectObject(dc, fonts[i].into());
-                        SetBkMode(dc, TRANSPARENT);
-                        y = margin;
+                        (y, page) = (margin, page + 1);
                     }
-                    let u: Vec<u16> = part.encode_utf16().collect();
-                    let _ = TextOutW(dc, margin + indent, y, &u);
-                    y += step;
+                }
+                if y > margin {
+                    y += line.gap;
+                }
+                for part in &line.parts {
+                    if y + line.step > bottom {
+                        number(page);
+                        if EndPage(dc) <= 0 || StartPage(dc) <= 0 {
+                            return Err(());
+                        }
+                        (y, page) = (margin, page + 1);
+                    }
+                    put(line.font, margin + line.indent, y, part);
+                    y += line.step;
                 }
             }
+            number(page);
             let ended = EndPage(dc) > 0;
             SelectObject(dc, old);
             for f in fonts {
@@ -365,6 +444,12 @@ fn pdf_bytes(printer: &str, lines: Vec<(Style, String)>, limit: Duration) -> Opt
     let given_up = Arc::new(AtomicBool::new(false));
     let (flag, path, printer) = (given_up.clone(), tmp.clone(), printer.to_string());
     std::thread::spawn(move || {
+        // two documents printed at the same moment can stall the printer: they take turns
+        static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        if flag.load(Ordering::SeqCst) {
+            return;
+        }
         let end = Instant::now() + limit;
         let mut got = None;
         if print::to_file(&printer, &path, &lines).is_ok() {
