@@ -139,6 +139,8 @@ pub const NOTICE_SECS: f32 = 5.0;
 // ---------------------------------------------------------------- fonts
 
 const SEMI: &str = "semibold";
+/// how far Segoe UI's glyphs move, as a part of the font size (negative = up)
+const SEGOE_LIFT: f32 = -0.13;
 
 /// Segoe UI from Windows' font folder, regular and semibold; the built-in font stays as the fallback.
 pub fn install_fonts(ctx: &egui::Context) {
@@ -148,13 +150,15 @@ pub fn install_fonts(ctx: &egui::Context) {
         (std::fs::read(dir.join("segoeui.ttf")).ok(), std::fs::read(dir.join("seguisb.ttf")).ok())
     });
     let mut f = egui::FontDefinitions::default();
+    // Segoe UI's tall ascent puts its letters low in a line box: this one shift centres them everywhere
+    let tweak = egui::FontTweak { y_offset_factor: SEGOE_LIFT, ..Default::default() };
     if let Some(b) = regular {
-        f.font_data.insert("segoe".into(), egui::FontData::from_owned(b.clone()).into());
+        f.font_data.insert("segoe".into(), egui::FontData::from_owned(b.clone()).tweak(tweak.clone()).into());
         f.families.entry(FontFamily::Proportional).or_default().insert(0, "segoe".into());
     }
     let mut list = f.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     if let Some(b) = semi {
-        f.font_data.insert("segoe-semi".into(), egui::FontData::from_owned(b.clone()).into());
+        f.font_data.insert("segoe-semi".into(), egui::FontData::from_owned(b.clone()).tweak(tweak).into());
         list.insert(0, "segoe-semi".into());
     }
     f.families.insert(FontFamily::Name(SEMI.into()), list);
@@ -539,6 +543,8 @@ pub fn star(p: &egui::Painter, c: Pos2, r: f32, col: Color32) {
         mesh.add_triangle(0, 1 + i, 1 + (i + 1) % 8);
     }
     p.add(egui::Shape::mesh(mesh));
+    // a mesh has hard edges: a thin anti-aliased outline of the same colour smooths them
+    p.add(egui::Shape::closed_line((0..8).map(pt).collect(), Stroke::new(1.0, col)));
 }
 
 /// Brian's small star badge.
@@ -560,13 +566,17 @@ pub fn search(ui: &mut Ui, query: &mut String, hint: &str) {
     let stroke = Stroke::new(if focused { 2.0 } else { 1.0 }, if focused { ACCENT() } else { BORDER() });
     egui::Frame::new().fill(RAISED()).stroke(stroke).corner_radius(R_CARD).inner_margin(egui::Margin::symmetric(S3 as i8, S2 as i8)).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
+        // a row of a known height, so that everything in it is centred on one line
+        ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), S6), egui::Layout::left_to_right(egui::Align::Center), |ui| {
             let (r, _) = ui.allocate_exact_size(Vec2::splat(S4 + S1), Sense::hover());
-            let st = Stroke::new(1.6, MUTED());
-            ui.painter().circle_stroke(r.center() - Vec2::splat(1.5), 5.5, st);
-            ui.painter().line_segment([r.center() + Vec2::splat(2.5), r.center() + Vec2::splat(7.0)], st);
             let w = ui.available_width() - BUTTON_H;
-            ui.add(egui::TextEdit::singleline(query).id(id).hint_text(hint).desired_width(w).frame(egui::Frame::NONE));
+            // as tall as the row, so the words are level with the magnifier
+            let te = ui.add_sized([w, S6], egui::TextEdit::singleline(query).id(id).hint_text(hint).desired_width(w).vertical_align(egui::Align::Center).frame(egui::Frame::NONE));
+            // the magnifier is drawn on the words' own centre line
+            let c = Pos2::new(r.center().x, te.rect.center().y);
+            let st = Stroke::new(1.6, MUTED());
+            ui.painter().circle_stroke(c - Vec2::splat(1.5), 5.5, st);
+            ui.painter().line_segment([c + Vec2::splat(2.5), c + Vec2::splat(7.0)], st);
             if !query.is_empty() {
                 let (r, resp) = ui.allocate_exact_size(Vec2::splat(S4 + S1), Sense::click());
                 resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Clear search"));
