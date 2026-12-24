@@ -343,6 +343,7 @@ impl AgentHandle {
                     let s = settings.read().unwrap_or_else(|e| e.into_inner()).clone();
                     let started = Instant::now();
                     crate::runlog::set_level(&s.log_level);
+                    crate::runlog::set_text_logging(s.log_commands || s.log_transcripts);
                     crate::runlog::job_begin(&format!("{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)), &sh.last_cmd.lock().unwrap().clone(), &s.vision_engine);
                     crate::runlog::line(&format!("job start engine={}", s.vision_engine));
                     hybrid_begin(&s);
@@ -1973,12 +1974,16 @@ fn take_answer(sh: &Shared) -> Option<String> {
     {
         let mut a = sh.answers.lock().unwrap();
         if !a.is_empty() {
-            return Some(a.remove(0));
+            let t = a.remove(0);
+            crate::runlog::private(&t);
+            return Some(t);
         }
     }
     let mut c = sh.corrections.lock().unwrap();
     if !c.is_empty() {
-        return Some(c.remove(0));
+        let t = c.remove(0);
+        crate::runlog::private(&t);
+        return Some(t);
     }
     None
 }
@@ -2967,6 +2972,7 @@ enum Corr {
 /// it is never permission (permission answers have their own path).
 fn drain_corrections(sh: &Shared, sess: &mut brain::Session, pause: &mut brain::Pause, em: &Emitter) -> Corr {
     let items: Vec<String> = std::mem::take(&mut *sh.corrections.lock().unwrap());
+    items.iter().for_each(|t| crate::runlog::private(t));
     let mut out = Corr::None;
     for t in items {
         match brain::classify_correction(&t) {
@@ -5319,6 +5325,9 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                     if !step_changed && crate::clickguard::state_effect(res, pre_toggle) {
                         step_changed = true;
                     }
+                }
+                if let Action::TypeText { text, .. } = &action {
+                    crate::runlog::private(text);
                 }
                 let desc = if let Err(e) = &r { format!("{desc}: {}", fields::public(&e.to_string())) } else { desc };
                 if let Ok(res) = &r {

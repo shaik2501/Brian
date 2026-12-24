@@ -7,6 +7,13 @@ fn empty_string() -> String {
 
 const OLD_DEFAULT_MAX_STEPS: u32 = 25;
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum KeySource {
+    Saved,
+    Environment,
+    File,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -59,6 +66,9 @@ pub struct Settings {
     pub vad_end_ms: u32,
     /// write what you said into brian.log (off by default; only its length is logged otherwise)
     pub log_transcripts: bool,
+    /// write typed commands and typed text into the job logs (off for new installs; files of finished setups that
+    /// lack it get it on, as they behaved before)
+    pub log_commands: bool,
     /// replay saved routines for a repeated typed command, and keep new ones
     pub routines_on: bool,
     /// the first-run setup screen has been shown (or skipped)
@@ -196,6 +206,7 @@ impl Default for Settings {
             mic_preroll: true,
             vad_end_ms: 500,
             log_transcripts: false,
+            log_commands: false,
             routines_on: true,
             onboarded: false,
             tools_dir: String::new(),
@@ -236,6 +247,9 @@ impl Settings {
             v.permission_mode = if v.confirm_risky == Some(false) { "bypass" } else { "ask" }.into();
         }
         v.confirm_risky = None;
+        if v.onboarded && !s.parse::<toml::Table>().is_ok_and(|t| t.contains_key("log_commands")) {
+            v.log_commands = true;
+        }
         // only settings still at the old default of 25 steps move to the new default
         if v.max_steps == OLD_DEFAULT_MAX_STEPS {
             v.max_steps = 60;
@@ -264,6 +278,17 @@ impl Settings {
         let s = toml::to_string_pretty(self)?;
         std::fs::write(Self::path(), s)?;
         Ok(())
+    }
+
+    /// Where the key in use comes from: the settings file, Windows' environment, or the deskdive env file.
+    pub fn key_source(&self) -> Option<KeySource> {
+        if !self.api_key.trim().is_empty() {
+            Some(KeySource::Saved)
+        } else if std::env::var("GEMINI_API_KEY").is_ok_and(|k| !k.trim().is_empty()) {
+            Some(KeySource::Environment)
+        } else {
+            self.resolve_api_key().map(|_| KeySource::File)
+        }
     }
 
     /// field -> env GEMINI_API_KEY -> %USERPROFILE%\.config\deskdive\env
@@ -305,6 +330,14 @@ mod tests {
 
     use super::*;
     use crate::perms::PermMode;
+    #[test]
+    fn a_finished_setup_without_the_marker_keeps_logging_commands() {
+        assert!(Settings::from_toml("onboarded = true\n").unwrap().log_commands);
+        assert!(!Settings::from_toml("onboarded = true\nlog_commands = false\n").unwrap().log_commands);
+        assert!(!Settings::from_toml("").unwrap().log_commands);
+        let new = toml::to_string_pretty(&Settings { onboarded: true, ..Default::default() }).unwrap();
+        assert!(!Settings::from_toml(&new).unwrap().log_commands, "a new install stays off");
+    }
     #[test]
     fn migration() {
         assert_eq!(Settings::from_toml("").unwrap().mode(), PermMode::Ask);
