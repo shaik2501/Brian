@@ -29,10 +29,25 @@ fn vowel(c: u8) -> bool {
     matches!(c, b'a' | b'e' | b'i' | b'o' | b'u' | b'y')
 }
 
+/// Whisper writes some names with accents ("Tom\u{e1}s"): the plain letter sounds near enough.
+fn unaccented(c: char) -> char {
+    match c {
+        '\u{e0}'..='\u{e5}' | '\u{101}' => 'a',
+        '\u{e7}' => 'c',
+        '\u{e8}'..='\u{eb}' | '\u{113}' => 'e',
+        '\u{ec}'..='\u{ef}' | '\u{12b}' => 'i',
+        '\u{f1}' => 'n',
+        '\u{f2}'..='\u{f6}' | '\u{f8}' | '\u{14d}' => 'o',
+        '\u{f9}'..='\u{fc}' | '\u{16b}' => 'u',
+        '\u{fd}' | '\u{ff}' => 'y',
+        other => other,
+    }
+}
+
 /// One word without the letters that are hardly heard: a silent e at its end ("shake", "code"), and the r of a last
 /// syllable ("razor").
 fn heard_letters(w: &str) -> Vec<u8> {
-    let b: Vec<u8> = w.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c as u8).collect();
+    let b: Vec<u8> = w.chars().map(unaccented).filter(|c| c.is_ascii_alphanumeric()).map(|c| c as u8).collect();
     let n = b.len();
     let n = if n > 3 && (b[n - 1] == b'e' && !vowel(b[n - 2]) || b[n - 1] == b'r' && matches!(b[n - 2], b'o' | b'e') && !vowel(b[n - 3])) { n - 1 } else { n };
     b[..n].to_vec()

@@ -647,6 +647,30 @@ pub fn person_says(voice: &str, text: &str) -> Vec<f32> {
 
 /// The voice tests share one "is Brian talking?" state, so they take turns. Those that need the Kokoro files are
 /// ignored by default: `cargo test tts:: -- --ignored --test-threads=1 --nocapture`. None of them makes a sound.
+/// Lines spoken into memory as 16 kHz mono WAV files, for tests of the hearing. Nothing is played.
+#[cfg(test)]
+pub fn wavs_for_test(lines: &[&str]) -> Vec<Vec<u8>> {
+    let paths = find(&crate::settings::Settings::default()).expect("Kokoro is needed for this test");
+    let eng = Engine::load(&paths, lang_of("am_onyx"), THREADS).unwrap();
+    lines
+        .iter()
+        .map(|l| {
+            let mut all = vec![0.0f32; 6000];
+            all.extend(eng.synth(l, sid("am_onyx"), 1.0).unwrap());
+            all.extend(vec![0.0f32; 6000]);
+            let spec = hound::WavSpec { channels: 1, sample_rate: 16_000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+            let mut out = std::io::Cursor::new(Vec::new());
+            let mut w = hound::WavWriter::new(&mut out, spec).unwrap();
+            for s in crate::audio::resample(&all, eng.rate, 16_000) {
+                w.write_sample((s.clamp(-1.0, 1.0) * 32767.0) as i16).unwrap();
+            }
+            w.finalize().unwrap();
+            out.into_inner()
+        })
+        .collect()
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;

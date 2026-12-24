@@ -697,12 +697,16 @@ pub async fn transcribe_timed(wav: &[u8], s: &Settings) -> Result<(String, SttTi
 }
 
 #[cfg(test)]
+#[path = "stt_names_test.rs"]
+mod names_test;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{Read, Write};
 
     /// the tests that set the server's state take turns
-    static STATE_TESTS: Mutex<()> = Mutex::new(());
+    pub(super) static STATE_TESTS: Mutex<()> = Mutex::new(());
 
     /// The real speech server on a free port of its own: started, stopped by its handle and started again.
     #[test]

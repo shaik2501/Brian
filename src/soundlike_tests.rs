@@ -68,6 +68,7 @@ const SAME: &[(&str, &str)] = &[
     ("ivy players fin ch", "ivyplayers finch"),
     ("quarterly re port", "Quarterly Report"),
     ("down loads", "Downloads"),
+    ("Tom\u{e1}s V\u{e9}ren", "Tomas Verrin"),
 ];
 
 /// Pairs that must never be taken for one another.
