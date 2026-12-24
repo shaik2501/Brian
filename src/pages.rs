@@ -501,7 +501,7 @@ mod tests {
     #[test]
     fn every_open_settings_path_lands_on_the_settings_page() {
         assert_eq!(page_for_open_settings(), Page::Settings);
-        assert_eq!(Page::TOP.iter().chain([Page::Setup, Page::Settings].iter()).count(), 6);
+        assert_eq!(Page::TOP.iter().chain([Page::Setup, Page::Settings].iter()).count(), if cfg!(feature = "remote") { 6 } else { 5 });
         assert_eq!(Page::Settings.label(), "Settings");
     }
 }
