@@ -40,6 +40,30 @@ pub fn playing_apps() -> Vec<String> {
     out
 }
 
+/// The other app that has a microphone open (a call, a recording), by its exe name ("" when that cannot be read);
+/// None when no other app has one. Read only.
+pub fn mic_user() -> Option<String> {
+    use windows::Win32::Media::Audio::{eCapture, eCommunications};
+    let own = std::process::id();
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let Ok(en) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else { return None };
+        [eConsole, eCommunications].into_iter().find_map(|role| {
+            let dev = en.GetDefaultAudioEndpoint(eCapture, role).ok()?;
+            let mgr = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None).ok()?;
+            let list = mgr.GetSessionEnumerator().ok()?;
+            (0..list.GetCount().unwrap_or(0)).find_map(|i| {
+                let ctl = list.GetSession(i).ok()?;
+                if ctl.GetState().map_or(true, |s| s != AudioSessionStateActive) {
+                    return None;
+                }
+                let pid = ctl.cast::<IAudioSessionControl2>().ok().and_then(|c| c.GetProcessId().ok()).unwrap_or(0);
+                (pid != 0 && pid != own).then(|| exe_stem(pid).unwrap_or_default())
+            })
+        })
+    }
+}
+
 fn exe_stem(pid: u32) -> Option<String> {
     if pid == 0 {
         return None;

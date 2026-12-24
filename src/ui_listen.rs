@@ -57,6 +57,7 @@ impl BrianApp {
                 self.listening = Some(Listening { session: listen::Session::new(Instant::now()), listener, lock_checked: Instant::now(), wall: std::time::SystemTime::now() });
                 crate::runlog::line("listening: started");
                 self.listen_line("I'm listening. Start with \"Brian\".");
+                self.warm_voice();
             }
             Err(e) => {
                 crate::runlog::line(&format!("listening: not started: {e}"));

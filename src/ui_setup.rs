@@ -1099,7 +1099,13 @@ impl SetupUi {
         });
     }
 
+    /// The setup's microphone test is recording.
+    pub(super) fn mic_recording(&self) -> bool {
+        self.recording.is_some()
+    }
+
     fn test_mic(&mut self, env: &Env) {
+        crate::tts::stop_all(); // the test must hear the user, not Brian
         let speech_works = self.speech.passed() || (self.reopened && self.speech_missing.is_empty());
         if !speech_works {
             self.mic = Check::Failed("The test needs speech recognition. Finish the Speech step first, or do this later.".into(), Fix::None);

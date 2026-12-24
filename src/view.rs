@@ -754,6 +754,10 @@ pub struct SettingsCtx<'a> {
     pub show_cursor: &'a mut bool,
     pub bubble_on: &'a mut bool,
     pub talk_label: &'a str,
+    /// why replies cannot be spoken on this computer; None when they can
+    pub voice_reason: Option<&'a str>,
+    /// why the last reply was only shown although speaking is on
+    pub voice_note: Option<&'a str>,
     pub pick: PickView<'a>,
     pub pick_msg: Option<(bool, &'a str)>,
     pub mem: &'a MemView,
@@ -781,6 +785,7 @@ pub enum SAct {
     ClearAllowed,
     Quit,
     VoiceChanged,
+    PlaySample,
     CursorToggled,
     BubbleToggled,
     TalkCapture,
@@ -1359,7 +1364,7 @@ fn memory_section(ui: &mut Ui, c: &mut SettingsCtx, acts: &mut Vec<SAct>) {
 }
 
 fn voice(ui: &mut Ui, c: &mut SettingsCtx, acts: &mut Vec<SAct>) {
-    label_muted(ui, &format!("How Brian listens. Hold {} and speak, or double-click the bubble to talk hands-free. Replies are shown as text.", c.talk_label));
+    label_muted(ui, &format!("How Brian listens and speaks. Hold {} and speak, or double-click the bubble to talk hands-free. Replies are always shown as text.", c.talk_label));
     ui.add_space(S1);
     let e = &mut *c.edit;
     let before = (e.mic_device.clone(), e.free_idle_memory);
@@ -1375,6 +1380,50 @@ fn voice(ui: &mut Ui, c: &mut SettingsCtx, acts: &mut Vec<SAct>) {
     });
     ui.checkbox(&mut e.free_idle_memory, "Free memory when idle");
     if before != (e.mic_device.clone(), e.free_idle_memory) {
+        acts.push(SAct::VoiceChanged);
+    }
+    ui.add_space(S2);
+    spoken_replies(ui, c, acts);
+}
+
+fn spoken_replies(ui: &mut Ui, c: &mut SettingsCtx, acts: &mut Vec<SAct>) {
+    let ok = c.voice_reason.is_none();
+    let e = &mut *c.edit;
+    ui.label(RichText::new("Spoken replies").size(16.0).strong());
+    let mut on = e.speak_replies && ok;
+    if ui.add_enabled(ok, egui::Checkbox::new(&mut on, "Speak replies out loud")).changed() {
+        e.speak_replies = on;
+        acts.push(SAct::VoiceChanged);
+    }
+    if let Some(why) = c.voice_reason {
+        label_muted(ui, why);
+        return;
+    }
+    label_muted(ui, "Results, questions and permission questions are said. During a call or a full-screen video they are only shown.");
+    if let Some(note) = c.voice_note.filter(|_| on) {
+        ui.label(RichText::new(note).color(WARNING()));
+    }
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        field(ui, "Voice");
+        egui::ComboBox::from_id_salt("voice_name").width(220.0).selected_text(crate::speak::voice_label(&e.voice_name)).show_ui(ui, |ui| {
+            for v in crate::speak::VOICES {
+                changed |= ui.selectable_value(&mut e.voice_name, v.to_string(), crate::speak::voice_label(v)).changed();
+            }
+        });
+    });
+    ui.horizontal(|ui| {
+        field(ui, "Speed");
+        changed |= ui.add(egui::Slider::new(&mut e.voice_speed, 0.7..=1.3).fixed_decimals(2)).changed();
+    });
+    ui.horizontal(|ui| {
+        field(ui, "Volume");
+        changed |= ui.add(egui::Slider::new(&mut e.voice_volume, 0.1..=1.5).fixed_decimals(2)).changed();
+    });
+    if button(ui, "Play a sample", Btn::Secondary, Some(Icon::Play), true, None).clicked() {
+        acts.push(SAct::PlaySample);
+    }
+    if changed {
         acts.push(SAct::VoiceChanged);
     }
 }

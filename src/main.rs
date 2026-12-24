@@ -75,6 +75,8 @@ mod fetch;
 mod speech;
 mod stt;
 mod reply;
+mod speak;
+mod tts;
 mod tools;
 mod uia;
 mod ui;

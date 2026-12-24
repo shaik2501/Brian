@@ -74,6 +74,12 @@ If a speech program says Windows is missing a runtime, the setup offers Microsof
 
 **Faster steps (optional).** Settings, General, "Watch the screen for faster steps (hybrid)". This is new and off by default.
 
+## Spoken replies
+
+Brian can say results, questions and permission questions out loud. This is off by default: the switch is "Speak replies out loud" in Settings > Voice. Everything is still shown as text.
+
+It needs the Kokoro voice files, which the setup does not install yet. Without them the switch is greyed out and says why. During a call or a full-screen video, replies are only shown.
+
 ## Safety and privacy
 
 - With the normal setting, **pictures of your screen and your commands are sent to Google Gemini**.

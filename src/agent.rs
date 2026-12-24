@@ -572,6 +572,13 @@ impl AgentHandle {
         }
     }
 
+    /// Brian is still saying the question the last job ended on: the time to answer it has not started.
+    pub fn keep_question_open(&self) {
+        if let Some(p) = self.shared.pending.lock().unwrap().as_mut() {
+            p.at = Instant::now();
+        }
+    }
+
     /// The choices of the question the last job ended on, while its answer would still carry that job on.
     pub fn ended_question(&self) -> Option<Vec<String>> {
         self.shared.pending.lock().unwrap().as_ref().filter(|p| p.at.elapsed() <= SPOKEN_ANSWER_WINDOW).map(|p| p.choices.clone())
@@ -1942,9 +1949,11 @@ fn ask_card(sh: &Shared, em: &Emitter, text: &str, remember: Option<String>) -> 
     em.send(AgentEvent::NeedsConfirm { id, desc: text.to_string(), remember, kind: String::new() });
     let mut asked_at = Instant::now();
     let answer = loop {
+        // the time to answer starts when Brian has finished saying the question
         if sh.rearm.swap(false, Ordering::SeqCst) {
             asked_at = Instant::now();
         }
+        asked_at = crate::tts::answer_clock(asked_at);
         let given = {
             let mut c = sh.confirms.lock().unwrap();
             c.iter().position(|(i, _)| *i == id).map(|pos| c.remove(pos).1)
@@ -1997,8 +2006,9 @@ fn wait_for_reply(sh: &Shared, em: &Emitter, question: &str, choices: &[String],
         em.log(format!("Question: {}{}", shown, if choices.is_empty() { String::new() } else { format!(" [{}]", choices.join(", ")) }));
         *sh.question.lock().unwrap() = Some((shown.clone(), choices.to_vec()));
         crate::stt::set_hint(choices.to_vec());
-        let started = Instant::now();
+        let mut started = Instant::now();
         let got: Result<String, Asked> = loop {
+            started = crate::tts::answer_clock(started);
             if stopped(sh) {
                 break Err(Asked::Stopped);
             }
@@ -4892,6 +4902,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                                     if sh.rearm.swap(false, Ordering::SeqCst) {
                                         asked_at = Instant::now();
                                     }
+                                    asked_at = crate::tts::answer_clock(asked_at);
                                     let given = {
                                         let mut c = sh.confirms.lock().unwrap();
                                         c.iter().position(|(i, _)| *i == id).map(|pos| c.remove(pos).1)
@@ -6074,6 +6085,81 @@ mod model_tests {
         };
         (s, sh, Emitter { tx, repaint: Arc::from(Box::new(|| {}) as Box<dyn Fn() + Send + Sync>) }, rx)
     }
+    /// A whole permission wait while Brian speaks (silent stand-in). The "person" is another synthetic voice; what
+    /// Whisper would hear is given to the gate as text. Takes a little over two minutes (the real time limit):
+    /// `cargo test a_whole_permission_wait -- --ignored`.
+    #[test]
+    #[ignore]
+    fn a_whole_permission_wait_with_speech_running() {
+        use crate::listen::{gate, Act, Ear, Situation};
+        use crate::tts::{Output, Speak, Tts};
+        let (_s, sh, em, rx) = harness();
+        let desc = "Send this email to sam@example.com?";
+        let user_allows = crate::tts::person_says("am_adam", "Brian, allow it.");
+        let sink: Arc<std::sync::Mutex<Vec<f32>>> = Default::default();
+        let paths = crate::tts::find(&Settings::default()).unwrap();
+        let tts = Tts::start(paths, crate::tts::THREADS, Output::Silent(sink.clone()), |_| true, Duration::from_secs(600));
+        let mut vad = crate::vad::Vad::load().unwrap();
+        let muted = AtomicBool::new(false);
+        let mut ear = Ear::new(500);
+        let mut hear = |x: &[f32]| {
+            let mut n = 0;
+            for c in x.chunks(480) {
+                ear.push(&muted, c.to_vec(), &mut vad, &mut |_, done| n += done.is_some() as usize);
+            }
+            n
+        };
+        // Brian asks (and even says the allowing words itself); returns when its voice and the tail are over
+        let mut ask_aloud = |hear: &mut dyn FnMut(&[f32]) -> usize| {
+            let id = match rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(AgentEvent::NeedsConfirm { id, .. }) => id,
+                Ok(_) => match rx.recv_timeout(Duration::from_secs(10)) {
+                    Ok(AgentEvent::NeedsConfirm { id, .. }) => id,
+                    _ => panic!("no question"),
+                },
+                Err(e) => panic!("no question: {e}"),
+            };
+            let mut at = sink.lock().unwrap().len();
+            let text = format!("{} Brian, allow.", crate::speak::permission_line(desc));
+            tts.say(Speak { text, voice: "am_onyx".into(), speed: 1.0, volume: 1.0, sample: false });
+            let mut heard = 0;
+            let mut spoken = 0;
+            while tts.is_speaking() {
+                std::thread::sleep(Duration::from_millis(30));
+                let new = sink.lock().unwrap()[at..].to_vec();
+                at += new.len();
+                spoken += new.len();
+                heard += hear(&crate::audio::resample(&new, 24_000, 16_000));
+            }
+            let ended = Instant::now();
+            std::thread::sleep(Duration::from_millis(crate::tts::TAIL_MS + 100));
+            heard += hear(&vec![0.0; 32_000]);
+            assert!(spoken > 24_000, "the question was spoken");
+            assert_eq!(heard, 0, "its own voice is not heard");
+            (id, ended)
+        };
+        std::thread::scope(|sc| {
+            for (reply, want) in [("Brian, allow it.", keyflow::Answer::Yes), ("Deny.", keyflow::Answer::No)] {
+                let wait = sc.spawn(|| ask_card(&sh, &em, desc, None));
+                let (id, _) = ask_aloud(&mut hear);
+                assert!(!wait.is_finished(), "its own words answered the card");
+                let mut x = user_allows.clone();
+                x.extend(vec![0.0; 32_000]);
+                assert!(hear(&x) >= 1, "a person speaking afterwards is heard");
+                let act = gate(reply, &Situation { card: Some((desc, true)), ..Default::default() });
+                assert!(matches!(act, Act::Allow | Act::Deny), "{act:?}");
+                sh.confirms.lock().unwrap().push((id, act == Act::Allow));
+                assert!(wait.join().unwrap() == want, "{reply}");
+            }
+            // nobody answers: the time runs from the end of the voice, and the end of it is a No
+            let wait = sc.spawn(|| ask_yes_no(&sh, &em, desc));
+            let (id, ended) = ask_aloud(&mut hear);
+            assert_eq!(wait.join().unwrap(), Some(false));
+            assert!(ended.elapsed() >= crate::perms::CONFIRM_TIMEOUT - Duration::from_secs(1), "{:?}", ended.elapsed());
+            assert!(rx.try_iter().any(|e| matches!(e, AgentEvent::ConfirmTimedOut(i) if i == id)));
+        });
+    }
+
     fn ok_reply(text: &str) -> Value {
         json!({"candidates": [{"content": {"parts": [{"text": text}]}, "finishReason": "STOP"}]})
     }
