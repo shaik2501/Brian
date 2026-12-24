@@ -27,7 +27,8 @@ pub const SAMPLE: &str = "Hi, I'm Brian. I opened your email and everything look
 /// Short lines made ahead of time so they come at once.
 pub const READY_LINES: [&str; 3] = ["Done.", "Okay.", "I can't do that."];
 
-const SECRET_WORDS: [&str; 7] = ["password", "passcode", "code", "pin", "otp", "secret", "key"];
+const SECRET_WORDS: [&str; 18] = ["password", "passwords", "passcode", "passcodes", "code", "codes", "pin", "pins", "otp", "otps", "secret", "secrets", "key", "keys", "credential", "credentials", "token", "cvv"];
+const DETAILS: &str = "The details are on the screen.";
 /// A result longer than this is not read out while something else is playing.
 pub const SHORT_WHILE_PLAYING: usize = 80;
 
@@ -35,6 +36,10 @@ pub const SHORT_WHILE_PLAYING: usize = 80;
 /// first `sentences` of a long one. None when there is nothing to say.
 pub fn speakable(text: &str, sentences: usize) -> Option<String> {
     let text = text.replace("(unverified)", "");
+    // judged on the whole reply, before any of it is cut: the value may be in the next sentence or line
+    if carries_a_secret(&text) {
+        return Some(DETAILS.into());
+    }
     let mut parts: Vec<String> = Vec::new();
     for line in text.lines() {
         let line = unlink(line.trim().trim_start_matches(['-', '*', '•', '>', '#']).trim());
@@ -97,16 +102,43 @@ fn unlink(s: &str) -> String {
     s
 }
 
-/// A sentence that may carry a password or a code is not read at all; addresses and long numbers are left out.
-fn hide_private(s: &str) -> String {
-    let low = s.to_lowercase();
+/// A secret word and, anywhere in the reply, something that may be its value.
+fn carries_a_secret(text: &str) -> bool {
+    let low = text.to_lowercase().replace("://", " ");
     let words: Vec<&str> = low.split(|c: char| !c.is_alphanumeric()).collect();
-    let secret_word = SECRET_WORDS.iter().any(|w| words.contains(w));
-    let value = s.chars().any(|c| c.is_ascii_digit()) || s.contains(':') || words.contains(&"is");
-    if secret_word && value {
-        return "The details are on the screen.".into();
+    let value = low.chars().any(|c| c.is_ascii_digit()) || low.contains(':') || words.contains(&"is") || words.contains(&"are");
+    value && words.iter().any(|w| SECRET_WORDS.contains(w) || *w == "tokens")
+}
+
+/// "482 913" and "4111 1111 1111 1111" are one long number.
+fn join_split_digits(s: &str) -> String {
+    let digits = |w: &str| {
+        let core = w.trim_end_matches(['.', ',', '!', '?', ':', ';']);
+        !core.is_empty() && core.chars().all(|c| c.is_ascii_digit() || c == '-')
+    };
+    let words: Vec<&str> = s.split_whitespace().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        let mut j = i;
+        // a mark after a group ends the number
+        while j < words.len() && digits(words[j]) && (j == i || words[j - 1].ends_with(|c: char| c.is_ascii_digit())) {
+            j += 1;
+        }
+        if j > i + 1 {
+            out.push(words[i..j].concat());
+            i = j;
+        } else {
+            out.push(words[i].to_string());
+            i += 1;
+        }
     }
-    s.split_whitespace()
+    out.join(" ")
+}
+
+/// Addresses and long numbers are left out.
+fn hide_private(s: &str) -> String {
+    join_split_digits(s).split_whitespace()
         .map(|w| {
             let core = w.trim_end_matches(['.', ',', '!', '?', ':', ';']);
             let tail = &w[core.len()..];
@@ -243,6 +275,11 @@ mod tests {
         let s = speakable("Sent it to sam.lee@example.com, account 12345678.", 2).unwrap();
         assert_eq!(s, "Sent it to an address, account a number.");
         assert_eq!(speakable("I opened the code editor.", 2).unwrap(), "I opened the code editor.");
+        for t in ["The Wi-Fi password is:\nhunter2", "Here is your code. 4829.", "Done. I found it.\nYour passwords are below.\nhunter2", "Recovery codes. 11 22", "The CVV: 123", "Your credentials are admin and swordfish", "Token: abcd"] {
+            assert_eq!(speakable(t, 2).unwrap(), "The details are on the screen.", "{t}");
+        }
+        assert_eq!(speakable("Call 482 913 now.", 2).unwrap(), "Call a number now.");
+        assert_eq!(speakable("Pages 4, 5 and 6 are open.", 2).unwrap(), "Pages 4, 5 and 6 are open.");
     }
 
     #[test]
