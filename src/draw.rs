@@ -91,18 +91,27 @@ pub fn trim_borders(img: &RgbImage) -> RgbImage {
         let mid = pts[pts.len() / 2];
         (pts.iter().filter(|p| close(p, &mid, 14)).count() * 100 >= pts.len() * 98).then_some(mid)
     };
+    // a side's border has the colour of its outermost line; a smooth sky inside a frame has another one
+    let outer = [
+        even((0..w).map(|x| img.get_pixel(x, 0).0).collect()),
+        even((0..w).map(|x| img.get_pixel(x, h - 1).0).collect()),
+        even((0..h).map(|y| img.get_pixel(0, y).0).collect()),
+        even((0..h).map(|y| img.get_pixel(w - 1, y).0).collect()),
+    ];
+    let outer: Vec<[u8; 3]> = outer.into_iter().flatten().collect();
+    let border = |line: Vec<[u8; 3]>| even(line).is_some_and(|c| outer.iter().any(|o| close(&c, o, 14)));
     loop {
         let before = (l, t, r, b);
-        if b - t > 24 && even((l..r).map(|x| img.get_pixel(x, t).0).collect()).is_some() {
+        if b - t > 24 && border((l..r).map(|x| img.get_pixel(x, t).0).collect()) {
             t += 1;
         }
-        if b - t > 24 && even((l..r).map(|x| img.get_pixel(x, b - 1).0).collect()).is_some() {
+        if b - t > 24 && border((l..r).map(|x| img.get_pixel(x, b - 1).0).collect()) {
             b -= 1;
         }
-        if r - l > 24 && even((t..b).map(|y| img.get_pixel(l, y).0).collect()).is_some() {
+        if r - l > 24 && border((t..b).map(|y| img.get_pixel(l, y).0).collect()) {
             l += 1;
         }
-        if r - l > 24 && even((t..b).map(|y| img.get_pixel(r - 1, y).0).collect()).is_some() {
+        if r - l > 24 && border((t..b).map(|y| img.get_pixel(r - 1, y).0).collect()) {
             r -= 1;
         }
         if before == (l, t, r, b) {
