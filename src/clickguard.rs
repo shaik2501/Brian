@@ -802,3 +802,63 @@ mod no_progress_tests {
         assert!(stuck_summary(6, "").contains("couldn't finish"));
     }
 }
+
+/// A key combination that closes a window or a browser tab.
+pub fn close_key(keys: &str) -> bool {
+    let k = keys.to_lowercase().replace(' ', "").replace("control", "ctrl");
+    matches!(k.as_str(), "alt+f4" | "ctrl+w" | "ctrl+f4" | "ctrl+shift+w")
+}
+
+/// Did the user's own words ask for something to be closed?
+pub fn close_asked(command: &str) -> bool {
+    let c = command.to_lowercase().replace('\u{2019}', "'");
+    if ["don't close", "do not close", "without closing", "never close"].iter().any(|p| c.contains(p)) {
+        return false;
+    }
+    words(&c).iter().any(|w| matches!(w.as_str(), "close" | "closes" | "closing" | "quit" | "exit"))
+}
+
+/// The title bar or tab strip: this far down from a window's top edge.
+const TITLE_STRIP_PX: i32 = 60;
+
+/// A press on a Close in a window's title bar or tab strip. `names` = what the point is called (the model's label,
+/// the control under it, the listed element). A Close further down (a pop-up, a panel) is not this.
+pub fn title_bar_close(names: &[&str], point: (i32, i32), window: Rect) -> bool {
+    inside(window, point.0, point.1) && point.1 < window.1 + TITLE_STRIP_PX && names.iter().any(|n| words(n).iter().any(|w| w == "close"))
+}
+
+#[cfg(test)]
+mod close_tests {
+    use super::*;
+
+    #[test]
+    fn closing_keys_and_title_bar_close_are_recognised() {
+        for k in ["alt+f4", "Ctrl+W", "ctrl + f4", "ctrl+shift+w"] {
+            assert!(close_key(k), "{k}");
+        }
+        for k in ["ctrl+t", "escape", "f4", "ctrl+a"] {
+            assert!(!close_key(k), "{k}");
+        }
+        let win = (100, 50, 1700, 1000);
+        assert!(title_bar_close(&["Close"], (1680, 65), win));
+        assert!(title_bar_close(&["", "Close tab"], (400, 70), win));
+        assert!(!title_bar_close(&["Close"], (900, 500), win), "a pop-up's own Close");
+        assert!(!title_bar_close(&["Compose"], (400, 70), win));
+    }
+
+    #[test]
+    fn only_the_users_own_words_ask_for_closing() {
+        assert!(close_asked("close this tab"));
+        assert!(close_asked("Quit notepad"));
+        assert!(!close_asked("write an email to the closest branch"));
+        assert!(!close_asked("write it but don't close the window"));
+    }
+
+    #[test]
+    fn closing_keys_are_a_risk_to_ask_about() {
+        let key = |k: &str| crate::safety::risky_for(&crate::tools::Action::PressKeys { keys: k.into() }, None);
+        assert_eq!(key("alt+f4").unwrap().category, "close");
+        assert_eq!(key("ctrl+w").unwrap().category, "close");
+        assert!(key("ctrl+t").is_none());
+    }
+}

@@ -4867,6 +4867,18 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                     _ if enter_like => safety::risky_for(&action, None).or_else(|| field_ctx.as_ref().and_then(safety::enter_risk)),
                     _ => safety::risky_for(&action, click_kind),
                 };
+                // a window's title-bar Close or a tab's: the user's own command or a yes
+                let risk_found = match &action {
+                    Action::Click { x, y, target, .. } if risk_found.is_none() => {
+                        let p = input::to_px(*x, *y, frame.screen_x, frame.screen_y, frame.screen_w, frame.screen_h);
+                        let sc = winlist::scene();
+                        let win = sc.find(tgt.hwnd).or_else(|| sc.top_at(p)).map(|w| w.rect);
+                        let names = [target.as_str(), under_nm.as_deref().unwrap_or(""), listed_nm.as_deref().unwrap_or("")];
+                        win.filter(|w| crate::clickguard::title_bar_close(&names, p, *w)).map(|_| safety::Risk { category: "close", reason: "this closes a window or tab".into(), command: None })
+                    }
+                    _ => risk_found,
+                };
+                let risk_found = risk_found.filter(|r| !(r.category == "close" && crate::clickguard::close_asked(&sess.user_text)));
                 // the card shows the real name of what would be pressed
                 let card_action: Action = match (&action, &card_name) {
                     (Action::Click { x, y, button, count, .. }, Some(n)) => Action::Click { x: *x, y: *y, button: button.clone(), count: *count, target: n.clone() },
@@ -5159,7 +5171,11 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                         risky_default: elems.iter().filter(|e| e.ctype == "Button").find_map(|e| safety::risky_text(&e.name).filter(|r| matches!(r.category, "pay" | "delete" | "send")).map(|r| safety::Risk { reason: e.name.clone(), ..r })),
                     };
                     let mut desk = RealDesk { sh, em, frame: &frame, s, elem: direct.map(|i| &elems[i]), tgt: &tgt, extras, away: None, field_keys: match &action { Action::TypeText { .. } => true, Action::PressKeys { keys } => crate::clickguard::field_key(keys), _ => false } };
-                    let mut rule = |risk: &safety::Risk, place: Option<&str>| perms::decide(cur.mode(), &cur.allowed, risk, place);
+                    // closing the user asked for needs no question
+                    let close_ok = crate::clickguard::close_asked(&sess.user_text);
+                    let mut rule = |risk: &safety::Risk, place: Option<&str>| {
+                        if risk.category == "close" && close_ok { perms::Decision::AllowRemembered } else { perms::decide(cur.mode(), &cur.allowed, risk, place) }
+                    };
                     // the focus watcher stays out of the way while the working window is in front for typing
                     let kf = {
                         let _act = ActingGuard::new();
