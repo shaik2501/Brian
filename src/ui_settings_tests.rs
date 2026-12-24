@@ -468,7 +468,7 @@ fn the_new_settings_files_hold_no_colour_or_size_literals() {
         let code = src.split("#[cfg(test)]").next().unwrap();
         for (n, line) in code.lines().enumerate() {
             // the ranges of the speed and volume sliders are values, not sizes
-            let line = line.split("//").next().unwrap().replace("0.7..=1.3", "").replace("0.1..=1.5", "").replace("2.0 * ", "").replace(" / 2.0", "");
+            let line = line.split("//").next().unwrap().replace("0.7..=1.3", "").replace("0.1..=1.5", "").replace("2.0 * ", "").replace(" * 2.0", "").replace(" / 2.0", "");
             assert!(!line.contains("Color32::from"), "{name}:{}: {line}", n + 1);
             let b: Vec<char> = line.chars().collect();
             let float = (1..b.len().saturating_sub(1)).any(|i| b[i] == '.' && b[i - 1].is_ascii_digit() && b[i + 1].is_ascii_digit());
@@ -527,7 +527,11 @@ fn settings_pictures() {
                     "rules-preview-kept" => (r.text, r.pending) = ("Never open WhatsApp".into(), Some("Never open WhatsApp".into())),
                     "rules-preview-tried" => (r.text, r.pending) = ("Always use Chrome".into(), Some("Always use Chrome".into())),
                     "rules-builder" => (r.builder, r.sample) = (true, Some(Rules::default())),
-                    "rules-try" => (r.trying, r.test, r.sample) = (true, "open WhatsApp and say hello".into(), Some(rules())),
+                    "rules-try" => {
+                        let mut one = Rules::default();
+                        one.add(Effect::Never, What::Open, "WhatsApp");
+                        (r.trying, r.test, r.sample) = (true, "open WhatsApp and say hello".into(), Some(one));
+                    }
                     "connectors-empty" => conn::ST.with(|c| c.borrow_mut().store = mcp::Store::default()),
                     "connectors-open" => conn::ST.with(|c| c.borrow_mut().view = conn::View::Open("windows_mcp".into())),
                     "connectors-add" => conn::ST.with(|c| c.borrow_mut().view = conn::View::Form),

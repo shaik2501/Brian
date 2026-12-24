@@ -150,7 +150,7 @@ fn tell(ui: &mut Ui, st: &mut RulesUi, out: &mut Vec<Change>) {
     });
     ui.horizontal_wrapped(|ui| {
         for e in EXAMPLES {
-            if style::capsule(ui, e, None, false).clicked() {
+            if style::button(ui, e, Btn::Secondary, None, true, None).clicked() {
                 st.text = e.to_string();
             }
         }
@@ -265,18 +265,25 @@ fn builder(ui: &mut Ui, st: &mut RulesUi, out: &mut Vec<Change>) {
     style::tile(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.add(egui::Label::new(style::strong(ui, if st.editing.is_some() { "Edit the rule" } else { "New rule" }, style::T_BODY)));
-        ui.horizontal_wrapped(|ui| {
+        // side by side when both fit, else one above the other
+        let narrow = ui.available_width() < style::SECTIONS_W + style::FIELD_W + style::S6 * 2.0;
+        let pick = |ui: &mut Ui| {
             style::dropdown(ui, "rule_effect", if st.effect == Effect::Never { "Never" } else { "Always ask before" }, style::SECTIONS_W, |ui| {
                 ui.selectable_value(&mut st.effect, Effect::Never, "Never");
                 ui.selectable_value(&mut st.effect, Effect::Ask, "Always ask before");
             });
             let what = st.what.label();
-            style::dropdown(ui, "rule_what", what, style::FIELD_W, |ui| {
+            style::dropdown(ui, "rule_what", what, style::FIELD_W - style::S6, |ui| {
                 for w in What::ALL {
                     ui.selectable_value(&mut st.what, w, w.label());
                 }
             });
-        });
+        };
+        if narrow {
+            ui.vertical(pick);
+        } else {
+            ui.horizontal(pick);
+        }
         parts::input(ui, "", &mut st.target, st.what.where_hint(), 1, false);
         ui.horizontal(|ui| {
             let ok = st.what == What::Goto && !st.target.trim().is_empty() || st.what != What::Goto && (st.what != What::Files || !st.target.trim().is_empty());

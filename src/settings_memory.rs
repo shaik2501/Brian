@@ -159,6 +159,7 @@ fn page(ui: &mut Ui, mem: &MemView, st: &mut MemUi, on: bool, acts: &mut Vec<SAc
     ui.add_space(style::S1);
     let counts = [mem.facts.iter().map(|g| g.current.len()).sum(), mem.episodes.len(), mem.howtos.len() + routines.len(), mem.short.len(), mem.archived.len()];
     ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = style::S1;
         for (i, name) in TABS.iter().enumerate() {
             if style::capsule(ui, name, Some(counts[i]), st.tab == i).clicked() {
                 st.tab = i;

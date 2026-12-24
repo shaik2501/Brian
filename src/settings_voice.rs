@@ -1,17 +1,23 @@
 //! Settings > Voice as rows. Every change is saved at once (`SAct::VoiceChanged`).
 use crate::settings_parts as parts;
-use crate::style::{self, Btn};
+use crate::style::{self, pal, Btn};
 use crate::view::{Icon, SAct, SettingsCtx};
 use egui::Ui;
 
 fn slider_row(ui: &mut Ui, name: &str, value: &mut f32, range: std::ops::RangeInclusive<f32>) -> bool {
     let mut done = false;
     style::row(ui, name, "", style::FIELD_W, |ui| {
-        ui.spacing_mut().slider_width = style::FIELD_W / 2.0;
-        let r = ui.add(egui::Slider::new(value, range).fixed_decimals(2));
-        r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Slider, true, name));
-        // saved when the drag ends, not at every step of it
-        done = r.drag_stopped() || (r.changed() && !r.dragged());
+        // left to right inside the row's right-hand side: the rail, then its value
+        ui.allocate_ui_with_layout(egui::Vec2::new(style::FIELD_W, style::BUTTON_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.spacing_mut().slider_width = style::FIELD_W - style::SIDEBAR_W_COLLAPSED;
+            // the rail must show against the white panel
+            ui.visuals_mut().widgets.inactive.bg_fill = pal::HOVER();
+            ui.visuals_mut().selection.bg_fill = pal::PRIMARY();
+            let r = ui.add(egui::Slider::new(value, range).fixed_decimals(2).trailing_fill(true));
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Slider, true, name));
+            // saved when the drag ends, not at every step of it
+            done = r.drag_stopped() || (r.changed() && !r.dragged());
+        });
     });
     done
 }
