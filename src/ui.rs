@@ -27,6 +27,9 @@ mod voicing;
 mod listening;
 #[path = "ui_setup.rs"]
 mod setup_screen;
+#[cfg(test)]
+#[path = "ui_settings_tests.rs"]
+mod settings_tests;
 
 pub fn run(settings: Settings, instance: crate::single::Instance) -> anyhow::Result<()> {
     let icon = {
@@ -488,7 +491,6 @@ struct BrianApp {
     models_res: ModelsResult,
     testing: bool,
     test_msg: Option<(bool, String)>,
-    save_msg: Option<(bool, String)>,
     window_hidden: bool,
     quitting: bool,
     // compact mode
@@ -602,7 +604,6 @@ impl BrianApp {
             models_res: Arc::new(Mutex::new(None)),
             testing: false,
             test_msg: None,
-            save_msg: None,
             compact: false,
             window_hidden: false,
             quitting: false,
@@ -1394,6 +1395,7 @@ impl BrianApp {
                 UiAct::OpenMemory => {
                     self.go_page(crate::pages::Page::Settings);
                     self.section = Section::Memory;
+                    self.mem_ui.page = true;
                 }
                 UiAct::OpenPermissions => {
                     self.go_page(crate::pages::Page::Settings);
@@ -2008,7 +2010,6 @@ impl BrianApp {
         let live_mode = self.settings.read().unwrap().mode();
         let allowed = self.settings.read().unwrap().allowed.clone();
         let test_msg = self.test_msg.clone();
-        let save_msg = self.save_msg.clone();
         let mut edit = std::mem::take(&mut self.edit);
         let (mut reduce, mut cursor, mut bub) = (self.reduce_motion, self.show_cursor, self.bubble_on);
         let mut show_key = self.show_key;
@@ -2026,7 +2027,6 @@ impl BrianApp {
         let pick_msg = self.pick_msg.clone();
         let voice_reason = self.voice_reason(&edit);
         let voice_note = self.voice_note(&edit);
-        let dirty = toml::to_string(&edit).ok() != toml::to_string(&*self.settings.read().unwrap()).ok();
         let mem_view = if section == Section::Memory { self.mem_view() } else { view::MemView::default() };
         let acts = {
             let mut cx = SettingsCtx {
@@ -2036,7 +2036,6 @@ impl BrianApp {
                 show_key: &mut show_key,
                 testing: self.testing,
                 test_msg: test_msg.as_ref().map(|(o, m)| (*o, m.as_str())),
-                save_msg: save_msg.as_ref().map(|(o, m)| (*o, m.as_str())),
                 live_mode,
                 allowed: &allowed,
                 bypass_confirm: self.bypass_confirm,
@@ -2051,7 +2050,6 @@ impl BrianApp {
                 mem: &mem_view,
                 mem_ui: &mut self.mem_ui,
                 rules_ui: &mut self.rules_ui,
-                dirty,
             };
             view::settings_page(ui, &mut section, &mut cx)
         };
@@ -2063,6 +2061,15 @@ impl BrianApp {
             match a {
                 SAct::GeneralChanged => {
                     let (ok, said) = match Settings::change(&self.settings, |live| crate::settings_rows::apply_general(&self.edit, live)) {
+                        Ok(()) => (true, "Saved".to_string()),
+                        Err(e) => (false, format!("Could not save: {e}")),
+                    };
+                    let now = self.settings.read().unwrap().clone();
+                    self.agent.apply_settings(&now);
+                    self.notice = Some((ok, said, None, Instant::now()));
+                }
+                SAct::SectionChanged => {
+                    let (ok, said) = match Settings::change(&self.settings, |live| crate::settings_bubble::apply(&self.edit, live)) {
                         Ok(()) => (true, "Saved".to_string()),
                         Err(e) => (false, format!("Could not save: {e}")),
                     };
@@ -2087,17 +2094,6 @@ impl BrianApp {
                         c.request_repaint();
                     });
                 }
-                SAct::Save => {
-                    let edit = self.edit.clone();
-                    match Settings::change(&self.settings, |live| *live = saved_page(edit, live)) {
-                        Ok(()) => {
-                            let now = self.settings.read().unwrap().clone();
-                            self.agent.apply_settings(&now);
-                            self.save_msg = Some((true, "Saved".into()));
-                        }
-                        Err(err) => self.save_msg = Some((false, format!("Failed: {err}"))),
-                    }
-                }
                 SAct::SetMode(m) => {
                     self.bypass_confirm = false;
                     self.set_mode(m);
@@ -2120,7 +2116,10 @@ impl BrianApp {
                     let _ = Settings::change(&self.settings, |s| s.allowed.clear());
                     self.edit.allowed.clear();
                 }
-                SAct::VoiceChanged => self.apply_voice_now(),
+                SAct::VoiceChanged => {
+                    self.apply_voice_now();
+                    self.notice = Some((true, "Saved".into(), None, Instant::now()));
+                }
                 SAct::PlaySample => self.play_sample(),
                 SAct::ChangeKey => self.change_key(),
                 SAct::MemEditFact(id, t) => {
@@ -2156,7 +2155,10 @@ impl BrianApp {
                     self.show_cursor = cursor;
                     self.overlay.set_enabled(cursor);
                 }
-                SAct::BubbleToggled => self.set_bubble(bub, None),
+                SAct::BubbleToggled => {
+                    self.set_bubble(bub, None);
+                    self.notice = Some((true, "Saved".into(), None, Instant::now()));
+                }
                 SAct::TalkCapture => self.begin_pick(),
                 SAct::TalkCancel => self.cancel_pick("Cancelled. Your talk key is unchanged."),
                 SAct::TalkReset => self.reset_talk_key(),
@@ -2513,20 +2515,6 @@ impl eframe::App for BrianApp {
     }
 }
 
-/// What a page's Save writes: its copy of the settings, with everything that is changed elsewhere taken from the
-/// live ones (the keys above all: an older copy never brings back a removed or refused key).
-pub(super) fn saved_page(mut new: Settings, live: &Settings) -> Settings {
-    new.permission_mode = live.permission_mode.clone();
-    new.allowed = live.allowed.clone();
-    new.push_to_talk = live.push_to_talk.clone();
-    new.bubble_pos = live.bubble_pos;
-    new.onboarded = live.onboarded;
-    crate::keys::keep_live(&mut new, live);
-    new.tools_dir = live.tools_dir.clone();
-    new.setup_later = live.setup_later.clone();
-    new.setup_mic_ok = live.setup_mic_ok;
-    new
-}
 
 /// The page a request for `p` leads to: while the first run shows there is no other one.
 pub(super) fn page_while(first_run: bool, p: crate::pages::Page) -> crate::pages::Page {
@@ -2575,8 +2563,10 @@ mod close_tests {
         keys::remove(&mut live, second, None).unwrap();
         let first = live.key_id;
         keys::record_check(&mut live, first, &crate::setup::KeyCheck::WrongKey, 5);
-        // the Save button's way and General's way
-        let saved = saved_page(page.clone(), &live);
+        // the ways a page's copy reaches the settings
+        let mut saved = live.clone();
+        crate::settings_rows::apply_general(&page, &mut saved);
+        crate::settings_bubble::apply(&page, &mut saved);
         let mut general = live.clone();
         crate::settings_rows::apply_general(&page, &mut general);
         for s in [saved, general] {
@@ -2899,7 +2889,6 @@ fn render_settings(r: &mut crate::preview::Renderer, w: f32, h: f32, ppp: f32, s
                 show_key: &mut show_key,
                 testing: false,
                 test_msg: Some((true, "Key works. 42 models found.")),
-                save_msg: Some((true, "Saved")),
                 live_mode: PermMode::Remember,
                 allowed: &allowed,
                 bypass_confirm: false,
@@ -2913,7 +2902,6 @@ fn render_settings(r: &mut crate::preview::Renderer, w: f32, h: f32, ppp: f32, s
                 mem: &mem_view,
                 mem_ui: &mut mem_ui,
                 rules_ui: &mut rules_ui,
-                dirty: false,
             };
             view::settings_page(ui, &mut section, &mut cx);
         });
@@ -3076,7 +3064,7 @@ fn newlook(dir: &str, outputs: &mut Vec<String>) -> anyhow::Result<()> {
                         Page::Setup => setup_screen::newlook_setup(ui, name),
                         _ => {
                             let mut section = if name == "settings-permissions" { Section::Permissions } else { Section::General };
-                            let mut cx = SettingsCtx { edit: &mut edit, models: &[], mics: &["Microphone Array (Realtek)".to_string()], show_key: &mut show_key, testing: false, test_msg: None, save_msg: None, live_mode: PermMode::Remember, allowed: &allowed, bypass_confirm: false, reduce_motion: &mut reduce, show_cursor: &mut cursor, bubble_on: &mut bub, talk_label: "F9", voice_reason: None, voice_note: None, pick: view::PickView::Idle, pick_msg: None, mem: &mem_view, mem_ui: &mut mem_ui, rules_ui: &mut rules_ui, dirty: false };
+                            let mut cx = SettingsCtx { edit: &mut edit, models: &[], mics: &["Microphone Array (Realtek)".to_string()], show_key: &mut show_key, testing: false, test_msg: None, live_mode: PermMode::Remember, allowed: &allowed, bypass_confirm: false, reduce_motion: &mut reduce, show_cursor: &mut cursor, bubble_on: &mut bub, talk_label: "F9", voice_reason: None, voice_note: None, pick: view::PickView::Idle, pick_msg: None, mem: &mem_view, mem_ui: &mut mem_ui, rules_ui: &mut rules_ui };
                             view::settings_page(ui, &mut section, &mut cx);
                         }
                     });

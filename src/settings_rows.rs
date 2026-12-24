@@ -10,7 +10,6 @@ use egui::{RichText, Ui};
 pub fn apply_general(edit: &Settings, live: &mut Settings) {
     live.appearance = edit.appearance.clone();
     live.model = edit.model.clone();
-    live.mic_device = edit.mic_device.clone();
     live.always_on_top_while_running = edit.always_on_top_while_running;
     live.instant_commands = edit.instant_commands;
     live.hybrid = edit.hybrid;
@@ -225,15 +224,6 @@ pub fn general(ui: &mut Ui, c: &mut SettingsCtx, acts: &mut Vec<SAct>) {
             });
         });
     }
-    let mic = if e.mic_device.is_empty() { "Default input".to_string() } else { e.mic_device.clone() };
-    style::row(ui, "Microphone", "", style::FIELD_W, |ui| {
-        style::dropdown(ui, "mic", &mic, style::FIELD_W - style::S6, |ui| {
-            ui.selectable_value(&mut e.mic_device, String::new(), "Default input");
-            for d in c.mics {
-                ui.selectable_value(&mut e.mic_device, d.clone(), d);
-            }
-        });
-    });
     talk_key(ui, c, acts);
     let e = &mut *c.edit;
     text_row(ui, "Stop key", "Stops a running task. Used from the next start.", &mut e.stop_key, stop_key_error);
@@ -404,7 +394,7 @@ mod tests {
             let mem = crate::view::MemView::default();
             let (mut mem_ui, mut rules_ui) = (crate::view::MemUi::default(), crate::view::RulesUi::default());
             let mut out = self.ctx.run_ui(raw, |ui| {
-                let mut c = SettingsCtx { edit: &mut *edit, models: &[], mics: &[], show_key: &mut show_key, testing: false, test_msg: None, save_msg: None, live_mode: PermMode::Remember, allowed: &allowed, bypass_confirm, reduce_motion: &mut reduce, show_cursor: &mut cursor, bubble_on: &mut bub, talk_label: "F9", voice_reason: None, voice_note: None, pick: PickView::Idle, pick_msg: None, mem: &mem, mem_ui: &mut mem_ui, rules_ui: &mut rules_ui, dirty: false };
+                let mut c = SettingsCtx { edit: &mut *edit, models: &[], mics: &[], show_key: &mut show_key, testing: false, test_msg: None, live_mode: PermMode::Remember, allowed: &allowed, bypass_confirm, reduce_motion: &mut reduce, show_cursor: &mut cursor, bubble_on: &mut bub, talk_label: "F9", voice_reason: None, voice_note: None, pick: PickView::Idle, pick_msg: None, mem: &mem, mem_ui: &mut mem_ui, rules_ui: &mut rules_ui };
                 if perms {
                     permissions(ui, &mut c, acts);
                 } else {
