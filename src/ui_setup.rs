@@ -30,6 +30,8 @@ pub(super) struct Backend {
     record_file: Option<PathBuf>,
     local_http: bool,
     memory: fn(&Settings) -> setup::MemoryCheck,
+    /// the voice engine makes one word into memory; no sound
+    voice_check: fn(&Settings) -> Result<(), String>,
     /// where the settings and the record are kept; None = beside brian.exe
     dir: Option<PathBuf>,
 }
@@ -48,6 +50,7 @@ impl Default for Backend {
             record_file: test.then(|| std::env::current_exe().ok().and_then(|p| Some(p.parent()?.join("mic.wav")))).flatten(),
             local_http: test,
             memory: setup::check_memory_model,
+            voice_check: |s| crate::tts::find(s).and_then(|p| crate::tts::check(&p, &s.voice_name)),
             dir: None,
         }
     }
@@ -115,6 +118,7 @@ enum Msg {
     Vad(Result<(), String>),
     Mic(Check, &'static str),
     Memory(setup::MemoryCheck),
+    Voice(Result<(), String>),
     Installed(Step, Result<(), FetchError>),
     Folder(PathBuf),
 }
@@ -155,6 +159,7 @@ pub(super) struct SetupUi {
     vad: Check,
     memory: Check,
     search: Check,
+    voice_busy: bool,
     speech_missing: Vec<&'static Component>,
     vad_missing: Vec<&'static Component>,
     job: Option<Job>,
@@ -773,6 +778,17 @@ impl SetupUi {
         self.send(env, move || Msg::Memory(check(&s)));
     }
 
+    /// Only on "Check all" or the voice's own button: it loads the voice engine.
+    fn check_voice(&mut self, env: &Env) {
+        let s = env.settings.read().unwrap().clone();
+        if self.voice_busy || !s.speak_replies || crate::tts::find(&s).is_err() {
+            return;
+        }
+        self.voice_busy = true;
+        let check = self.backend.voice_check;
+        self.send(env, move || Msg::Voice(check(&s)));
+    }
+
     /// First time the screen is shown: in the first run, run the checks, so that a half-done setup carries on where
     /// it was. A step opened again only looks, and checks on a click.
     fn enter(&mut self, env: &Env) {
@@ -961,6 +977,13 @@ impl SetupUi {
                         M::NotInstalled | M::ModelMissing => Check::Later(r.message()),
                         _ => Check::Failed(r.message(), Fix::None),
                     }
+                }
+                Msg::Voice(r) => {
+                    self.voice_busy = false;
+                    if let Err(e) = &r {
+                        crate::runlog::line(&format!("setup: the voice check failed: {}", crate::runlog::sanitize(e)));
+                    }
+                    self.note("voice", if r.is_ok() { record::OK } else { "voice-failed" });
                 }
                 Msg::Installed(step, r) => {
                     self.job = None;
@@ -1210,8 +1233,9 @@ impl SetupUi {
                 Act::OpenVoice => self.want_voice = true,
                 Act::Open2(i) => self.open_step(row_step(i)),
                 Act::CheckRow(i) => self.check_row(env, i),
+                Act::Open(t) => open(t),
                 Act::CheckAll => {
-                    for i in [0, 1, 3, 4, 5] {
+                    for i in [0, 1, 3, 4, 5, setup_page::VOICE_ROW] {
                         self.check_row(env, i);
                     }
                 }
@@ -1241,6 +1265,7 @@ impl SetupUi {
             }
             4 => self.check_search(),
             5 => self.check_memory(env),
+            setup_page::VOICE_ROW => self.check_voice(env),
             _ => {}
         }
     }
@@ -1388,7 +1413,7 @@ fn look_now(s: &Settings, mic: bool, nvidia: bool) -> [Option<bool>; 6] {
     [Some(key), Some(speech), Some(mic), Some(setup::vad_missing().is_empty()), Some(crate::everything::available()), None]
 }
 
-/// The six checked parts, then the voice (never "Working": nothing checks it).
+/// The six checked parts, then the voice: "Working" only after its own check made a word.
 fn rows_of(record: &Record, present: [Option<bool>; 6], s: &Settings) -> Vec<Row> {
     let mut v: Vec<Row> = record::ROWS
         .iter()
@@ -1399,8 +1424,9 @@ fn rows_of(record: &Record, present: [Option<bool>; 6], s: &Settings) -> Vec<Row
             Row { name, state: record::state(e, here, later, s.onboarded), checked: e.map(|e| e.at.clone()) }
         })
         .collect();
-    let voice = if !s.speak_replies || crate::tts::find(s).is_err() { State::NotSetUp } else { State::NotChecked };
-    v.push(Row { name: "Voice", state: voice, checked: None });
+    let e = record.get("voice");
+    let voice = if !s.speak_replies { State::NotSetUp } else { record::state(e, Some(crate::tts::find(s).is_ok()), false, s.onboarded) };
+    v.push(Row { name: "Voice", state: voice, checked: e.map(|e| e.at.clone()) });
     v
 }
 

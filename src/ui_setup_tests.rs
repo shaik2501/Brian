@@ -125,6 +125,7 @@ fn backend(dir: &Path) -> Backend {
         record_file: Some(dir.join("mic.wav")),
         local_http: true,
         memory: |_| setup::MemoryCheck::NotInstalled,
+        voice_check: |_| Ok(()),
         dir: Some(dir.to_path_buf()),
     }
 }
@@ -464,5 +465,37 @@ fn opening_home_checks_nothing_and_never_says_working_unchecked() {
     assert_eq!(parts.len(), 7);
     assert!(parts.iter().all(|p| p.mark != crate::home::Mark::Working));
     assert!(!dir.join("setup-record.toml").exists(), "nothing was checked or written down");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_voice_says_working_only_after_its_own_check() {
+    let dir = std::env::temp_dir().join(format!("brian-voice-row-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // made-up voice files, so that the voice counts as installed
+    let k = dir.join("kokoro");
+    let model = k.join("model");
+    let lib = k.join("engine-1.13.8").join("lib");
+    std::fs::create_dir_all(model.join("espeak-ng-data")).unwrap();
+    std::fs::create_dir_all(&lib).unwrap();
+    for f in ["model.onnx", "voices.bin", "tokens.txt"] {
+        std::fs::write(model.join(f), b"made up").unwrap();
+    }
+    for f in ["sherpa-onnx-c-api.dll", "onnxruntime.dll"] {
+        std::fs::write(lib.join(f), b"made up").unwrap();
+    }
+    let settings = Settings { speak_replies: true, kokoro_dir: k.to_string_lossy().into_owned(), onboarded: true, ..Default::default() };
+    let mut sc = Screen::new(&dir, settings.clone());
+    sc.page = true;
+    sc.frame(vec![]);
+    let voice = |sc: &Screen| sc.ui.home_parts(&settings, &[]).pop().unwrap().mark;
+    assert_eq!(voice(&sc), crate::home::Mark::NotChecked, "opening the page checks nothing");
+    sc.ui.check_row(&sc.env, setup_page::VOICE_ROW);
+    let start = Instant::now();
+    while voice(&sc) != crate::home::Mark::Working {
+        assert!(start.elapsed() < Duration::from_secs(30), "the check never finished");
+        std::thread::sleep(Duration::from_millis(20));
+        sc.ui.pump(&sc.env);
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

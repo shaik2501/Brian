@@ -236,6 +236,13 @@ impl Engine {
     }
 }
 
+/// The cheap honest check of the voice: the engine loads and makes the word "Done." into memory. Nothing is played.
+pub fn check(p: &Paths, voice: &str) -> Result<(), String> {
+    let engine = Engine::load(p, lang_of(voice), 2).map_err(|e| e.to_string())?;
+    let made = engine.synth("Done.", sid(voice), 1.0).map_err(|e| e.to_string())?;
+    if made.is_empty() { Err("no sound was made".into()) } else { Ok(()) }
+}
+
 // ---------------------------------------------------------------- is Brian talking?
 
 /// The running voice, for the parts of the program that must not hear it.

@@ -57,6 +57,7 @@ pub fn reason(result: &str) -> &'static str {
         "stopped" => "the speech program stopped",
         "no-answer" => "the speech program did not answer",
         "load-failed" => "the voice detector did not load",
+        "voice-failed" => "the voice engine did not make a sound",
         "blocked" => "Windows is blocking the microphone",
         "silence" => "only silence was heard",
         "no-microphone" => "no microphone was found",

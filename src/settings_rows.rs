@@ -297,6 +297,15 @@ pub const MODES: [(PermMode, &str, &str); 3] = [
     (PermMode::Bypass, "Bypass permissions", "Never asks. Risky actions run right away."),
 ];
 
+/// The same in a few words, for Home's Safety tile.
+pub fn mode_means(m: PermMode) -> &'static str {
+    match m {
+        PermMode::Ask => "Asks before every risky action",
+        PermMode::Remember => "Asks the first time for each kind of action",
+        PermMode::Bypass => "Never asks",
+    }
+}
+
 /// What choosing a mode asks for. Bypass is only ever requested: it needs its own confirmation.
 pub fn choose(m: PermMode, live: PermMode) -> Option<SAct> {
     if m == live {

@@ -1676,6 +1676,7 @@ impl BrianApp {
             voice_name: crate::speak::voice_label(&s.voice_name),
             memory: s.memory_on.then(|| self.agent.memory().counts(&now).facts),
             mode: crate::settings_rows::MODES.iter().find(|m| m.0 == s.mode()).map_or("", |m| m.1),
+            mode_means: crate::settings_rows::mode_means(s.mode()),
             rules: rules.rules.len() + rules.text.len(),
             last,
         }
@@ -2467,7 +2468,7 @@ impl eframe::App for BrianApp {
             let target = if collapsed { style::SIDEBAR_W_COLLAPSED } else { style::SIDEBAR_W };
             let rm = self.reduce_motion;
             let sw = ctx.animate_value_with_time(egui::Id::new("sidebar_w"), target, if rm { 0.0 } else { 0.16 });
-            let footer = self.sidebar_footer();
+            let footer = sidebar_line(self.page, self.sidebar_footer());
             if let Some(a) = side_panel(root, sw, self.page, collapsed, &footer) {
                 match a {
                     crate::nav::SideAct::Go(p) => self.go_page(p),
@@ -2536,6 +2537,11 @@ pub(super) fn page_while(first_run: bool, p: crate::pages::Page) -> crate::pages
     }
 }
 
+/// Home's Gemini tile says it already, so the sidebar's line is left out there.
+fn sidebar_line(page: crate::pages::Page, line: (String, crate::pages::Level)) -> (String, crate::pages::Level) {
+    if page == crate::pages::Page::Home { (String::new(), line.1) } else { line }
+}
+
 /// The floating sidebar panel.
 fn side_panel(root: &mut egui::Ui, width: f32, page: crate::pages::Page, collapsed: bool, footer: &(String, crate::pages::Level)) -> Option<crate::nav::SideAct> {
     let mut act = None;
@@ -2578,6 +2584,14 @@ mod close_tests {
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].state, keys::KeyState::Refused);
         }
+    }
+
+    #[test]
+    fn home_leaves_the_gemini_line_to_its_tile() {
+        use crate::pages::{Level, Page};
+        let line = || ("Gemini today: 1 / 500".to_string(), Level::Normal);
+        assert!(sidebar_line(Page::Home, line()).0.is_empty());
+        assert_eq!(sidebar_line(Page::Activity, line()).0, "Gemini today: 1 / 500");
     }
 
     #[test]
@@ -2982,7 +2996,7 @@ fn newlook(dir: &str, outputs: &mut Vec<String>) -> anyhow::Result<()> {
     let parts = |marks: [Mark; 7]| -> Vec<Part> { marks.iter().enumerate().map(|(i, m)| Part { row: i, name: names[i], mark: *m, reason: if *m == Mark::Attention { "a file it needs is missing".into() } else { String::new() }, optional: i >= 4 }).collect() };
     use Mark::{Attention as A, NotChecked as C, NotSetUp as N, Working as W};
     let last = Some(LastJob { id: 3, command: "Move my three newest PDFs to Documents and tell me their names".into(), outcome: "Done".into(), when: "Today 14:05".into() });
-    let fine = HomeData { parts: parts([W, W, W, W, W, W, C]), today: vec![style::Tone::Mint, style::Tone::Mint, style::Tone::Peach, style::Tone::Rose, style::Tone::Neutral, style::Tone::Mint], used: 37, limit: 500, local: false, voice_on: true, voice_ok: true, voice_name: "Heart (American)".into(), memory: Some(42), mode: "Ask once", rules: 2, last: last.clone() };
+    let fine = HomeData { parts: parts([W, W, W, W, W, W, C]), today: vec![style::Tone::Mint, style::Tone::Mint, style::Tone::Peach, style::Tone::Rose, style::Tone::Neutral, style::Tone::Mint], used: 37, limit: 500, local: false, voice_on: true, voice_ok: true, voice_name: "Heart (American)".into(), memory: Some(42), mode: "Ask once", mode_means: "Asks the first time for each kind of action", rules: 2, last: last.clone() };
     let problem = HomeData { parts: parts([W, A, W, N, W, N, N]), used: 431, voice_ok: false, voice_on: false, ..fine.clone() };
     let new = HomeData { parts: parts([C, C, C, C, N, N, N]), today: vec![], used: 0, memory: Some(0), rules: 0, last: None, voice_on: false, ..fine.clone() };
     let entry = |id: u64, ago: i64, command: &str, outcome: &str| crate::history::Entry { id, ts: now - ago, command: command.into(), app: "chrome.exe".into(), window: "Weather - Google Chrome".into(), outcome: outcome.into(), steps: 3, secs: 14, engine: "Gemini".into(), tokens: 5200, actions: vec!["Opened Chrome".into(), "Typed 'weather in London'".into(), "Pressed Enter".into()], device: String::new() };
@@ -3025,7 +3039,7 @@ fn newlook(dir: &str, outputs: &mut Vec<String>) -> anyhow::Result<()> {
                     if !name.starts_with("first-run") {
                         let collapsed = crate::nav::collapsed_for(w, false);
                         let sw = if collapsed { style::SIDEBAR_W_COLLAPSED } else { style::SIDEBAR_W };
-                        side_panel(root, sw, page, collapsed, &("Gemini today: 37 / 500".to_string(), crate::pages::Level::Normal));
+                        side_panel(root, sw, page, collapsed, &sidebar_line(page, ("Gemini today: 37 / 500".to_string(), crate::pages::Level::Normal)));
                     }
                     page_area().show(root, |ui| match page {
                         _ if name.starts_with("first-run") => setup_screen::newlook_first_run(ui, name),

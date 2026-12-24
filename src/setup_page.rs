@@ -2,6 +2,8 @@
 use super::*;
 use crate::home::{Mark, Part};
 use crate::style::{self, Btn, Tone};
+use crate::setup_record as record;
+use crate::setup;
 
 /// The optional parts start here.
 const OPTIONAL: usize = 4;
@@ -28,12 +30,12 @@ fn what_to_do(i: usize) -> &'static str {
         3 => "Check again, which offers the download if a file is gone.",
         4 => "Put everything.exe and es.exe in Brian's tools folder, then check again.",
         5 => "Start Ollama with the memory model, then check again.",
-        _ => "Open the voice settings.",
+        _ => "Check again. If it still fails, open the voice settings.",
     }
 }
 
 fn icon_of(i: usize) -> view::Icon {
-    [view::Icon::Gear, view::Icon::Ear, view::Icon::Mic, view::Icon::Ear, view::Icon::Info, view::Icon::Dots, view::Icon::Speaker][i]
+    [view::Icon::Key, view::Icon::Words, view::Icon::Mic, view::Icon::Waves, view::Icon::Info, view::Icon::Dots, view::Icon::Speaker][i]
 }
 
 pub(super) fn mark(state: &State) -> Mark {
@@ -73,8 +75,17 @@ pub(super) fn summary(rows: &[Row]) -> String {
 
 /// The label of a part's one main button, and what it does.
 fn main_button(i: usize, row: &Row) -> (String, Act) {
+    // a cause with its own fix: the button is that fix
+    if let State::Attention(why) = row.state {
+        if why == record::reason("runtime") || why == record::reason("load-failed") {
+            return ("Get the Microsoft runtime".into(), Act::Open(setup::VC_URL));
+        }
+        if why == record::reason("blocked") {
+            return ("Open microphone settings".into(), Act::Open("ms-settings:privacy-microphone"));
+        }
+    }
     if i == VOICE_ROW {
-        return ("Open voice settings".into(), Act::OpenVoice);
+        return if row.state == State::NotChecked { ("Check voice".into(), Act::CheckRow(i)) } else { ("Open voice settings".into(), Act::OpenVoice) };
     }
     if row.state == State::NotSetUp {
         return (format!("Set up {}", row.name.to_lowercase()), Act::Open2(i));
@@ -100,6 +111,8 @@ fn part(ui: &mut egui::Ui, s: &SetupUi, i: usize, row: &Row, acts: &mut Vec<Act>
         m => m.tone(),
     };
     let label = main_button(i, row).0;
+    let (today, yesterday) = days();
+    let checked = row.checked.as_ref().map(|t| format!("Checked {}", when_words(t, &today, &yesterday)));
     style::card_frame().inner_margin(egui::Margin::symmetric(style::S3 as i8, style::S2 as i8)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         let narrow = ui.available_width() < style::SECTIONS_NARROW;
@@ -121,12 +134,15 @@ fn part(ui: &mut egui::Ui, s: &SetupUi, i: usize, row: &Row, acts: &mut Vec<Act>
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = style::S2;
                     style::heading(ui, row.name, style::T_CARD);
-                    if let Some(t) = &row.checked {
-                        ui.add(egui::Label::new(RichText::new(format!("Checked {t}")).size(style::T_MUTED).color(MUTED())).truncate());
+                    if let Some(t) = checked.as_ref().filter(|_| !narrow) {
+                        ui.add(egui::Label::new(RichText::new(t).size(style::T_MUTED).color(MUTED())).truncate());
                     }
                 });
                 let line = if row.state == State::NotChecked { "Not checked yet" } else { short(i) };
                 ui.add(egui::Label::new(RichText::new(line).size(style::T_MUTED).color(MUTED())).wrap());
+                if let Some(t) = checked.as_ref().filter(|_| narrow) {
+                    ui.add(egui::Label::new(RichText::new(t).size(style::T_MUTED).color(MUTED())).wrap());
+                }
             });
             let says = format!("{} details", row.name);
             let r = ui.interact(text.response.rect, ui.id().with(("part", i)), egui::Sense::click());
@@ -152,14 +168,17 @@ fn part(ui: &mut egui::Ui, s: &SetupUi, i: usize, row: &Row, acts: &mut Vec<Act>
             ui.set_width(ui.available_width());
             style::body(ui, &row.state.words());
             if matches!(row.state, State::Attention(_)) {
-                style::muted(ui, what_to_do(i));
+                let fix = matches!(main_button(i, row).1, Act::Open(_));
+                style::muted(ui, if fix { "Use the button above, then check again." } else { what_to_do(i) });
                 if optional {
                     style::muted(ui, still_works(i));
                 }
             }
-            if i != VOICE_ROW && row.state != State::NotSetUp {
+            if row.state != State::NotSetUp {
                 ui.horizontal_wrapped(|ui| {
-                    if i != 2 && !matches!(main_button(i, row).1, Act::CheckRow(_)) && style::button(ui, "Check again", Btn::Secondary, None, true, None).clicked() {
+                    // the microphone is tested by its own button, unless that button is a fix
+                    let test_is_main = i == 2 && matches!(main_button(i, row).1, Act::Open2(_));
+                    if !test_is_main && !matches!(main_button(i, row).1, Act::CheckRow(_)) && style::button(ui, "Check again", Btn::Secondary, None, true, None).clicked() {
                         acts.push(Act::CheckRow(i));
                     }
                     if matches!(i, 3..=5) && style::button(ui, "Open this step", Btn::Secondary, None, true, None).clicked() {
@@ -169,6 +188,25 @@ fn part(ui: &mut egui::Ui, s: &SetupUi, i: usize, row: &Row, acts: &mut Vec<Act>
             }
         });
     });
+}
+
+/// "today 07:37", "yesterday", or the date, from a stored "24 Dec 2026, 07:37".
+pub(super) fn when_words(at: &str, today: &str, yesterday: &str) -> String {
+    match at.split_once(", ") {
+        Some((d, t)) if d == today => format!("today {t}"),
+        Some((d, _)) if d == yesterday => "yesterday".into(),
+        Some((d, _)) => d.to_string(),
+        None => at.to_string(),
+    }
+}
+
+/// Today's and yesterday's date as the record writes them.
+fn days() -> (String, String) {
+    let today = record::now().split(", ").next().unwrap_or("").to_string();
+    let now = crate::memory::Now::system();
+    // a "now" far enough on makes the day come out as a date
+    let yesterday = crate::activity::day_name(now.unix - 86400, now.unix + 10 * 86400, now.tz_min);
+    (today, yesterday)
 }
 
 pub(super) fn draw(ui: &mut egui::Ui, s: &SetupUi, info: &Info) -> Vec<Act> {
@@ -198,4 +236,32 @@ pub(super) fn draw(ui: &mut egui::Ui, s: &SetupUi, info: &Info) -> Vec<Act> {
         });
     });
     acts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cause_with_its_own_fix_makes_that_the_main_button() {
+        let row = |why: &str| Row { name: "Speech", state: State::Attention(record::reason(why)), checked: None };
+        let (label, act) = main_button(1, &row("runtime"));
+        assert_eq!(label, "Get the Microsoft runtime");
+        assert!(matches!(act, Act::Open(u) if u == setup::VC_URL));
+        assert_eq!(main_button(3, &row("load-failed")).0, "Get the Microsoft runtime");
+        assert_eq!(main_button(2, &row("blocked")).0, "Open microphone settings");
+        assert_eq!(main_button(1, &row("stopped")).0, "Change speech");
+        let voice = Row { name: "Voice", state: State::NotChecked, checked: None };
+        assert!(matches!(main_button(VOICE_ROW, &voice).1, Act::CheckRow(VOICE_ROW)));
+    }
+
+    #[test]
+    fn times_read_as_today_yesterday_or_the_date() {
+        let w = |at| when_words(at, "24 Dec 2026", "23 Dec 2026");
+        assert_eq!(w("24 Dec 2026, 07:37"), "today 07:37");
+        assert_eq!(w("23 Dec 2026, 22:00"), "yesterday");
+        assert_eq!(w("2 Dec 2026, 09:00"), "2 Dec 2026");
+        let (today, yesterday) = days();
+        assert!(today != yesterday && yesterday.len() >= 10, "{today} {yesterday}");
+    }
 }

@@ -107,6 +107,11 @@ pub enum Icon {
     Back,
     Ear,
     Dots,
+    Key,
+    /// speech turned into words
+    Words,
+    /// a voice, heard without pressing anything
+    Waves,
 }
 
 pub fn icon(p: &egui::Painter, ic: Icon, c: Pos2, r: f32, col: Color32) {
@@ -167,6 +172,22 @@ pub fn icon(p: &egui::Painter, ic: Icon, c: Pos2, r: f32, col: Color32) {
         }
         Icon::Ear => {
             p.add(egui::Shape::line(vec![pt(-0.3, 0.7), pt(-0.55, 0.15), pt(-0.5, -0.4), pt(0.0, -0.8), pt(0.55, -0.4), pt(0.45, 0.1), pt(0.1, 0.35), pt(0.0, 0.7)], st));
+        }
+        Icon::Key => {
+            p.circle_stroke(pt(-0.45, 0.0), r * 0.38, st);
+            l((-0.07, 0.0), (0.9, 0.0));
+            l((0.55, 0.0), (0.55, 0.45));
+            l((0.85, 0.0), (0.85, 0.35));
+        }
+        Icon::Words => {
+            p.add(egui::Shape::closed_line(vec![pt(-0.85, -0.65), pt(0.85, -0.65), pt(0.85, 0.4), pt(-0.15, 0.4), pt(-0.55, 0.75), pt(-0.55, 0.4), pt(-0.85, 0.4)], st));
+            l((-0.45, -0.3), (0.45, -0.3));
+            l((-0.45, 0.05), (0.15, 0.05));
+        }
+        Icon::Waves => {
+            for (x, h) in [(-0.8, 0.2), (-0.4, 0.55), (0.0, 0.85), (0.4, 0.55), (0.8, 0.2)] {
+                l((x, -h), (x, h));
+            }
         }
         Icon::Dots => {
             for x in [-0.55, 0.0, 0.55] {

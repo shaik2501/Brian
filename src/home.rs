@@ -63,13 +63,21 @@ pub struct HomeData {
     /// None: memory is off
     pub memory: Option<usize>,
     pub mode: &'static str,
+    pub mode_means: &'static str,
     pub rules: usize,
     pub last: Option<LastJob>,
 }
 
-/// "6 of 7 working".
+/// How many parts work, out of those that count: an optional part never set up is not one of them.
+pub fn counts(parts: &[Part]) -> (usize, usize) {
+    let total = parts.iter().filter(|p| !(p.optional && p.mark == Mark::NotSetUp)).count();
+    (parts.iter().filter(|p| p.mark == Mark::Working).count(), total)
+}
+
+/// "6 of 6 working".
 pub fn summary(parts: &[Part]) -> String {
-    format!("{} of {} working", parts.iter().filter(|p| p.mark == Mark::Working).count(), parts.len())
+    let (ok, total) = counts(parts);
+    format!("{ok} of {total} working")
 }
 
 /// Problems first, otherwise in the order of the Setup page.
@@ -184,32 +192,55 @@ fn talk_card(ui: &mut Ui, v: &MainView) {
 fn command_row(ui: &mut Ui, v: &mut MainView, acts: &mut Vec<UiAct>) {
     egui::Frame::new().fill(RAISED()).corner_radius(style::R_PANEL).inner_margin(egui::Margin::same(style::S1 as i8 + 2)).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            let paused = v.status.starts_with("Paused");
-            let run_w = style::BUTTON_H * 2.0;
-            let stop_w = if v.busy { run_w + style::S4 } else { style::ZERO };
-            let cont_w = if paused { run_w * 2.0 } else { style::ZERO };
-            let w = (ui.available_width() - run_w - stop_w - cont_w - style::S4).max(style::FIELD_W / 2.0);
+        let paused = v.status.starts_with("Paused");
+        let run_w = style::BUTTON_H * 2.0;
+        let stop_w = if v.busy { run_w + style::S4 } else { style::ZERO };
+        let cont_w = if paused { run_w * 2.0 } else { style::ZERO };
+        let beside = ui.available_width() - run_w - stop_w - cont_w - style::S6 * 2.0;
+        // too narrow for a readable box beside the buttons: they go under it
+        let under = beside < style::FIELD_W;
+        let enter = std::cell::Cell::new(false);
+        let field = |ui: &mut Ui, w: f32, v: &mut MainView| {
             ui.add_space(style::S2);
             let te = ui.add_sized([w, style::BUTTON_H], egui::TextEdit::singleline(v.input).hint_text("Or type a command").frame(egui::Frame::NONE).vertical_align(Align::Center));
-            let enter = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            enter.set(te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
             ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("rect_text_field"), te.rect));
+            te
+        };
+        let buttons = |ui: &mut Ui, v: &MainView, acts: &mut Vec<UiAct>| {
             let can = !v.busy && !v.recording && !v.input.trim().is_empty();
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if v.busy && style::button(ui, "Stop", Btn::Primary, Some(Icon::Square), true, Some(stop_w)).clicked() {
-                    acts.push(UiAct::Stop);
-                }
-                if paused && style::button(ui, "Continue", Btn::Primary, None, true, Some(cont_w)).clicked() {
-                    acts.push(UiAct::Continue);
-                }
-                let run = style::button(ui, "Run", if v.busy { Btn::Secondary } else { Btn::Primary }, None, can, Some(run_w));
-                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("rect_run"), run.rect));
-                if run.clicked() || (enter && can) {
-                    acts.push(UiAct::Run);
+            if v.busy && style::button(ui, "Stop", Btn::Primary, Some(Icon::Square), true, Some(stop_w)).clicked() {
+                acts.push(UiAct::Stop);
+            }
+            if paused && style::button(ui, "Continue", Btn::Primary, None, true, Some(cont_w)).clicked() {
+                acts.push(UiAct::Continue);
+            }
+            let run = style::button(ui, "Run", if v.busy { Btn::Secondary } else { Btn::Primary }, None, can, Some(run_w));
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("rect_run"), run.rect));
+            let go = run.clicked() || (enter.get() && can);
+            if go {
+                acts.push(UiAct::Run);
+            }
+            go
+        };
+        if under {
+            let te = ui.horizontal(|ui| {
+                let w = ui.available_width() - style::S2;
+                field(ui, w, v)
+            }).inner;
+            let go = ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), style::BUTTON_H), Layout::right_to_left(Align::Center), |ui| buttons(ui, v, acts)).inner;
+            if go {
+                te.request_focus();
+            }
+        } else {
+            ui.horizontal(|ui| {
+                let w = (ui.available_width() - run_w - stop_w - cont_w - style::S4).max(style::FIELD_W / 2.0);
+                let te = field(ui, w, v);
+                if ui.with_layout(Layout::right_to_left(Align::Center), |ui| buttons(ui, v, acts)).inner {
                     te.request_focus();
                 }
             });
-        });
+        }
     });
 }
 
@@ -257,9 +288,9 @@ fn line(ui: &mut Ui, t: &str) {
 }
 
 fn setup_tile(ui: &mut Ui, d: &HomeData, acts: &mut Vec<UiAct>) {
-    let ok = d.parts.iter().filter(|p| p.mark == Mark::Working).count();
+    let (ok, total) = counts(&d.parts);
     ui.horizontal(|ui| {
-        style::ring(ui, ok as f32 / d.parts.len().max(1) as f32, SUCCESS(), &ok.to_string(), style::BUTTON_H);
+        style::ring(ui, ok as f32 / total.max(1) as f32, SUCCESS(), &ok.to_string(), style::BUTTON_H);
         ui.vertical(|ui| {
             title(ui, "Setup");
             line(ui, &summary(&d.parts));
@@ -379,9 +410,8 @@ fn grid(ui: &mut Ui, v: &MainView, d: &HomeData, acts: &mut Vec<UiAct>) {
     }
     if tile(ui, at(6), "safety", RAISED(), Some("Safety"), |ui| {
         title(ui, "Safety");
-        ui.add_space(style::S1);
         ui.add(egui::Label::new(RichText::new(d.mode).size(style::T_BODY).color(if v.bypass { WARNING() } else { TEXT() })).wrap());
-        ui.add_space(style::S1);
+        ui.add(egui::Label::new(RichText::new(d.mode_means).size(style::T_MUTED).color(MUTED())).wrap());
         line(ui, &rules_text(d.rules));
     }) {
         acts.push(UiAct::OpenPermissions);
@@ -509,6 +539,9 @@ mod tests {
         assert_eq!(memory_text(None), "Off");
         assert_eq!(memory_text(Some(42)), "42 things remembered");
         assert_eq!(rules_text(2), "2 rules");
+        let extra = |mark| Part { optional: true, ..part(4, mark) };
+        assert_eq!(summary(&[part(0, Mark::Working), extra(Mark::NotSetUp), extra(Mark::Working)]), "2 of 2 working", "an extra never set up is not counted");
+        assert_eq!(summary(&[part(0, Mark::NotSetUp), extra(Mark::Attention)]), "0 of 2 working", "a needed part and a broken extra are");
     }
 
     /// What a screen reader hears from Home in a made-up state.
