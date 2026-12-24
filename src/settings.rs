@@ -86,6 +86,8 @@ pub struct Settings {
     pub allowed: Vec<crate::perms::Allowed>,
     pub pointer_lead_ms: u64,
     pub hide_note_shown: bool,
+    /// say replies out loud (off unless the user turns it on; `voice_on` is left from before and is not read)
+    pub speak_replies: bool,
     pub voice_on: bool,
     pub voice_name: String,
     pub voice_speed: f32,
@@ -212,8 +214,9 @@ impl Default for Settings {
             bubble_pos: None,
             pointer_lead_ms: 120,
             hide_note_shown: false,
+            speak_replies: false,
             voice_on: true,
-            voice_name: "af_heart".into(),
+            voice_name: crate::speak::DEFAULT_VOICE.into(),
             voice_speed: 1.0,
             voice_volume: 1.0,
             voice_reactions: true,
@@ -236,6 +239,10 @@ impl Settings {
             v.permission_mode = if v.confirm_risky == Some(false) { "bypass" } else { "ask" }.into();
         }
         v.confirm_risky = None;
+        // a file from before speech came back holds the old default voice: that was not a choice
+        if v.voice_name == "af_heart" && !s.contains("speak_replies") {
+            v.voice_name = crate::speak::DEFAULT_VOICE.into();
+        }
         // only settings still at the old default of 25 steps move to the new default
         if v.max_steps == OLD_DEFAULT_MAX_STEPS {
             v.max_steps = 60;
@@ -381,5 +388,26 @@ mod old_voice_keys_tests {
         let text = "voice_on = true\nvoice_name = \"af_heart\"\nvoice_speed = 1.1\nvoice_volume = 0.5\nvoice_reactions = false\nkokoro_dir = \"D:/x\"\nmic_device = \"My mic\"\nfree_idle_memory = true\n";
         let s: super::Settings = toml::from_str(text).expect("old keys are ignored");
         assert_eq!((s.mic_device.as_str(), s.free_idle_memory), ("My mic", true));
+    }
+}
+
+#[cfg(test)]
+mod speech_settings_tests {
+    use super::Settings;
+
+    #[test]
+    fn speech_is_off_by_default_and_for_older_files() {
+        assert!(!Settings::default().speak_replies);
+        assert_eq!(Settings::default().voice_name, "am_onyx");
+        let old = Settings::from_toml("voice_on = true\nvoice_name = \"af_heart\"\n").unwrap();
+        assert!(!old.speak_replies);
+        assert_eq!(old.voice_name, "am_onyx");
+    }
+
+    #[test]
+    fn a_voice_the_user_chose_is_kept() {
+        assert_eq!(Settings::from_toml("voice_name = \"bf_emma\"\n").unwrap().voice_name, "bf_emma");
+        let chosen = Settings::from_toml("speak_replies = true\nvoice_name = \"af_heart\"\n").unwrap();
+        assert!(chosen.speak_replies && chosen.voice_name == "af_heart");
     }
 }

@@ -390,6 +390,12 @@ fn keep_newest<T>(waiting: &mut VecDeque<T>) -> usize {
     extra
 }
 
+/// Is this sound to be thrown away? While the talk key records, and while Brian's own voice is playing (and a
+/// moment after), so it can never give itself a command or a permission.
+pub(crate) fn deaf(muted: &AtomicBool) -> bool {
+    muted.load(Ordering::SeqCst) || crate::tts::speaking_within(crate::tts::TAIL_MS)
+}
+
 /// Start listening. `muted` is true while the talk key records: that speech is the key's, not ours.
 pub fn start(s: Settings, source: Source, muted: Arc<AtomicBool>, wake: Box<dyn Fn() + Send>) -> Result<Listener, String> {
     let mut vad = crate::vad::Vad::load().map_err(|_| VAD_FAILED.to_string())?;
@@ -491,7 +497,7 @@ pub fn start(s: Settings, source: Source, muted: Arc<AtomicBool>, wake: Box<dyn 
                 if failures > 0 && failed_at.elapsed() > Duration::from_secs(30) {
                     failures = 0;
                 }
-                if muted.load(Ordering::SeqCst) {
+                if deaf(&muted) {
                     seg.clear();
                     pending.clear();
                     continue;

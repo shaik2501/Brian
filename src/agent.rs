@@ -571,6 +571,13 @@ impl AgentHandle {
         }
     }
 
+    /// Brian is still saying the question the last job ended on: the time to answer it has not started.
+    pub fn keep_question_open(&self) {
+        if let Some(p) = self.shared.pending.lock().unwrap().as_mut() {
+            p.at = Instant::now();
+        }
+    }
+
     /// The choices of the question the last job ended on, while its answer would still carry that job on.
     pub fn ended_question(&self) -> Option<Vec<String>> {
         self.shared.pending.lock().unwrap().as_ref().filter(|p| p.at.elapsed() <= SPOKEN_ANSWER_WINDOW).map(|p| p.choices.clone())
@@ -1941,7 +1948,8 @@ fn ask_card(sh: &Shared, em: &Emitter, text: &str, remember: Option<String>) -> 
     em.send(AgentEvent::NeedsConfirm { id, desc: text.to_string(), remember, kind: String::new() });
     let mut asked_at = Instant::now();
     let answer = loop {
-        if sh.rearm.swap(false, Ordering::SeqCst) {
+        // the time to answer starts when Brian has finished saying the question
+        if sh.rearm.swap(false, Ordering::SeqCst) || crate::tts::speaking_within(0) {
             asked_at = Instant::now();
         }
         let given = {
@@ -1992,8 +2000,11 @@ fn wait_for_reply(sh: &Shared, em: &Emitter, question: &str, choices: &[String],
         em.log(format!("Question: {}{}", shown, if choices.is_empty() { String::new() } else { format!(" [{}]", choices.join(", ")) }));
         *sh.question.lock().unwrap() = Some((shown.clone(), choices.to_vec()));
         crate::stt::set_hint(choices.to_vec());
-        let started = Instant::now();
+        let mut started = Instant::now();
         let got: Result<String, Asked> = loop {
+            if crate::tts::speaking_within(0) {
+                started = Instant::now();
+            }
             if stopped(sh) {
                 break Err(Asked::Stopped);
             }
@@ -4883,7 +4894,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                                 em.send(AgentEvent::NeedsConfirm { id, desc: format!("{note}{qtext}"), remember: rem, kind: risk.category.to_string() });
                                 let mut asked_at = Instant::now();
                                 let answer = loop {
-                                    if sh.rearm.swap(false, Ordering::SeqCst) {
+                                    if sh.rearm.swap(false, Ordering::SeqCst) || crate::tts::speaking_within(0) {
                                         asked_at = Instant::now();
                                     }
                                     let given = {

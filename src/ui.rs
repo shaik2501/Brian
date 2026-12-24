@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 
 const MARGIN: f32 = 16.0;
 
+#[path = "ui_voice.rs"]
+mod voicing;
 #[path = "ui_listen.rs"]
 mod listening;
 #[path = "ui_setup.rs"]
@@ -438,6 +440,9 @@ struct BrianApp {
     flash: Option<(Face, Instant)>,
     /// listening without the talk key (off at every start)
     listening: Option<listening::Listening>,
+    /// spoken replies (only while "Speak replies out loud" is on, or a sample plays)
+    voice: Option<crate::tts::Tts>,
+    stop_key_on: bool,
     listen_muted: Arc<std::sync::atomic::AtomicBool>,
     tap: crate::listen::TalkTap,
     card_since: Option<(u64, Instant)>,
@@ -588,6 +593,8 @@ impl BrianApp {
             mic_open: recording,
             slow_said: false,
             listening: None,
+            voice: None,
+            stop_key_on: false,
             listen_muted: Default::default(),
             tap: Default::default(),
             card_since: None,
@@ -621,7 +628,11 @@ impl BrianApp {
 
     /// Show a short reply in the speech box.
     fn say(&mut self, kind: LineKind, text: &str) {
+        let shown = self.confirm.is_none();
         self.show_text(if kind == LineKind::Error { BoxKind::Error } else { BoxKind::Say }, text);
+        if shown && matches!(kind, LineKind::Done | LineKind::Question | LineKind::Error) {
+            self.speak(crate::speak::speakable(text, 2));
+        }
     }
 
     /// Put ordinary text in the box. A waiting permission card has priority and is never replaced.
@@ -660,6 +671,7 @@ impl BrianApp {
     /// The talk key went down (or the bubble was double-clicked). Idle: record a command. A permission
     /// question waiting: record an answer. Busy with nothing to answer: ignored, as before.
     fn begin_talk(&mut self) {
+        self.stop_voice(); // never record Brian's own voice
         if self.recorder.is_some() || matches!(self.pick, Pick::Capturing(_)) || self.gated() {
             return;
         }
@@ -854,9 +866,13 @@ impl BrianApp {
                 self.asked = Some(text.clone());
                 self.window_hidden = false;
                 self.reveal = true;
+                let shown = self.confirm.is_none();
                 match self.question_hint(choices) {
-                    Some(h) => self.say(LineKind::Question, &format!("{text}\n{h}")),
-                    None => self.say(LineKind::Question, text),
+                    Some(h) => self.show_text(BoxKind::Say, &format!("{text}\n{h}")),
+                    None => self.show_text(BoxKind::Say, text),
+                }
+                if shown {
+                    self.speak(crate::speak::speakable(text, 3));
                 }
             }
             (None, Some(_)) => {
@@ -897,6 +913,7 @@ impl BrianApp {
         }
         self.answer_text = typed;
         if let Some(a) = picked {
+            self.stop_voice();
             self.agent.control(Control::Answer(a));
         }
     }
@@ -1009,6 +1026,7 @@ impl BrianApp {
     }
 
     fn new_task(&mut self) {
+        self.stop_voice();
         self.acked = false;
         self.stopped = false;
         self.denied = false;
@@ -1027,6 +1045,7 @@ impl BrianApp {
     /// One Esc (the stop key): stops the running task and any speech. A recording in progress is left alone.
     fn stop_task(&mut self) {
         self.stopped = true;
+        self.stop_voice();
         self.agent.control(Control::Stop);
     }
 
@@ -1045,6 +1064,11 @@ impl BrianApp {
     }
 
     fn on_stop_key(&mut self) {
+        // nothing is running: the key only stops the voice
+        if !self.busy && !self.agent.is_busy() {
+            self.stop_voice();
+            return;
+        }
         let now = Instant::now();
         if brain::esc_twice(self.last_stop, now) {
             self.last_stop = None;
@@ -1125,7 +1149,7 @@ impl BrianApp {
         let hovered = self.speech.hovered();
         if let Some(item) = self.item.as_mut() {
             if let Some(l) = item.life.as_mut() {
-                if !l.tick(dt.min(250.0), false, hovered) {
+                if !l.tick(dt.min(250.0), crate::tts::speaking_within(0), hovered) {
                     self.item = None;
                 }
             }
@@ -1153,7 +1177,10 @@ impl BrianApp {
                         self.log_now(Kind::Info, "Denied: the question was closed without an answer".into());
                         self.answer_permission(id, false, false);
                     }
-                    CloseOutcome::Dismiss => self.item = None,
+                    CloseOutcome::Dismiss => {
+                        self.stop_voice();
+                        self.item = None;
+                    }
                 },
             }
         }
@@ -1311,6 +1338,7 @@ impl BrianApp {
     }
 
     fn answer_permission(&mut self, id: u64, allow: bool, by_voice: bool) {
+        self.stop_voice();
         self.agent.control(Control::Confirm(id, allow));
         self.confirm = None;
         self.perm_note = None;
@@ -1500,6 +1528,7 @@ impl BrianApp {
                 }
                 crate::remote::RemoteEvent::Reply { text } => {
                     if crate::remote::job_active() && self.agent.open_question().is_some() {
+                        self.stop_voice();
                         self.agent.control(Control::Answer(text));
                     }
                 }
@@ -1647,6 +1676,7 @@ impl BrianApp {
                     self.confirm = Some((id, desc.clone(), remember));
                     self.perm_note = None;
                     self.item = None;
+                    self.speak(Some(crate::speak::permission_line(&desc).to_string()));
                     if !self.bubble_on && self.window_hidden {
                         self.window_hidden = false;
                         self.reveal = true;
@@ -1654,6 +1684,7 @@ impl BrianApp {
                 }
                 AgentEvent::ConfirmTimedOut(id) => {
                     if self.confirm.as_ref().is_some_and(|c| c.0 == id) {
+                        self.stop_voice();
                         self.confirm = None;
                         self.perm_note = None;
                         self.denied = true;
@@ -1672,7 +1703,13 @@ impl BrianApp {
                     let stopped = self.stopped || low.starts_with("stopped by user");
                     let denied = self.denied && (low.contains("denied") || low.contains("declin") || low.contains("didn't") || low.contains("did not"));
                     let line = crate::answer::finishing_line(&summary, steps, stopped, denied);
-                    self.say(if summary.trim_end().ends_with('?') { LineKind::Question } else { LineKind::Done }, &line);
+                    let kind = if summary.trim_end().ends_with('?') { LineKind::Question } else { LineKind::Done };
+                    if stopped {
+                        // the user asked for quiet
+                        self.show_text(BoxKind::Say, &line);
+                    } else {
+                        self.say(kind, &line);
+                    }
                     self.show_saved_card();
                 }
                 AgentEvent::Notice(t) => {
@@ -1873,6 +1910,13 @@ impl BrianApp {
         let mut s = self.settings.read().unwrap().clone();
         s.mic_device = self.edit.mic_device.clone();
         s.free_idle_memory = self.edit.free_idle_memory;
+        s.speak_replies = self.edit.speak_replies;
+        s.voice_name = self.edit.voice_name.clone();
+        s.voice_speed = self.edit.voice_speed;
+        s.voice_volume = self.edit.voice_volume;
+        if !s.speak_replies {
+            self.stop_voice();
+        }
         let _ = s.save();
         *self.settings.write().unwrap() = s;
     }
@@ -1907,6 +1951,7 @@ impl BrianApp {
             Pick::Warn(_) => view::PickView::Warn(&warn_label),
         };
         let pick_msg = self.pick_msg.clone();
+        let voice_reason = self.voice_reason(&edit);
         let mem_view = if section == Section::Memory { self.mem_view() } else { view::MemView::default() };
         let acts = {
             let mut cx = SettingsCtx {
@@ -1923,6 +1968,7 @@ impl BrianApp {
                 reduce_motion: &mut reduce,
                 show_cursor: &mut cursor,
                 talk_label: &talk_label,
+                voice_reason: voice_reason.as_deref(),
                 pick: pick_view,
                 pick_msg: pick_msg.as_ref().map(|(o, m)| (*o, m.as_str())),
                 bubble_on: &mut bub,
@@ -2004,6 +2050,7 @@ impl BrianApp {
                     *self.settings.write().unwrap() = s;
                 }
                 SAct::VoiceChanged => self.apply_voice_now(),
+                SAct::PlaySample => self.play_sample(),
                 SAct::ShowSetup => self.reopen_setup(),
                 SAct::MemEditFact(id, t) => {
                     if let Err(e) = self.agent.memory().ui_edit_fact(&crate::memory::UiAction::from_memory_page(), id, &t, &crate::memory::Now::system()) {
@@ -2247,6 +2294,7 @@ impl eframe::App for BrianApp {
             match ev {
                 HotkeyEvent::TalkPressed => {
                     crate::runlog::line("hotkey down");
+                    self.stop_voice();
                     if !self.key_talk && !matches!(self.pick, Pick::Capturing(_)) {
                         self.key_talk = true;
                         let t = self.tap.press(Instant::now());
@@ -2275,8 +2323,9 @@ impl eframe::App for BrianApp {
         }
         if busy != self.busy {
             self.busy = busy;
-            if let Some(h) = self.hotkeys.as_mut() {
-                h.set_stop_active(busy);
+            if busy {
+                // a job started: have the voice loaded before the first reply
+                self.warm_voice();
             }
             if !busy {
                 self.confirm = None;
@@ -2305,6 +2354,7 @@ impl eframe::App for BrianApp {
         self.next_command_tick();
         self.test_speech_tick(ctx);
         self.listen_tick();
+        self.voice_tick();
         self.overlay.set_reduce_motion(self.reduce_motion);
         self.bubble_tick(ctx);
         self.box_tick(ctx);
@@ -2748,6 +2798,7 @@ fn render_settings(r: &mut crate::preview::Renderer, w: f32, h: f32, ppp: f32, s
                 show_cursor: &mut cursor,
                 bubble_on: &mut bub,
                 talk_label: label,
+                voice_reason: None,
                 pick,
                 pick_msg: msg,
                 mem: &mem_view,
@@ -2933,7 +2984,7 @@ fn preview_pages(dir: &str, outputs: &mut Vec<String>) -> anyhow::Result<()> {
                         let mut section = sec.unwrap_or(Section::General);
                         let mem_view = view::MemView::default();
                         let (mut mem_ui, mut rules_ui) = (view::MemUi::default(), view::RulesUi::default());
-                        let mut cx = SettingsCtx { edit: &mut edit, models: &["gemini-3.1-flash-lite".to_string()], mics: &["Microphone Array (Realtek)".to_string()], show_key: &mut show_key, testing: false, test_msg: Some((true, "Key works. 42 models found.")), save_msg: Some((true, "Saved")), live_mode: PermMode::Remember, allowed: &allowed, bypass_confirm: false, reduce_motion: &mut reduce, show_cursor: &mut cursor, bubble_on: &mut bub, talk_label: "F9", pick: PickView::Idle, pick_msg: None, mem: &mem_view, mem_ui: &mut mem_ui, rules_ui: &mut rules_ui };
+                        let mut cx = SettingsCtx { edit: &mut edit, models: &["gemini-3.1-flash-lite".to_string()], mics: &["Microphone Array (Realtek)".to_string()], show_key: &mut show_key, testing: false, test_msg: Some((true, "Key works. 42 models found.")), save_msg: Some((true, "Saved")), live_mode: PermMode::Remember, allowed: &allowed, bypass_confirm: false, reduce_motion: &mut reduce, show_cursor: &mut cursor, bubble_on: &mut bub, talk_label: "F9", voice_reason: None, pick: PickView::Idle, pick_msg: None, mem: &mem_view, mem_ui: &mut mem_ui, rules_ui: &mut rules_ui };
                         view::settings_page(ui, &mut section, &mut cx);
                     }
                 });

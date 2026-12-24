@@ -40,6 +40,29 @@ pub fn playing_apps() -> Vec<String> {
     out
 }
 
+/// Does another app have a microphone open (a call, a recording)? Read only.
+pub fn mic_in_use() -> bool {
+    use windows::Win32::Media::Audio::{eCapture, eCommunications};
+    let own = std::process::id();
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let Ok(en) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else { return false };
+        [eConsole, eCommunications].into_iter().any(|role| {
+            let Ok(dev) = en.GetDefaultAudioEndpoint(eCapture, role) else { return false };
+            let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { return false };
+            let Ok(list) = mgr.GetSessionEnumerator() else { return false };
+            (0..list.GetCount().unwrap_or(0)).any(|i| {
+                let Ok(ctl) = list.GetSession(i) else { return false };
+                if ctl.GetState().map_or(true, |s| s != AudioSessionStateActive) {
+                    return false;
+                }
+                let pid = ctl.cast::<IAudioSessionControl2>().ok().and_then(|c| c.GetProcessId().ok()).unwrap_or(0);
+                pid != 0 && pid != own
+            })
+        })
+    }
+}
+
 fn exe_stem(pid: u32) -> Option<String> {
     if pid == 0 {
         return None;
