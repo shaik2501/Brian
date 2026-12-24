@@ -846,12 +846,9 @@ impl BrianApp {
             (Some((text, choices)), prev) if prev.as_deref() != Some(text.as_str()) => {
                 self.asked = Some(text.clone());
                 self.stand.reset();
-                let shown = self.confirm.is_none();
-                match self.question_hint(choices) {
-                    Some(h) => self.show_text(BoxKind::Say, &format!("{text}\n{h}")),
-                    None => self.show_text(BoxKind::Say, text),
-                }
-                if shown {
+                // the box shows the question itself while it is open (see `box_tick`)
+                self.item = None;
+                if self.confirm.is_none() {
                     self.speak(crate::speak::speakable(text, 3));
                 }
             }
@@ -1148,7 +1145,18 @@ impl BrianApp {
                 remember: remember.clone(),
                 hint: self.perm_note.clone().unwrap_or_else(|| self.card_hint_line()),
             })),
-            None => self.item.as_ref().map(|i| i.content.clone()),
+            None => {
+                let text = self.item.as_ref().map(|i| i.content.clone());
+                let listening = matches!(text, Some(Content::Text { kind: BoxKind::Listening, .. }));
+                match self.agent.open_question().filter(|_| !listening) {
+                    Some((q, choices)) => {
+                        let by_voice = self.is_listening() || self.settings.read().unwrap().stt == "whisper";
+                        let text = question_text(&q, &choices, by_voice, self.question_hint(&choices));
+                        Some(Content::Text { kind: BoxKind::Question, text })
+                    }
+                    None => text,
+                }
+            }
         };
         self.speech.set(if self.bubble_on { content } else { None });
         for ev in self.speech.poll() {
@@ -1164,6 +1172,10 @@ impl BrianApp {
                     }
                     CloseOutcome::Dismiss => {
                         self.stop_voice();
+                        // closing a question is a cancel: it is never left waiting unseen
+                        if self.agent.open_question().is_some() {
+                            self.agent.control(Control::Answer("cancel".into()));
+                        }
                         self.item = None;
                     }
                 },
@@ -1593,7 +1605,7 @@ impl BrianApp {
         self.alert_at = Some(Instant::now());
         crate::memmon::check_low_ram();
         for n in crate::memmon::take_notices() {
-            self.show_text(BoxKind::Progress, &n);
+            self.log_now(Kind::Info, n);
         }
         let (engine, rpd) = {
             let s = self.settings.read().unwrap();
@@ -1603,8 +1615,9 @@ impl BrianApp {
             return;
         }
         if let Some(line) = crate::usage::alert(rpd) {
-            self.show_text(BoxKind::Progress, &line);
-            self.say(LineKind::Done, "Heads up, I have used most of today's Gemini requests.");
+            // the counts stay in the log; the box says it in everyday words
+            self.log_now(Kind::Info, line);
+            self.say(LineKind::Done, "Heads up, I've used most of today's free allowance.");
         }
     }
 
@@ -1760,7 +1773,11 @@ impl BrianApp {
                         // the task ends with its own "I didn't hear back" line
                     }
                 }
-                AgentEvent::Done { summary, steps, total_ms } => {
+                AgentEvent::Done { summary: raw, steps, total_ms } => {
+                    let summary = view::plain_summary(&raw);
+                    if summary != raw {
+                        self.push_log(Kind::Info, raw, now, delay);
+                    }
                     self.bubble.flash_done();
                     self.flash = Some((Face::Done, Instant::now()));
                     self.confirm = None;
@@ -1781,7 +1798,13 @@ impl BrianApp {
                     self.show_saved_card();
                 }
                 AgentEvent::Notice(t) => {
-                    self.show_text(BoxKind::Progress, &t);
+                    let plain = view::plain_notice(&t);
+                    if plain.as_deref() != Some(t.as_str()) {
+                        self.push_log(Kind::Info, t, now, delay);
+                    }
+                    if let Some(p) = plain {
+                        self.show_text(BoxKind::Progress, &p);
+                    }
                 }
                 AgentEvent::Pointer { x, y, kind } => {
                     self.acting |= kind != crate::agent::PointerKind::Hide;
@@ -1791,8 +1814,12 @@ impl BrianApp {
                 AgentEvent::Error(e) => {
                     self.bubble.flash_error();
                     self.flash = Some((Face::Error, Instant::now()));
-                    self.push_log(Kind::Error, e.clone(), now, delay);
-                    self.say(LineKind::Error, &reply::error_line(&e));
+                    let plain = view::plain_error(&e);
+                    if plain != e {
+                        self.push_log(Kind::Info, e, now, delay);
+                    }
+                    self.push_log(Kind::Error, plain.clone(), now, delay);
+                    self.say(LineKind::Error, &plain);
                 }
             }
         }
@@ -1847,7 +1874,7 @@ impl BrianApp {
         let ptt = self.talk_key();
         let bypass = self.settings.read().unwrap().mode() == PermMode::Bypass;
         let hint = self.perm_note.clone().unwrap_or_default();
-        let status = self.status.clone();
+        let status = view::plain_status(&self.status);
         let rows: Vec<ViewRow> = self
             .log
             .iter()
@@ -2167,6 +2194,20 @@ pub enum CloseOutcome {
     Dismiss,
 }
 
+/// A waiting question as the box shows it: the question, its numbered choices, and how to answer.
+fn question_text(q: &str, choices: &[String], by_voice: bool, hint: Option<&str>) -> String {
+    let mut after: Vec<String> = choices.iter().enumerate().map(|(i, c)| format!("{}. {c}", i + 1)).collect();
+    if !by_voice {
+        after.push("To answer, click the bubble and use the Brian window.".into());
+    } else if choices.is_empty() {
+        after.push("Hold the talk key to answer.".into());
+    } else {
+        after.push("Hold the talk key and say one, or its number.".into());
+    }
+    after.extend(hint.map(str::to_string));
+    format!("{}\n\n{}", q.trim(), after.join("\n"))
+}
+
 /// The X on the speech box. On a permission card it is a No, never a Yes; on plain text it just dismisses.
 pub fn close_outcome(pending_question: Option<u64>) -> CloseOutcome {
     match pending_question {
@@ -2203,7 +2244,7 @@ pub fn progress_line(status: &str) -> Option<&'static str> {
         "Paused. I'll continue when you stop." => Some("Paused. I'll continue when you stop."),
         "Paused. Say or click Continue." => Some("Paused. Say or click Continue."),
         s if s.starts_with("Thinking") => Some("Thinking\u{2026}"),
-        s if s.starts_with("Waiting for free-tier") => Some("Waiting a moment for the free quota\u{2026}"),
+        s if s.starts_with("Waiting for free-tier") => Some("Waiting a moment\u{2026}"),
         _ => None,
     }
 }
@@ -2742,6 +2783,31 @@ mod answer_tests {
         assert_eq!(decide_answer("allow it but no wait", DESC), VoiceAnswer::Deny);
         // an action word that does not match the pending action does not allow it
         assert_eq!(decide_answer("yes, delete it", DESC), VoiceAnswer::Retry);
+    }
+
+    #[test]
+    fn a_questions_choices_stay_readable_and_answerable() {
+        struct Mono;
+        impl crate::speech::Measure for Mono {
+            fn width(&self, text: &str, size: f32) -> f32 {
+                text.chars().count() as f32 * size * 0.55
+            }
+        }
+        let choices: Vec<String> = ["Ivy", "Ivan", "Nook", "Guest", "Work", "Old laptop"].map(String::from).to_vec();
+        let long = "Which of these profiles should I use for this? ".repeat(30);
+        let c = Content::Text { kind: BoxKind::Question, text: question_text(&long, &choices, true, None) };
+        for max_h in [300.0, 800.0] {
+            let l = crate::speech::layout(&Mono, &c, max_h);
+            let shown = l.runs.iter().map(|r| r.text.as_str()).collect::<Vec<_>>().join("\n");
+            for (i, name) in choices.iter().enumerate() {
+                assert!(shown.contains(&format!("{}. {name}", i + 1)), "{max_h}: {shown}");
+            }
+            assert!(shown.replace('\n', " ").contains("or its number") && l.h <= max_h, "{max_h}: {shown}");
+        }
+        for (said, i) in [("Ivan", 1), ("number 4", 3), ("the last one", 5)] {
+            assert_eq!(crate::choice::classify(said, &choices), crate::choice::Reply::Choice(i), "{said}");
+        }
+        assert!(question_text("Go on?", &[], false, None).contains("Brian window"));
     }
 
     #[test]

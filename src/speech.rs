@@ -51,6 +51,8 @@ pub enum BoxKind {
     Listening,
     Heard,
     Progress,
+    /// a question the job waits on: every choice stays readable
+    Question,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -227,7 +229,7 @@ pub fn ellipsize(m: &dyn Measure, line: &str, size: f32, max_w: f32) -> String {
 
 fn kind_color(k: BoxKind) -> [u8; 3] {
     match k {
-        BoxKind::Say | BoxKind::Heard => rgb(pal::TEXT),
+        BoxKind::Say | BoxKind::Heard | BoxKind::Question => rgb(pal::TEXT),
         BoxKind::Error => rgb(pal::ERROR),
         BoxKind::Listening => rgb(pal::ACCENT),
         BoxKind::Progress => rgb(pal::MUTED),
@@ -258,6 +260,28 @@ pub fn layout_text(m: &dyn Measure, kind: BoxKind, text: &str) -> BoxLayout {
         .map(|(i, l)| Run { text: l, x: PAD, y: PAD - 2.0 + i as f32 * LINE_H, size: TEXT_SIZE, color: col })
         .collect();
     BoxLayout { w, h, runs, close: (w - 22.0, 6.0, 16.0, 16.0), allow: None, deny: None, perm: false, deny_label: "Deny", preview: None, cut: false }
+}
+
+/// A question and, after a blank line, its choices and how to answer. It grows up to `max_h`; when that is not
+/// enough the question is shortened, never the choices.
+pub fn layout_question(m: &dyn Measure, text: &str, max_h: f32) -> BoxLayout {
+    let area = text_area_w();
+    let (head, tail) = text.trim().rsplit_once("\n\n").unwrap_or((text.trim(), ""));
+    let mut lines = wrap(m, head, TEXT_SIZE, area);
+    let tail = if tail.is_empty() { Vec::new() } else { wrap(m, tail, TEXT_SIZE, area) };
+    let fit = ((max_h.max(MAX_H_FLOOR) - 2.0 * PAD) / LINE_H).floor().max(2.0) as usize;
+    let room = fit.saturating_sub(tail.len()).max(1);
+    let cut = lines.len() > room;
+    if cut {
+        lines.truncate(room);
+        let last = lines.pop().unwrap_or_default();
+        lines.push(ellipsize(m, &format!("{last} \u{2026}"), TEXT_SIZE, area));
+    }
+    lines.extend(tail);
+    let h = (lines.len() as f32 * LINE_H + 2.0 * PAD - (LINE_H - TEXT_SIZE)).max(MIN_H);
+    let col = kind_color(BoxKind::Question);
+    let runs = lines.into_iter().enumerate().map(|(i, l)| Run { text: l, x: PAD, y: PAD - 2.0 + i as f32 * LINE_H, size: TEXT_SIZE, color: col }).collect();
+    BoxLayout { w: MAX_W, h, runs, close: (MAX_W - 22.0, 6.0, 16.0, 16.0), allow: None, deny: None, perm: false, deny_label: "Deny", preview: None, cut }
 }
 
 /// Layout for a permission card. It grows to hold the whole question (recipient, amount, site) up to
@@ -358,6 +382,7 @@ pub fn layout_saved(m: &dyn Measure, s: &crate::snapshot::Saved) -> BoxLayout {
 
 pub fn layout(m: &dyn Measure, c: &Content, max_h: f32) -> BoxLayout {
     match c {
+        Content::Text { kind: BoxKind::Question, text } => layout_question(m, text, max_h),
         Content::Text { kind, text } => layout_text(m, *kind, text),
         Content::Perm(p) => layout_perm(m, p, max_h),
         Content::Saved(s) => layout_saved(m, s),

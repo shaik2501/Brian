@@ -770,6 +770,24 @@ pub fn plain_action(desc: &str, ok: bool) -> String {
 #[cfg(test)]
 mod plain_tests {
     use super::*;
+
+    #[test]
+    fn the_box_and_home_never_show_technical_words() {
+        let mut shown: Vec<String> = ["Thinking (step 2/20)", "Waiting for free-tier quota (12s)", "Capturing screen", "Acting", "Instant", "Transcribing", "Waiting for confirmation"].map(plain_status).to_vec();
+        shown.extend(["Stopped: reached max_steps (20)", "Stopped: reached the time limit (5 min)", "Stuck: click_element 22; stopped to avoid looping"].map(plain_summary));
+        shown.extend(["Free-tier quota exhausted on all models; retry in about 40 s", "gemini-3.1-flash-lite: HTTP status 503", "Brian got no reply from the model in 30000 ms"].map(plain_error));
+        shown.extend(["Gemini is busy, using the local model", "The speech service isn't running, so Gemini is listening instead.", "Memory is low. chrome.exe is using 3.1 GB."].iter().filter_map(|t| plain_notice(t)));
+        for t in &shown {
+            let l = t.to_lowercase();
+            for w in ["gemini", "model", "thinking: ", "step ", "max_steps", "quota", "request", "memory", " ms", "(", "click_element"] {
+                assert!(!l.contains(w), "{w:?} in {t:?}");
+            }
+        }
+        for own in ["I didn't catch that.", crate::keys::ALL_REFUSED] {
+            assert_eq!(plain_error(own), own);
+        }
+        assert!(!row_visible(RowKind::Info, false), "the log lines stay behind More details");
+    }
     #[test]
     fn plain_lines_have_no_numbers_from_timing_or_coordinates() {
         assert_eq!(plain_action("click_element 22 [Button] 'Send message'", true), "Clicked \"Send message\"");
@@ -786,6 +804,55 @@ mod plain_tests {
     }
 }
 
+/// The status line in everyday words: no step counts, timings or model names.
+pub fn plain_status(s: &str) -> String {
+    match s {
+        "Idle" | "Listening" | "Sending" => s.to_string(),
+        s if s.starts_with("Paused") || s == crate::target::GAP_NOTICE => s.to_string(),
+        "Waiting for confirmation" => "Waiting for your OK\u{2026}".into(),
+        "Waiting for your answer" => "Waiting for your answer\u{2026}".into(),
+        s if s.starts_with("Waiting for free-tier") => "Waiting a moment\u{2026}".into(),
+        s => crate::ui::progress_line(s).unwrap_or("Working on it\u{2026}").to_string(),
+    }
+}
+
+/// How a job ended, without the limits and control names Brian words it with for the log.
+pub fn plain_summary(s: &str) -> String {
+    if s.starts_with("Stopped: reached max_steps") {
+        "I stopped: the task was taking too many steps.".into()
+    } else if s.starts_with("Stopped: reached the time limit") {
+        "I stopped: the task was taking too long.".into()
+    } else if s.starts_with("Stuck:") {
+        "I got stuck, so I stopped.".into()
+    } else {
+        s.to_string()
+    }
+}
+
+/// An error as the box and Home say it. Brian's own plain sentences stay; anything else is summed up.
+pub fn plain_error(e: &str) -> String {
+    let l = e.to_lowercase();
+    let technical = ["gemini-", "gemma", "qwen", "llama", "model", "http", "quota", "429", "status", "json", "token", "thinking", "requests", " ms"].iter().any(|w| l.contains(w));
+    if e == crate::keys::ALL_REFUSED || (!technical && (e.starts_with("I ") || e.starts_with("Brian "))) {
+        e.to_string()
+    } else {
+        crate::reply::error_line(e)
+    }
+}
+
+/// A passing notice for the box; None for one that belongs in the log only (memory readings).
+pub fn plain_notice(t: &str) -> Option<String> {
+    if t.starts_with("Memory is low") {
+        None
+    } else if t.starts_with("The speech service isn't running") {
+        Some("The speech service isn't running, so the online service is listening instead.".into())
+    } else if t.starts_with("Gemini is busy") {
+        Some("The online service is busy, so I'm using this computer instead.".into())
+    } else {
+        Some(t.to_string())
+    }
+}
+
 /// "Hold F9 and speak" with the user's real key.
 pub fn talk_prompt(key: &str) -> String {
     format!("Hold {key} and speak")
@@ -799,7 +866,7 @@ pub(crate) fn say_card(ui: &mut Ui, kind: crate::speech::BoxKind, text: &str) {
         K::Listening => (Icon::Ear, ACCENT()),
         K::Heard => (Icon::Mic, MUTED()),
         K::Progress => (Icon::Dots, MUTED()),
-        K::Say => (Icon::Speaker, ACCENT()),
+        K::Say | K::Question => (Icon::Speaker, ACCENT()),
     };
     crate::style::card(ui, |ui| {
         ui.horizontal_top(|ui| {
