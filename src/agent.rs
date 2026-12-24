@@ -1948,7 +1948,7 @@ fn ask_card(sh: &Shared, em: &Emitter, text: &str, remember: Option<String>) -> 
     em.send(AgentEvent::Status("Waiting for confirmation".into()));
     em.send(AgentEvent::NeedsConfirm { id, desc: text.to_string(), remember, kind: String::new() });
     let mut asked_at = Instant::now();
-    let mut since = asked_at;
+    let (began, mut since) = (asked_at, asked_at);
     let answer = loop {
         // the time to answer starts when Brian has finished saying the question
         if sh.rearm.swap(false, Ordering::SeqCst) {
@@ -1972,7 +1972,7 @@ fn ask_card(sh: &Shared, em: &Emitter, text: &str, remember: Option<String>) -> 
         }
         std::thread::sleep(Duration::from_millis(50));
     };
-    sh.waited_ms.fetch_add(asked_at.elapsed().as_millis() as u64, Ordering::SeqCst);
+    sh.waited_ms.fetch_add(began.elapsed().as_millis() as u64, Ordering::SeqCst);
     answer
 }
 
@@ -2025,7 +2025,7 @@ fn wait_for_reply(sh: &Shared, em: &Emitter, question: &str, choices: &[String],
         };
         *sh.question.lock().unwrap() = None;
         crate::stt::set_hint(Vec::new());
-        sh.waited_ms.fetch_add(started.elapsed().as_millis() as u64, Ordering::SeqCst);
+        sh.waited_ms.fetch_add(began.elapsed().as_millis() as u64, Ordering::SeqCst);
         let text = match got {
             Ok(t) => t,
             Err(a) => return a,
@@ -4902,6 +4902,8 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                                 em.send(AgentEvent::NeedsConfirm { id, desc: format!("{note}{qtext}"), remember: rem, kind: risk.category.to_string() });
                                 let mut asked_at = Instant::now();
                                 let mut since = asked_at;
+                                // the whole wait, speaking included, stays outside the job's time limit
+                                let _count = WaitCount { sh, since: asked_at };
                                 let answer = loop {
                                     if sh.rearm.swap(false, Ordering::SeqCst) {
                                         asked_at = Instant::now();
@@ -6177,6 +6179,21 @@ mod model_tests {
         let t = Instant::now();
         assert_eq!(ask_yes_no(&sh, &em, "Delete the file?"), Some(false));
         assert!(t.elapsed() < crate::perms::CONFIRM_TIMEOUT + Duration::from_secs(10), "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn the_time_brian_spends_asking_aloud_is_waiting_time() {
+        if !crate::setup::net_tests::in_child("agent::tests::the_time_brian_spends_asking_aloud_is_waiting_time", &[]) {
+            return;
+        }
+        let (_s, sh, em, _rx) = harness();
+        let p = crate::tts::Paths { model: "Z:/no".into(), engine_lib: "Z:/no".into() };
+        let tts = crate::tts::Tts::start(p, 1, crate::tts::Output::Silent(Default::default()), |_| true, Duration::from_secs(60));
+        // about a second of talking, then 300 ms to answer
+        tts.play_for_test(24_000);
+        assert_eq!(wait_for_reply(&sh, &em, "Which one?", &picks(), Duration::from_millis(300), MS), Asked::TimedOut);
+        let waited = sh.waited_ms.load(Ordering::SeqCst);
+        assert!(waited >= 1200, "{waited}");
     }
 
     fn ok_reply(text: &str) -> Value {
