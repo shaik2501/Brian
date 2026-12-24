@@ -27,7 +27,8 @@ fn base() -> String {
 
 /// The key header value: the real key goes only to Google; a local pretend model gets a dummy word.
 fn key_for_send(key: &str) -> String {
-    if test_model_url().is_some() { "test-dummy-key".to_string() } else { key.to_string() }
+    // unit tests may tell their made-up keys apart at the pretend model
+    if test_model_url().is_some() && !(cfg!(test) && key.starts_with("pretend-only-")) { "test-dummy-key".to_string() } else { key.to_string() }
 }
 
 #[cfg(test)]
@@ -95,9 +96,16 @@ fn retry_delay(msg_body: &str) -> Option<u64> {
     None
 }
 
-async fn generate_once(key: &str, model: &str, body: &Value, timeout_s: u64) -> std::result::Result<Value, (ApiError, Option<u64>)> {
+fn without_key(msg: String, key: &str) -> String {
+    if key.len() < 8 { msg } else { msg.replace(key, "[key]") }
+}
+
+/// (error, how long Google asks to wait, whether Google refused the key itself)
+type Failed = (ApiError, Option<u64>, bool);
+
+async fn generate_once(key: &str, model: &str, body: &Value, timeout_s: u64) -> std::result::Result<Value, Failed> {
     if cap_reached() {
-        return Err((ApiError { status: CAP_STATUS, message: format!("request cap reached ({} requests, BRIAN_MAX_REQUESTS)", request_cap().unwrap_or(0)) }, None));
+        return Err((ApiError { status: CAP_STATUS, message: format!("request cap reached ({} requests, BRIAN_MAX_REQUESTS)", request_cap().unwrap_or(0)) }, None, false));
     }
     record(model);
     let url = format!("{}/models/{model}:generateContent", base());
@@ -110,14 +118,14 @@ async fn generate_once(key: &str, model: &str, body: &Value, timeout_s: u64) -> 
         .await
         .map_err(|e| {
             let kind = if e.is_timeout() { "request timed out" } else { "network error" };
-            (ApiError { status: 0, message: format!("{kind} ({})", e.without_url()) }, None)
+            (ApiError { status: 0, message: format!("{kind} ({})", e.without_url()) }, None, false)
         })?;
     let status = resp.status();
     let text = match resp.text().await {
         Ok(t) => t,
         Err(e) => {
             let kind = if e.is_timeout() { "response timed out" } else { "read error" };
-            return Err((ApiError { status: 0, message: format!("{kind} ({})", e.without_url()) }, None));
+            return Err((ApiError { status: 0, message: format!("{kind} ({})", e.without_url()) }, None, false));
         }
     };
     if !status.is_success() {
@@ -129,9 +137,10 @@ async fn generate_once(key: &str, model: &str, body: &Value, timeout_s: u64) -> 
             crate::usage::record_429();
         }
         let delay = if status.as_u16() == 429 { retry_delay(&text) } else { None };
-        return Err((ApiError { status: status.as_u16(), message: msg }, delay));
+        let dead = crate::keys::refused(status.as_u16(), &text);
+        return Err((ApiError { status: status.as_u16(), message: without_key(msg, key) }, delay, dead));
     }
-    let v: Value = serde_json::from_str(&text).map_err(|e| (ApiError { status: 0, message: format!("invalid JSON from Gemini: {e}") }, None))?;
+    let v: Value = serde_json::from_str(&text).map_err(|e| (ApiError { status: 0, message: format!("invalid JSON from Gemini: {e}") }, None, false))?;
     crate::usage::record_gemini(model, &v);
     Ok(v)
 }
@@ -144,10 +153,22 @@ pub async fn generate(key: &str, model: &str, body: &Value, timeout_s: u64, on_r
     CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let backoff = [400u64, 1200];
     let mut attempt = 0;
+    let mut key = crate::keys::follow(key);
     loop {
-        match generate_once(key, model, body, timeout_s).await {
+        match generate_once(&key, model, body, timeout_s).await {
             Ok(v) => return Ok(v),
-            Err((e, rd)) => {
+            Err((e, rd, dead)) => {
+                if dead {
+                    match crate::keys::fail_over(&key) {
+                        crate::keys::Failover::Next(k) => {
+                            crate::runlog::line("Gemini refused the key; carrying on with the next saved one");
+                            key = k.0;
+                            continue;
+                        }
+                        crate::keys::Failover::NoneLeft => return Err(all_refused()),
+                        crate::keys::Failover::NotSaved => return Err(e.into()),
+                    }
+                }
                 if e.status == 429 {
                     let m = e.message.to_lowercase();
                     if m.contains("quota") || m.contains("exceeded") || m.contains("resource_exhausted") {
@@ -178,6 +199,11 @@ pub async fn generate(key: &str, model: &str, body: &Value, timeout_s: u64, on_r
             }
         }
     }
+}
+
+fn all_refused() -> anyhow::Error {
+    // 401 is not a status the model chain switches on, so the job stops here
+    ApiError { status: 401, message: crate::keys::ALL_REFUSED.into() }.into()
 }
 
 pub async fn list_models(key: &str) -> Result<Vec<String>> {
@@ -214,7 +240,7 @@ pub async fn list_models(key: &str) -> Result<Vec<String>> {
 /// One tiny request for the setup's key check: no retries. Status 0 means no answer arrived.
 pub async fn probe(key: &str, model: &str) -> std::result::Result<(), (u16, String)> {
     let body = serde_json::json!({"contents": [{"role": "user", "parts": [{"text": "Reply with OK"}]}], "generationConfig": {"maxOutputTokens": 8}});
-    generate_once(key, model, &body, 20).await.map(|_| ()).map_err(|(e, _)| (e.status, e.message))
+    generate_once(key, model, &body, 20).await.map(|_| ()).map_err(|(e, _, _)| (e.status, e.message))
 }
 
 /// Blocking helper for the GUI (Test key button).
@@ -339,11 +365,13 @@ pub async fn stream_open(key: &str, model: &str, body: &Value, timeout_s: u64) -
     if cap_reached() {
         return Err(ApiError { status: CAP_STATUS, message: format!("request cap reached ({} requests, BRIAN_MAX_REQUESTS)", request_cap().unwrap_or(0)) }.into());
     }
-    record(model);
     let url = format!("{}/models/{model}:streamGenerateContent?alt=sse", base());
+    let mut key = crate::keys::follow(key);
+    loop {
+    record(model);
     let resp = client()
-        .post(url)
-        .header("x-goog-api-key", key_for_send(key))
+        .post(&url)
+        .header("x-goog-api-key", key_for_send(&key))
         .timeout(Duration::from_secs(timeout_s.max(1)))
         .json(body)
         .send()
@@ -362,9 +390,20 @@ pub async fn stream_open(key: &str, model: &str, body: &Value, timeout_s: u64) -
                 mark_exhausted(model, Duration::from_millis(retry_delay(&text).unwrap_or(30_000).clamp(1_000, 60_000)));
             }
         }
-        return Err(ApiError { status: status.as_u16(), message: msg }.into());
+        if crate::keys::refused(status.as_u16(), &text) {
+            match crate::keys::fail_over(&key) {
+                crate::keys::Failover::Next(k) => {
+                    key = k.0;
+                    continue;
+                }
+                crate::keys::Failover::NoneLeft => return Err(all_refused()),
+                crate::keys::Failover::NotSaved => {}
+            }
+        }
+        return Err(ApiError { status: status.as_u16(), message: without_key(msg, &key) }.into());
     }
-    Ok(SseStream { resp, buf: Vec::new() })
+    return Ok(SseStream { resp, buf: Vec::new() });
+    }
 }
 
 fn take_event(buf: &mut Vec<u8>) -> Option<String> {

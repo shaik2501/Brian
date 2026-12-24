@@ -2017,7 +2017,7 @@ impl BrianApp {
                         new.push_to_talk = live.push_to_talk.clone();
                         new.bubble_pos = live.bubble_pos;
                         new.onboarded = live.onboarded;
-                        new.api_key = live.api_key.clone();
+                        crate::keys::keep_live(&mut new, &live);
                         new.tools_dir = live.tools_dir.clone();
                         new.setup_later = live.setup_later.clone();
                         new.setup_mic_ok = live.setup_mic_ok;

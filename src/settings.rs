@@ -14,10 +14,15 @@ pub enum KeySource {
     File,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// the key in use (see keys.rs for the list)
     pub api_key: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<crate::keys::SavedKey>,
+    #[serde(skip_serializing_if = "crate::settings::is_zero")]
+    pub key_id: u64,
     pub model: String,
     pub thinking: String,
     pub max_steps: u32,
@@ -142,10 +147,30 @@ pub struct Settings {
     pub embed_model: String,
 }
 
+pub(crate) fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// Debug output never holds a key.
+impl std::fmt::Debug for Settings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut v = serde_json::to_value(self).map_err(|_| std::fmt::Error)?;
+        if !self.api_key.is_empty() {
+            v["api_key"] = "[key]".into();
+        }
+        if let Some(a) = v.get_mut("keys").and_then(|k| k.as_array_mut()) {
+            a.iter_mut().for_each(|k| k["key"] = "[key]".into());
+        }
+        write!(f, "Settings {v}")
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Settings {
             api_key: String::new(),
+            keys: Vec::new(),
+            key_id: 0,
             model: "gemini-3.1-flash-lite".into(),
             thinking: "minimal".into(),
             max_steps: 60,
@@ -250,6 +275,7 @@ impl Settings {
             v.permission_mode = if v.confirm_risky == Some(false) { "bypass" } else { "ask" }.into();
         }
         v.confirm_risky = None;
+        crate::keys::normalize(&mut v);
         // a file from before speech came back holds the old default voice: that was not a choice
         if v.voice_name == "af_heart" && !s.contains("speak_replies") {
             v.voice_name = crate::speak::DEFAULT_VOICE.into();
@@ -282,7 +308,9 @@ impl Settings {
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
-        let s = toml::to_string_pretty(self)?;
+        let mut v = self.clone();
+        crate::keys::normalize(&mut v);
+        let s = toml::to_string_pretty(&v)?;
         std::fs::write(Self::path(), s)?;
         Ok(())
     }

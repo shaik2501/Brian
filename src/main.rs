@@ -27,6 +27,7 @@ mod pages;
 mod usage;
 mod history;
 mod export;
+mod keys;
 mod rules;
 mod memory;
 mod apps;
