@@ -8,6 +8,7 @@ Versions 0.2.1 and 0.2.2 were not published as downloads. Their changes come wit
 
 ### Added
 
+- Brian is now open source under the MIT licence. The download includes the licence and the notices for the libraries and fonts inside.
 - Brian can draw what it sees: it remembers a picture that is on the screen and paints it in Paint, stroke by stroke, in colour. Tested live with one painting, on one PC, at 100% scaling.
 
 ### Changed

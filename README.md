@@ -10,6 +10,7 @@
   <img src="https://img.shields.io/badge/version-0.2.4-4A459F" alt="Version 0.2.4">
   <img src="https://img.shields.io/badge/Windows-11-4A459F" alt="Windows 11">
   <img src="https://img.shields.io/badge/built%20with-Rust-4A459F" alt="Built with Rust">
+  <img src="https://img.shields.io/badge/licence-MIT-4A459F" alt="Licence: MIT">
 </p>
 
 <p align="center">
@@ -57,7 +58,8 @@ Brian is a voice assistant for your Windows PC. You say or type a command. Brian
 - [Known limits](#known-limits)
 - [Troubleshooting](#troubleshooting)
 - [Build from source](#build-from-source)
-- [Status](#status)
+- [Contributing](#contributing)
+- [Licence](#licence)
 
 ## What it can do
 
@@ -528,6 +530,23 @@ cargo build --release
 
 Tests, packaging and folders are in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md). Changes are listed in [CHANGELOG.md](CHANGELOG.md).
 
-## Status
+## Contributing
 
-No licence has been chosen yet: all rights reserved.
+Issues and pull requests are welcome. Never put API keys, `settings.toml`, logs or screenshots with private things in them. For security problems, see [SECURITY.md](SECURITY.md).
+
+## Licence
+
+Brian is open source under the [MIT licence](LICENSE).
+
+The exe contains other people's Rust libraries and fonts, under their own licences: see [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).
+
+The setup downloads these from their own sites. They are not part of Brian's download:
+
+| Download | Licence |
+|---|---|
+| [whisper.cpp](https://github.com/ggml-org/whisper.cpp) | MIT |
+| [Whisper speech models](https://huggingface.co/ggerganov/whisper.cpp) | MIT |
+| [Silero voice detector](https://github.com/snakers4/silero-vad) | MIT |
+| [ONNX Runtime](https://github.com/microsoft/onnxruntime) | MIT |
+
+The voice files for spoken replies are not installed by the setup. Their terms are on the [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M) and [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) pages.

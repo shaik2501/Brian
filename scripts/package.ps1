@@ -1,5 +1,5 @@
-# Builds the release exe and packs it with a short README:
-#   bench\exe\Brian-<version>-windows-x64.zip  holding  Brian\brian.exe and Brian\README.txt
+# Builds the release exe and packs it with a short README and the licences:
+#   bench\exe\Brian-<version>-windows-x64.zip  holding in Brian\: brian.exe, README.txt, LICENSE, THIRD-PARTY-NOTICES.txt
 # Builds in target-dev, so an installed target\release\brian.exe is not touched.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -56,6 +56,9 @@ try {
     $writer = New-Object IO.StreamWriter($archive.CreateEntry('Brian/README.txt').Open())
     $writer.Write(($readme -replace "`r?`n", "`r`n"))
     $writer.Dispose()
+    foreach ($name in 'LICENSE', 'THIRD-PARTY-NOTICES.txt') {
+        [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, (Join-Path $root $name), "Brian/$name") | Out-Null
+    }
 } finally { $archive.Dispose(); $stream.Dispose() }
 
 foreach ($f in $exe, $zip) {
