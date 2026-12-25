@@ -20,12 +20,17 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/shaik2501/Brian/releases/download/v0.2.4/brian-demo.mp4">
-    <img src="docs/images/preview.webp" alt="Preview of Brian working: finding the Mona Lisa on Pinterest and drawing it in Paint, planning a day in Notepad, and writing an email and sending it after asking" width="800">
+  <a href="https://github.com/shaik2501/Brian/releases/download/v0.2.4/brian-trailer.mp4">
+    <img src="docs/images/trailer.webp" alt="Part of the trailer: Brian draws the Mona Lisa in Paint, with a counter up to 6,965 strokes in 4 minutes 39 seconds, then the original next to the drawing" width="800">
   </a>
 </p>
 
-<p align="center"><a href="https://github.com/shaik2501/Brian/releases/download/v0.2.4/brian-demo.mp4">Watch the full video (90 seconds)</a>: Brian finds the Mona Lisa on Pinterest and draws it in Paint, plans a day in Notepad, and writes an email and sends it after asking. Private details are blurred and long parts are sped up.</p>
+<p align="center">
+  <a href="https://github.com/shaik2501/Brian/releases/download/v0.2.4/brian-trailer.mp4"><b>Watch the trailer</b></a> (45 seconds, with sound) &nbsp;|&nbsp;
+  <a href="https://github.com/shaik2501/Brian/releases/download/v0.2.4/brian-demo.mp4"><b>Watch the longer demo</b></a> (90 seconds, no sound)
+</p>
+
+<p align="center">The trailer is an animation around real recordings. The demo shows three real jobs: Brian finds the Mona Lisa on Pinterest and draws it in Paint, plans a day in Notepad, and writes an email and sends it after asking. Private details are blurred and long parts are sped up.</p>
 
 <p align="center">
   <img src="docs/images/home.png" width="880" alt="Brian's Home page: the talk card, the command box, the state of the setup, today's jobs and the last job">
