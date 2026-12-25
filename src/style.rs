@@ -690,6 +690,7 @@ mod tests {
             ("home.rs", include_str!("home.rs")),
             ("activity.rs", include_str!("activity.rs")),
             ("setup_page.rs", include_str!("setup_page.rs")),
+            ("guide.rs", include_str!("guide.rs")),
             ("first_run.rs", include_str!("first_run.rs")),
             ("settings_rows.rs", include_str!("settings_rows.rs")),
         ] {

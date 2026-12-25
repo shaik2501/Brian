@@ -133,6 +133,10 @@ pub(super) struct SetupUi {
     flipped: std::collections::HashSet<usize>,
     /// the Voice card's button was pressed: the app opens Settings > Voice
     pub(super) want_voice: bool,
+    /// the app opens the short guide: the setup was just finished, or "Guide" was pressed
+    pub(super) want_guide: bool,
+    /// that wish came from finishing the setup
+    first_guide: bool,
     /// whether the step on screen had passed at the last frame
     was_done: Option<(Step, bool)>,
     backend: Arc<Backend>,
@@ -191,6 +195,8 @@ pub(super) struct Info {
     mics: Vec<String>,
     mic: String,
     talk_key: String,
+    /// the last button of the setup opens the short guide
+    guide_next: bool,
 }
 
 pub(super) struct Row {
@@ -201,6 +207,7 @@ pub(super) struct Row {
 
 enum Act {
     OpenVoice,
+    Guide,
     Flip(usize),
     Open2(usize),
     CheckRow(usize),
@@ -1326,6 +1333,30 @@ impl SetupUi {
             mics: self.mics.clone(),
             mic: s.mic_device.clone(),
             talk_key: crate::hotkey::display_hotkey(&s.push_to_talk),
+            guide_next: !guide::seen(&self.backend.record_dir()),
+        }
+    }
+
+    /// The guide wanted now is the one after finishing the setup, not one asked for again.
+    pub(super) fn finished_now(&mut self) -> bool {
+        std::mem::take(&mut self.first_guide)
+    }
+
+    pub(super) fn marker_dir(&self) -> PathBuf {
+        self.backend.record_dir()
+    }
+
+    /// The guide's looks at this computer: files and the device list only.
+    pub(super) fn machine(&self, s: &Settings) -> guide::Machine {
+        let tools = setup::tools_dir(s);
+        let nvidia = (self.backend.nvidia)();
+        let plan = setup::speech_plan(s, &tools, nvidia);
+        guide::Machine {
+            nvidia,
+            speech: plan.missing.is_empty(),
+            speech_on_card: crate::stt::find_server(&plan.dir).is_some_and(|exe| exe.with_file_name("ggml-cuda.dll").is_file()),
+            voice_detector: setup::vad_missing().is_empty(),
+            search: crate::everything::available(),
         }
     }
 
@@ -1356,6 +1387,10 @@ impl SetupUi {
                     }
                 }
                 Act::OpenVoice => self.want_voice = true,
+                Act::Guide => {
+                    self.first_guide = false;
+                    self.want_guide = true;
+                }
                 Act::Open2(i) => self.open_step(row_step(i)),
                 Act::CheckRow(i) => self.check_row(env, i),
                 Act::Open(t) => open(t),
@@ -1463,8 +1498,12 @@ impl SetupUi {
                 Act::Close => self.close(),
                 Act::Finish => {
                     if self.marks(env).can_finish() {
+                        // once: never again when the setup is gone through a second time
+                        let first = !guide::seen(&self.backend.record_dir());
                         self.save_settings(env, |s| s.onboarded = true);
                         self.close();
+                        self.want_guide = first;
+                        self.first_guide = first;
                     }
                 }
                 Act::Open(t) => open(t),
@@ -1516,7 +1555,7 @@ impl SetupUi {
                 Act::StopMic => self.stop_mic(env),
                 Act::CheckMemory => self.check_memory(env),
                 Act::CheckSearch => self.check_search(),
-                Act::OpenVoice | Act::Flip(_) | Act::Open2(_) | Act::CheckRow(_) | Act::CheckAll => {}
+                Act::OpenVoice | Act::Guide | Act::Flip(_) | Act::Open2(_) | Act::CheckRow(_) | Act::CheckAll => {}
                 // handled by key_act above
                 Act::CancelKey | Act::KeyAddOpen | Act::KeyCheckOne(_) | Act::KeyUse(_) | Act::KeyAsk(..) | Act::KeyRename(..) | Act::KeyRemove(..) => {}
             }
@@ -1625,12 +1664,30 @@ impl BrianApp {
 
 /// One made-up state, for the tour and the pictures.
 fn draw_sample(ui: &mut egui::Ui, name: &str) {
+    if let Some(g) = guide_sample(name) {
+        crate::style::content(ui, |ui| guide::draw(ui, &g, &Settings::default()));
+        return;
+    }
     let (mut u, info) = sample(name);
     if name.starts_with("overview") {
         setup_page::draw(ui, &mut u, &info);
     } else {
         draw(ui, &mut u, &info);
     }
+}
+
+/// The guide on a made-up computer with an NVIDIA card, and on one without.
+fn guide_sample(name: &str) -> Option<guide::Guide> {
+    let card = guide::Machine { nvidia: true, speech: true, speech_on_card: true, voice_detector: true, search: false };
+    let none = guide::Machine { speech: true, ..Default::default() };
+    let (page, machine) = match name {
+        "guide-use-nvidia" => (0, card),
+        "guide-use-plain" => (0, none),
+        "guide-faster-nvidia" => (1, card),
+        "guide-faster-plain" => (1, none),
+        _ => return None,
+    };
+    Some(guide::Guide { page, reopened: false, machine })
 }
 
 /// Made-up first-run states for the new-look pictures.
@@ -1681,7 +1738,8 @@ fn test_instance() -> bool {
 
 // ---------------------------------------------------------------- made-up states for the tour and the pictures
 
-pub(super) const SAMPLES: [&str; 26] = [
+pub(super) const SAMPLES: [&str; 30] = [
+    "guide-use-nvidia", "guide-use-plain", "guide-faster-nvidia", "guide-faster-plain",
     "overview-mixed", "overview-existing", "key-change", "speech-change", "speech-busy",
     "key-empty", "key-checking", "key-error", "key-done", "speech-empty", "speech-downloading", "speech-checking", "speech-error", "speech-done",
     "mic-empty", "mic-checking", "mic-error", "mic-done", "vad-empty", "vad-downloading", "vad-error", "vad-done", "extras-empty", "extras-done", "ready-later", "ready-done",
@@ -1771,7 +1829,7 @@ pub(super) fn sample(name: &str) -> (SetupUi, Info) {
         u.keys_ui.adding = true;
         u.notice = (state == "busy").then_some(BUSY);
     }
-    let info = Info { marks, reopened, key_source: Some(KeySource::Environment), current_model: "ggml-large-v3-turbo-q5_0.bin".into(), english: true, line: reopened.then(|| Check::Later("Worked when checked 24 Dec 2026, 14:05".into())), rows: Vec::new(), key_saved: false, keys: sample_keys(if reopened && step == Step::Key { 1 } else { 0 }), in_use: (reopened && step == Step::Key).then(|| "Key in use: Main key, ends in ...x7Qa".to_string()), local_model: "holo3.1-4b".into(), tools: r"C:\Apps\Brian\tools".into(), everything: r"C:\Apps\Brian\tools\everything".into(), mics: vec!["Microphone Array (Realtek High Definition Audio)".into()], mic: String::new(), talk_key: "F9".into() };
+    let info = Info { marks, reopened, key_source: Some(KeySource::Environment), current_model: "ggml-large-v3-turbo-q5_0.bin".into(), english: true, line: reopened.then(|| Check::Later("Worked when checked 24 Dec 2026, 14:05".into())), rows: Vec::new(), key_saved: false, keys: sample_keys(if reopened && step == Step::Key { 1 } else { 0 }), in_use: (reopened && step == Step::Key).then(|| "Key in use: Main key, ends in ...x7Qa".to_string()), local_model: "holo3.1-4b".into(), tools: r"C:\Apps\Brian\tools".into(), everything: r"C:\Apps\Brian\tools\everything".into(), mics: vec!["Microphone Array (Realtek High Definition Audio)".into()], mic: String::new(), talk_key: "F9".into(), guide_next: step == Step::Ready };
     (u, info)
 }
 
