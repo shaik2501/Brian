@@ -12,6 +12,9 @@ $env:CARGO_TARGET_DIR = Join-Path $root 'target-dev'
 # no folder of the building PC ends up in the exe; this replaces .cargo\config.toml's flags, so crt-static is repeated
 $flags = @('-C', 'target-feature=+crt-static', "--remap-path-prefix=$root=brian", "--remap-path-prefix=$cargoHome=cargo", "--remap-path-prefix=$rustupHome=rustup")
 $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [string][char]0x1f
+# the C code some crates build (aws-lc) keeps source paths in its assert texts, which the remap above does not reach
+if ($cargoHome -match '\s') { throw 'CARGO_HOME holds a space: its path cannot be trimmed out of the C code' }
+$env:CFLAGS = "/d1trimfile:$($cargoHome.TrimEnd('\'))\"
 Push-Location $root
 try {
     $ErrorActionPreference = 'Continue'
@@ -27,6 +30,9 @@ $bytes = [IO.File]::ReadAllBytes($exe)
 $texts = @([Text.Encoding]::GetEncoding(28591).GetString($bytes), [Text.Encoding]::Unicode.GetString($bytes))
 foreach ($t in $texts) {
     if ($env:USERNAME -and $t.IndexOf("C:\Users\$env:USERNAME", [StringComparison]::OrdinalIgnoreCase) -ge 0) { throw 'the exe holds a path into the user folder' }
+    foreach ($folder in $cargoHome, $rustupHome, $root) {
+        if ($t.IndexOf($folder, [StringComparison]::OrdinalIgnoreCase) -ge 0) { throw 'the exe holds a folder of the building PC' }
+    }
     if ($t -cmatch 'AIza[0-9A-Za-z_\-]{35}|sk-[A-Za-z0-9]{32,}|fc-[0-9a-f]{32}') { throw 'the exe holds text that looks like a key' }
 }
 
