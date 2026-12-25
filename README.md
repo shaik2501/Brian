@@ -19,7 +19,13 @@
   <a href="#safety-and-privacy"><b>Safety and privacy</b></a>
 </p>
 
-<!-- video -->
+<p align="center">
+  <a href="https://github.com/shaik2501/Brian/releases/download/v0.2.4/brian-demo.mp4">
+    <img src="docs/images/preview.webp" alt="Preview of Brian working: finding the Mona Lisa on Pinterest and drawing it in Paint, planning a day in Notepad, and writing an email and sending it after asking" width="800">
+  </a>
+</p>
+
+<p align="center"><a href="https://github.com/shaik2501/Brian/releases/download/v0.2.4/brian-demo.mp4">Watch the full video (90 seconds)</a>: Brian finds the Mona Lisa on Pinterest and draws it in Paint, plans a day in Notepad, and writes an email and sends it after asking. Private details are blurred and long parts are sped up.</p>
 
 <p align="center">
   <img src="docs/images/home.png" width="880" alt="Brian's Home page: the talk card, the command box, the state of the setup, today's jobs and the last job">
