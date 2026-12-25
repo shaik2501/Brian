@@ -29,6 +29,8 @@ mod listening;
 mod windowing;
 #[path = "ui_setup.rs"]
 mod setup_screen;
+#[path = "guide.rs"]
+pub(crate) mod guide;
 #[cfg(test)]
 #[path = "ui_settings_tests.rs"]
 mod settings_tests;
@@ -439,6 +441,8 @@ struct BrianApp {
     export_rx: Option<std::sync::mpsc::Receiver<Result<std::path::PathBuf, String>>>,
     alert_at: Option<Instant>,
     setup: setup_screen::SetupUi,
+    /// the short guide, while it is open (see guide.rs)
+    guide: Option<guide::Guide>,
     vad: Option<crate::vad::EndDetector>,
     vad_cursor: usize,
     hands_free: bool,
@@ -554,6 +558,7 @@ impl BrianApp {
             export_rx: None,
             alert_at: None,
             setup: Default::default(),
+            guide: None,
             vad: None,
             vad_cursor: 0,
             hands_free: false,
@@ -1212,7 +1217,10 @@ impl BrianApp {
         // the setup refusing a command opens the window the same way
         if self.stand.due(Instant::now(), pending, self.bubble_on, shown, w.on_screen()) || asked_to_open {
             if pending && !self.setup_showing() {
+                // the guide steps aside for the question and comes back after it
+                let guide = self.guide.take();
                 self.go_page(crate::pages::Page::Home);
+                self.guide = guide;
             }
             self.stand_in(ctx, h, w);
         } else if (bubble_can || !pending) && !self.opened_in_job && work != self.behind_done {
@@ -1440,6 +1448,8 @@ impl BrianApp {
         // before the setup is finished there is no other page
         let p = page_while(self.tour.is_none() && self.setup_showing(), p);
         self.home_at = None;
+        // going to a page is leaving the guide
+        self.guide = None;
         self.hist_ui.export_open = false;
         if self.page == Page::Settings && p != Page::Settings {
             self.cancel_pick("");
@@ -2459,8 +2469,10 @@ impl eframe::App for BrianApp {
                 }
             }
         }
+        let guide_up = self.guide_up();
         page_area().show(root, |ui| match self.page {
             _ if self.setup_showing() => self.onboarding_screen(ui),
+            _ if guide_up => self.guide_screen(ui),
             Page::Settings => self.settings_screen(ui, ctx),
             Page::Activity => self.activity_screen(ui),
             #[cfg(feature = "remote")]
@@ -2476,6 +2488,11 @@ impl eframe::App for BrianApp {
                 style::content(ui, |ui| self.main_screen(ui, now));
             }
         });
+        // the setup was just finished, or "Guide" was pressed
+        if std::mem::take(&mut self.setup.want_guide) {
+            self.open_guide();
+            ctx.request_repaint();
+        }
         // never over a permission card
         if let Some((ok, text, path, at)) = self.notice.clone().filter(|_| self.confirm.is_none()) {
             let (close, show) = style::notice(ctx, ok, &text, path.as_ref().map(|_| "Show in folder"));
@@ -2494,6 +2511,52 @@ impl eframe::App for BrianApp {
     }
 }
 
+impl BrianApp {
+    fn open_guide(&mut self) {
+        // after the setup it ends on Home; asked for again, it goes back to where the user was
+        let reopened = !self.setup.finished_now();
+        if !reopened {
+            self.go_page(crate::pages::Page::Home);
+        }
+        let s = self.settings.read().unwrap().clone();
+        self.guide = Some(guide::Guide { page: 0, reopened, machine: self.setup.machine(&s) });
+        // at once, so that a crash or a restart does not bring it back
+        guide::mark_seen(&self.setup.marker_dir());
+    }
+
+    fn guide_up(&self) -> bool {
+        let error = !self.bubble_on && matches!(self.item.as_ref().map(|i| &i.content), Some(Content::Text { kind: BoxKind::Error, .. }));
+        self.guide.is_some() && !guide::steps_aside(self.busy || self.agent.is_busy(), self.confirm.is_some(), self.asked.is_some(), self.recorder.is_some(), self.live, error)
+    }
+
+    fn guide_screen(&mut self, ui: &mut egui::Ui) {
+        let Some(mut g) = self.guide else { return };
+        let s = self.settings.read().unwrap().clone();
+        let act = style::content(ui, |ui| guide::draw(ui, &g, &s));
+        let Some(act) = act else { return };
+        ui.ctx().request_repaint();
+        match act {
+            guide::Act::Next => g.page = 1,
+            guide::Act::Back => g.page = 0,
+            guide::Act::Close => {
+                self.guide = None;
+                return;
+            }
+            _ => {
+                let Some((page, step, section)) = guide::destination(act) else { return };
+                self.go_page(page);
+                if let Some(step) = step {
+                    self.setup.open_step(step);
+                }
+                if let Some(section) = section {
+                    self.section = section;
+                }
+                return;
+            }
+        }
+        self.guide = Some(g);
+    }
+}
 
 /// The page a request for `p` leads to: while the first run shows there is no other one.
 pub(super) fn page_while(first_run: bool, p: crate::pages::Page) -> crate::pages::Page {

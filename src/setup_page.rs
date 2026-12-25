@@ -230,7 +230,13 @@ pub(super) fn draw(ui: &mut egui::Ui, s: &mut SetupUi, info: &Info) -> Vec<Act> 
         egui::ScrollArea::vertical().id_salt("setup-overview").auto_shrink([false, false]).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = style::S2;
-            style::body(ui, &summary(&info.rows));
+            ui.horizontal_wrapped(|ui| {
+                style::body(ui, &summary(&info.rows));
+                // the short guide, opened again
+                if style::link(ui, "Guide").clicked() {
+                    acts.push(Act::Guide);
+                }
+            });
             for (i, row) in info.rows.iter().enumerate() {
                 if i == OPTIONAL {
                     ui.add_space(style::S1);

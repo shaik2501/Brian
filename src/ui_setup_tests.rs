@@ -302,7 +302,9 @@ fn clicking_through_the_whole_setup() {
     sc.wait("These are optional.");
     sc.click("Continue");
     assert!(!setup::ready(&sc.saved(&dir).unwrap()), "no command before the last button");
-    sc.click("Start using Brian");
+    assert!(sc.button("Start using Brian").is_none() && !sc.ui.want_guide);
+    sc.click("Next: a short guide");
+    assert!(sc.ui.want_guide && sc.ui.finished_now(), "the guide follows the setup");
     let end = sc.saved(&dir).unwrap();
     assert!(setup::ready(&end) && end.setup_mic_ok && end.setup_later.is_empty() && !end.log_commands);
     let record = Record::load(&dir);
@@ -347,10 +349,39 @@ fn every_step_that_can_wait_has_do_this_later() {
     }
     sc.click("Continue");
     sc.wait("Speech: Not set up");
+    // someone who has seen the guide goes through the setup a second time
+    crate::ui::guide::mark_seen(&dir);
+    sc.frame(vec![]);
     sc.click("Start using Brian");
+    assert!(!sc.ui.want_guide, "shown once only");
     let end = sc.saved(&dir).unwrap();
     assert!(setup::ready(&end));
     assert_eq!(end.setup_later, ["speech", "microphone", "hands-free"]);
+}
+
+#[test]
+fn the_guide_never_comes_by_itself_after_the_setup_is_finished() {
+    let dir = std::env::temp_dir().join(format!("brian-guide-later-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // finished before this version (no marker), then after it was shown (a restart)
+    let finished = Settings { onboarded: true, tools_dir: dir.join("tools").to_string_lossy().into_owned(), ..Default::default() };
+    for shown in [false, true] {
+        if shown {
+            crate::ui::guide::mark_seen(&dir);
+        }
+        let mut sc = Screen::new(&dir, finished.clone());
+        sc.ui = SetupUi { backend: sc.ui.backend.clone(), ..Default::default() };
+        sc.page = true;
+        for _ in 0..3 {
+            sc.frame(vec![]);
+        }
+        assert!(!sc.ui.want_guide, "marker: {shown}");
+        // the quiet button on the Setup page opens it, as often as wanted
+        sc.click("Guide");
+        assert!(sc.ui.want_guide && !sc.ui.finished_now(), "asked for, so closing goes back");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

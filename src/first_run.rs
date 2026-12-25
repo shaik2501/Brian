@@ -187,7 +187,9 @@ fn step_body(ui: &mut egui::Ui, s: &mut SetupUi, info: &Info, acts: &mut Vec<Act
     // the last button is above the list
     let mut main = None;
     if step == Step::Ready {
-        let r = style::button(ui, "Start using Brian", Btn::Primary, None, info.marks.can_finish(), None);
+        // the guide ends with "Start using Brian": two equal buttons in a row would confuse
+        let label = if info.guide_next { "Next: a short guide" } else { "Start using Brian" };
+        let r = style::button(ui, label, Btn::Primary, None, info.marks.can_finish(), None);
         if r.clicked() {
             acts.push(Act::Finish);
         }
