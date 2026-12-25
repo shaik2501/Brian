@@ -76,7 +76,7 @@ Brian can make mistakes. Watch it while it works.
 
 Show Brian a picture and ask it to draw it. It remembers the picture that is on the screen, opens Paint and paints it stroke by stroke, in colour.
 
-- A painting takes about 4 to 5 minutes and about 6000 strokes. The result is a brush painting, not a copy.
+- About 4 to 5 minutes and 6,000 to 7,000 strokes for a painting when you ask for accuracy, shorter otherwise. The result is a brush painting, not a copy.
 - It needs the Paint of Windows 11, with an empty canvas.
 - It uses your real mouse, so the mouse is busy meanwhile. Touching it pauses the drawing.
 - Tested live with one painting, on one PC, at 100% display scaling.
@@ -476,6 +476,7 @@ To report a security problem, see [SECURITY.md](SECURITY.md).
 - Speech recognition is set to English. The small model understands English only.
 - The app is not signed, so Windows may warn about it.
 - Spoken replies need voice files that the setup does not install.
+- Drawings have small white gaps and uneven edges. Buttons lying on top of the picture get drawn too.
 - Hybrid mode is new and off by default.
 - Running the screen model on your own PC has had little testing.
 - Pause and play, and screenshots of playing video, have had little testing.
