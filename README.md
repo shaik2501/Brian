@@ -21,7 +21,7 @@
 
 <p align="center">
   <a href="https://github.com/shaik2501/Brian/releases/download/v0.2.4/brian-trailer.mp4">
-    <img src="docs/images/trailer.webp" alt="The Brian trailer, 45 seconds, no sound: Brian finds the Mona Lisa and draws it in Paint with 6,965 strokes in 4 minutes 39 seconds, plans a day, and writes an email that is sent only after you allow it" width="800">
+    <img src="docs/images/brian-trailer.webp" alt="The Brian trailer, 45 seconds, no sound: Brian finds the Mona Lisa and draws it in Paint with 6,965 strokes in 4 minutes 39 seconds, plans a day, and writes an email that is sent only after you allow it" width="800">
   </a>
 </p>
 
