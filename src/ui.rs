@@ -1721,7 +1721,7 @@ impl BrianApp {
             let delay = if many { 0.0 } else { (i as f64 * 0.04).min(0.2) };
             match ev {
                 AgentEvent::Status(s) => {
-                    self.acting |= ["Capturing", "Thinking", "Acting", "Instant"].iter().any(|p| s.starts_with(p));
+                    self.acting |= ["Capturing", "Thinking", "Acting", "Instant", "Drawing"].iter().any(|p| s.starts_with(p));
                     if s == "Capturing screen" && !self.acked {
                         self.acked = true;
                         let n = (self.rand() * reply::ACKS.len() as f32) as usize;
@@ -1729,6 +1729,8 @@ impl BrianApp {
                     }
                     if let Some(p) = progress_line(&s) {
                         self.show_text(BoxKind::Progress, p);
+                    } else if s.starts_with("Drawing:") {
+                        self.show_text(BoxKind::Progress, &s);
                     }
                     self.status = s
                 }

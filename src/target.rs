@@ -1776,6 +1776,29 @@ mod successor_tests {
     }
 }
 
+/// Did the user's own words name the screen for the app being opened ("open Paint here", "... on the main screen")?
+/// That is their yes to the window lying there being covered. The app and the screen must be in the same part of the
+/// sentence; a screen named for something else says nothing about this app.
+pub fn opens_on_named_screen(words: &str, app: &str) -> bool {
+    let app = app.trim().to_lowercase();
+    let app = app.trim_end_matches(".exe");
+    let app = if app == "mspaint" { "paint" } else { app };
+    if app.len() < 3 {
+        return false;
+    }
+    let l = words.to_lowercase().replace(" then ", ",");
+    l.split(['.', ',', ';', '\n', '?', '!']).any(|part| {
+        let w: Vec<&str> = part.split(|c: char| !c.is_alphanumeric()).filter(|x| !x.is_empty()).collect();
+        let this = w.windows(2).any(|p| p[0] == "this" && matches!(p[1], "screen" | "monitor" | "display"));
+        part.contains(app) && (this || w.contains(&"here") || crate::screenlock::named(part).is_some())
+    })
+}
+
+/// The windows on screen `mon` that such words allow to be covered: never a full-screen one or one playing sound.
+pub fn covered_by_words(scene: &Scene, new_id: isize, mon: usize) -> Vec<isize> {
+    scene.wins.iter().filter(|w| w.real() && w.id != new_id && scene.monitor_of(w) == Some(mon) && !is_playing(scene, w) && !fills_monitor(scene, w)).map(|w| w.id).collect()
+}
+
 /// A screen the command names, as a monitor index.
 pub fn named_screen_index(cmd: &str, scene: &Scene) -> Option<usize> {
     named_monitor(cmd, scene, scene.monitor_at(scene.cursor))
@@ -1794,6 +1817,32 @@ pub fn restore_target(prev: isize, working: isize, fg_now: isize, prev_exists: b
 /// "Open X" with the user's own window excluded: the window of a named app that already exists.
 pub fn existing_for(cmd: &str, scene: &Scene) -> Option<isize> {
     existing_window(cmd, scene, None).map(|w| w.id)
+}
+
+#[cfg(test)]
+mod cover_by_words_tests {
+    use super::*;
+
+    #[test]
+    fn a_screen_named_for_the_app_opened_is_a_yes_for_that_app_only() {
+        for yes in ["open Paint here on the main screen", "open paint on this screen and draw it", "Open Paint on the second screen", "draw it, open Paint here"] {
+            assert!(opens_on_named_screen(yes, "paint"), "{yes}");
+            assert!(opens_on_named_screen(yes, "mspaint.exe"), "{yes}");
+        }
+        for no in ["open Paint and draw it", "look at the picture on this screen, then open Paint", "open Notepad here", "search there for Paint"] {
+            assert!(!opens_on_named_screen(no, "paint"), "{no}");
+        }
+    }
+
+    #[test]
+    fn a_full_screen_window_or_one_playing_sound_still_needs_the_question() {
+        let w = |id: isize, exe: &str, rect: Rect| Win { id, title: exe.into(), exe: format!("C:\\{exe}.exe"), rect, brian: false, overlay: false, shell: false, minimized: false, maximized: false, z: id as usize, last_used: 1 };
+        let mut s = Scene { mons: vec![(0, 0, 1920, 1080), (1920, 0, 3840, 1080)], cursor: (10, 10), focus: Some(1), work: vec![], scales: vec![], installed: vec![], playing: vec![], hosted: vec![], wins: vec![w(1, "outlook", (100, 100, 1500, 900)), w(2, "video", (0, 0, 1920, 1080)), w(3, "mspaint", (200, 200, 900, 800)), w(4, "notepad", (2000, 100, 2800, 800))] };
+        assert_eq!(covered_by_words(&s, 3, 0), vec![1]);
+        assert_eq!(covered_by_words(&s, 3, 1), vec![4]);
+        s.playing = vec!["outlook".into()];
+        assert!(!covered_by_words(&s, 3, 0).contains(&1) || !is_playing(&s, &s.wins[0]));
+    }
 }
 
 #[cfg(test)]

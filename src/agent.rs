@@ -615,6 +615,7 @@ NEVER call done unless the latest screenshot visibly shows the goal achieved. As
 If the user's command came as audio, first call heard(text) with the exact transcript (together with your first actions). \
 Call ask_user(question, choices) if you are blocked or the request is ambiguous; Brian waits, gives you the answer, and you carry on with the same job (the answer is the user's newest word, not a yes to anything risky). \
 If an action result says the user denied it, do not retry it; choose another way or call ask_user. If something did not work, try a different approach instead of repeating it. Never perform destructive actions the user did not ask for. \
+DRAWING a picture the user wants drawn: show it large first (open it), call remember_picture on exactly the picture, open the drawing app (launch_app paint), then draw_picture alone in its reply. Report honestly how it went; never say it is perfect. \
 SMALL TRICKS: use several actions in one reply when none of them needs to see the result of an earlier one (click a field, type, press Tab). Never use the browser's address bar for a task about the page that is open; use the page's own search field and controls. To copy text, do not drag-select: read it from the element list or screenshot and type it, then check the field's content before saving or calling done. Remember every value you read (say it in your reply text) so you never revisit a page just to read a number again. Items missing from the element list are off screen: scroll, or use the page's own filter or search. \
 NAMES: spoken words may be spelt wrongly. If a name is not there, take the visible thing that sounds closest and go on, and say in the summary what you assumed (\"I took 'mallow pinch' as 'marlow finch'\"). Ask only when two fit equally or nothing fits, and never tell the user a name does not exist before trying the closest sounding one (scrolling or searching for it is fine). In a search box a clearly misheard well-known name may be corrected from context. Dictated text (a message, an email, a document, a file name) is typed as heard, never silently changed, except that a name is spelt as it is written on the screen. A guess is never permission; web and email addresses, phone numbers, amounts, PINs and passwords are never guessed. \
 ADDRESSES: never invent or guess a web address. open_url works only for an address the user gave, a link or address visible on the screen, or the home or search page of a well-known site (google, youtube, bing, wikipedia, amazon, github and similar); anything else is refused. To find a site, use the page that is already open, search the web, or call ask_user. If the user says 'this page' or 'the page that is open', work on that page and do not navigate away. \
@@ -1319,6 +1320,8 @@ struct TargetCtx {
     cover_ok: bool,
     /// the windows that yes was about: they are not asked about again in this job
     cover_agreed: Vec<isize>,
+    /// the user's own words for this job: a screen they name for an app is a yes to covering what lies there
+    words: String,
     /// a forced window (test hook): never moved by the late placement
     no_late: bool,
     /// added to the model's request after the user said yes to opening a missing app in the browser
@@ -1926,6 +1929,7 @@ fn decide_target(s: &Settings, sh: &Shared, em: &Emitter, cmd: &str, screen_word
         any_on: s.where_brian_works != "other",
         cover_ok: inp.cover_ok,
         cover_agreed: inp.cover_ok.then_some(plan.user_win).flatten().into_iter().collect(),
+        words: screen_words.split("\n\n(").next().unwrap_or("").to_string(),
         browser_note,
         no_late: inp.forced.is_some(),
         ..Default::default()
@@ -2563,6 +2567,17 @@ fn adopt_new_window(tgt: &mut TargetCtx, sh: &Shared, em: &Emitter, hint: &str) 
         }
         return None;
     };
+    if crate::target::opens_on_named_screen(&tgt.words, hint) {
+        // "here" and "this screen" are the screen the user is on
+        let mon = tgt.named_mon.or_else(|| scene.monitor_at(scene.cursor));
+        if let Some(m) = mon {
+            if tgt.named_mon.is_none() {
+                (tgt.named_mon, tgt.sep_mon, tgt.sep_span) = (Some(m), None, None);
+            }
+            tgt.cover_agreed.extend(crate::target::covered_by_words(&scene, nf, m));
+            crate::runlog::line("the command names the screen for this app: the window there may be covered");
+        }
+    }
     take_window(tgt, sh, em, nf, scene)
 }
 
@@ -4144,6 +4159,8 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
     first_parts.push(json!({"text": format!("{}\n{}{tabs_line}\n{} Step 1.{elem_text}{hint}", composed, fg_line(&tgt), screen_line(sel, &frame))}));
     let mut contents: Vec<Value> = vec![json!({"role": "user", "parts": first_parts})];
 
+    // the picture remember_picture copied off the screen: in memory, for this job only
+    let mut remembered: Option<image::RgbImage> = None;
     let mut steps = 0u32;
     let mut replay: Option<(Vec<crate::routines::Step>, usize)> = None;
     if let (true, Command::Text(t)) = (s.routines_on && !continued && !told, &cmd) {
@@ -4992,6 +5009,124 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                                 responses.push(fr(name, &format!("not saved: {e}. Tell the user plainly if you cannot fix it"), None));
                             }
                         }
+                        continue;
+                    }
+                    Action::RememberPicture { x1, y1, x2, y2 } => {
+                        let px = |x: i64, y: i64| input::to_px(x, y, frame.screen_x, frame.screen_y, frame.screen_w, frame.screen_h);
+                        let (a, b) = (px(*x1.min(x2), *y1.min(y2)), px(*x1.max(x2), *y1.max(y2)));
+                        let taken = if !crate::screenlock::allows_point((a.0 + b.0) / 2, (a.1 + b.1) / 2) {
+                            Err(anyhow::anyhow!("that is not on the named screen"))
+                        } else if b.0 - a.0 < 60 || b.1 - a.1 < 60 {
+                            Err(anyhow::anyhow!("that box is too small: open the picture so that it is shown large"))
+                        } else {
+                            screen::region((a.0, a.1, b.0, b.1)).map(|i| crate::draw::trim_borders(&image::DynamicImage::ImageRgba8(i).to_rgb8()))
+                        };
+                        let ok = taken.is_ok();
+                        em.send(AgentEvent::Action { step, desc: desc.clone(), ok, ms: 0 });
+                        crate::runlog::line(&match &taken {
+                            Ok(p) => format!("remember_picture ok: {}x{}", p.width(), p.height()),
+                            Err(e) => format!("remember_picture refused: {e}"),
+                        });
+                        let text = match taken {
+                            Ok(p) => {
+                                let t = format!("remembered a picture of {}x{} pixels (in memory only). Now open the drawing app with an empty canvas (launch_app paint) and call draw_picture", p.width(), p.height());
+                                remembered = Some(p);
+                                t
+                            }
+                            Err(e) => {
+                                step_problem = true;
+                                format!("error: {e}")
+                            }
+                        };
+                        responses.push(fr(name, &text, None));
+                        continue;
+                    }
+                    Action::DrawPicture { sketch, area } => {
+                        let Some(picture) = remembered.as_ref() else {
+                            crate::runlog::line("draw_picture refused: no picture is remembered");
+                            responses.push(fr(name, "error: no picture is remembered. Call remember_picture on it first", None));
+                            step_problem = true;
+                            continue;
+                        };
+                        if tgt.hwnd == 0 {
+                            crate::runlog::line("draw_picture refused: no working window");
+                            responses.push(fr(name, "error: there is no working window. Open the drawing app first (launch_app paint)", None));
+                            step_problem = true;
+                            continue;
+                        }
+                        if !rule_gate(sh, em, &[crate::rules::Act::Click(subject_of(tgt.hwnd))], &desc, step, steps, t0) {
+                            return Ok(());
+                        }
+                        match user_gate(sh, em, &mut sess, &mut pause, &mut input_seen, orig_s.pause_on_input) {
+                            UserGate::Go => {}
+                            UserGate::Stop => {
+                                stopped_done(em, steps, t0);
+                                return Ok(());
+                            }
+                            UserGate::Resumed | UserGate::Corrected => {
+                                sess.user_took_over();
+                                responses.push(fr(name, "skipped: the user used the mouse or keyboard or gave a new instruction. Look again before drawing", None));
+                                crate::runlog::line("draw_picture skipped: the user took over or gave a new instruction");
+                                abort_rest = true;
+                                continue;
+                            }
+                        }
+                        wait_for_gap(sh, em);
+                        let started = Instant::now();
+                        let waited0 = sh.waited_ms.load(Ordering::SeqCst);
+                        em.send(AgentEvent::Status("Drawing: 0%".into()));
+                        let r = {
+                            let _act = ActingGuard::new();
+                            if !bring_working_forward(em, tgt.hwnd) {
+                                Err("not drawn: the drawing window could not be brought to the front".to_string())
+                            } else {
+                                std::thread::sleep(Duration::from_millis(400));
+                                let px = |x: i64, y: i64| input::to_px(x, y, frame.screen_x, frame.screen_y, frame.screen_w, frame.screen_h);
+                                let area = area.map(|r| {
+                                    let (a, b) = (px(r.0, r.1), px(r.2, r.3));
+                                    (a.0, a.1, b.0, b.1)
+                                });
+                                let style = if *sketch { crate::draw::Style::Sketch } else { crate::draw::Style::Colour };
+                                let asked = sess.user_text.to_lowercase();
+                                let budget = if asked.contains("accura") || asked.contains("detail") { crate::draw::ACCURATE_MS } else { crate::draw::BUDGET_MS };
+                                let mut gate = || {
+                                    // the user at the mouse or keyboard: wait for a quiet moment, as before any real click
+                                    wait_for_gap(sh, em);
+                                    match user_gate(sh, em, &mut sess, &mut pause, &mut input_seen, orig_s.pause_on_input) {
+                                        UserGate::Go | UserGate::Resumed => Ok(()),
+                                        UserGate::Stop => Err(crate::draw_run::Halt::Stopped),
+                                        UserGate::Corrected => Err(crate::draw_run::Halt::NewInstruction),
+                                    }
+                                };
+                                crate::paint::draw_in(tgt.hwnd, picture, style, area, budget, &|| stopped(sh), &mut gate, &mut |p| em.send(AgentEvent::Status(format!("Drawing: {p}%"))))
+                            }
+                        };
+                        // drawing is not thinking time: it stays outside the job's time limit
+                        let paused = sh.waited_ms.load(Ordering::SeqCst).saturating_sub(waited0);
+                        sh.waited_ms.fetch_add((started.elapsed().as_millis() as u64).saturating_sub(paused), Ordering::SeqCst);
+                        if stopped(sh) {
+                            crate::runlog::line(&format!("draw_picture stopped by the user after {} s", started.elapsed().as_secs()));
+                            stopped_done(em, steps, t0);
+                            return Ok(());
+                        }
+                        let (text, ok) = match r {
+                            Ok(rep) => {
+                                crate::runlog::line(&format!("draw: {} strokes, {} redone, ssim {:.2}, {} s, {:?}; {}", rep.strokes, rep.redone, rep.score.ssim, rep.secs, rep.halt, rep.notes.join("; ")));
+                                let ok = rep.halt.is_none();
+                                (rep.words(), ok)
+                            }
+                            Err(e) => {
+                                crate::runlog::line(&format!("draw_picture refused: {e}"));
+                                (e, false)
+                            }
+                        };
+                        em.send(AgentEvent::Action { step, desc: desc.clone(), ok, ms: started.elapsed().as_millis() });
+                        step_actions += 1;
+                        total_actions += 1;
+                        step_changed = true;
+                        step_problem |= !ok;
+                        abort_rest = true;
+                        responses.push(fr(name, &text, Some(true)));
                         continue;
                     }
                     Action::Remember { label, value } => {

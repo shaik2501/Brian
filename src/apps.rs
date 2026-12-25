@@ -203,7 +203,9 @@ fn open_and_wait(target: &str, hint: &str) -> Result<String> {
     let before: HashMap<isize, String> = windows_list().into_iter().map(|(h, t)| (h.0 as isize, t)).collect();
     let fg0 = fg();
     let fg_title0 = title_of(fg0);
+    let asked = Instant::now();
     shell_open(target)?;
+    let opened_ms = asked.elapsed().as_millis();
     let start = Instant::now();
     let hint_l = hint.to_lowercase();
     let mut candidate: Option<HWND> = None;
@@ -239,6 +241,7 @@ fn open_and_wait(target: &str, hint: &str) -> Result<String> {
             force_foreground(h);
         }
     }
+    crate::runlog::line(&format!("launch: Windows took {opened_ms} ms to start it, the window came {} ms later", start.elapsed().as_millis()));
     let (t, e) = foreground_info();
     let note = if candidate.is_none() { " (no new window detected)" } else { "" };
     Ok(format!("foreground now '{t}' ({e}){note}"))
