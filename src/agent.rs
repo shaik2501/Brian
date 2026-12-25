@@ -5029,13 +5029,13 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                     }
                     Action::DrawPicture { sketch, area } => {
                         let Some(picture) = remembered.as_ref() else {
-                            crate::runlog::line("draw_picture refused: no picture or no working window");
+                            crate::runlog::line("draw_picture refused: no picture is remembered");
                             responses.push(fr(name, "error: no picture is remembered. Call remember_picture on it first", None));
                             step_problem = true;
                             continue;
                         };
                         if tgt.hwnd == 0 {
-                            crate::runlog::line("draw_picture refused: no picture or no working window");
+                            crate::runlog::line("draw_picture refused: no working window");
                             responses.push(fr(name, "error: there is no working window. Open the drawing app first (launch_app paint)", None));
                             step_problem = true;
                             continue;
@@ -5052,6 +5052,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                             UserGate::Resumed | UserGate::Corrected => {
                                 sess.user_took_over();
                                 responses.push(fr(name, "skipped: the user used the mouse or keyboard or gave a new instruction. Look again before drawing", None));
+                                crate::runlog::line("draw_picture skipped: the user took over or gave a new instruction");
                                 abort_rest = true;
                                 continue;
                             }
@@ -5090,6 +5091,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                         let paused = sh.waited_ms.load(Ordering::SeqCst).saturating_sub(waited0);
                         sh.waited_ms.fetch_add((started.elapsed().as_millis() as u64).saturating_sub(paused), Ordering::SeqCst);
                         if stopped(sh) {
+                            crate::runlog::line(&format!("draw_picture stopped by the user after {} s", started.elapsed().as_secs()));
                             stopped_done(em, steps, t0);
                             return Ok(());
                         }

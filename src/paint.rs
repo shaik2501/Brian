@@ -7,7 +7,6 @@ use crate::{apps, input, screen, userinput, winlist};
 use image::RgbImage;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
-use windows::core::BSTR;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Accessibility::*;
 
@@ -127,10 +126,6 @@ fn press(e: &IUIAutomationElement) -> bool {
     }
 }
 
-fn button(hwnd: isize, name: &dyn Fn(&str) -> bool) -> Option<IUIAutomationElement> {
-    elements(hwnd).into_iter().find(|(_, n, e)| name(&n.to_lowercase()) && unsafe { e.CurrentIsEnabled().is_ok_and(|b| b.as_bool()) }).map(|x| x.2)
-}
-
 /// Paint's controls, looked up once while no dialog is open: asking UI Automation for the window's elements while
 /// "Edit colors" is open freezes Paint for good.
 #[derive(Default)]
@@ -141,6 +136,8 @@ struct Tools {
     pencil: Option<IUIAutomationElement>,
     size: Option<IUIAutomationElement>,
     swatches: Vec<(String, IUIAutomationElement)>,
+    /// something was done in the window: Undo is enabled
+    undo: bool,
 }
 
 fn centre(e: &IUIAutomationElement) -> Option<(i32, i32)> {
@@ -153,7 +150,9 @@ fn look_up(hwnd: isize) -> Tools {
     let palette: Vec<String> = PALETTE.iter().map(|p| plain_name(p.0)).collect();
     for (kind, name, e) in elements(hwnd) {
         let n = name.to_lowercase();
-        if kind == BUTTON && n.starts_with("edit colo") {
+        if kind == BUTTON && (n == "undo" || n.starts_with("undo (")) {
+            t.undo = unsafe { e.CurrentIsEnabled().is_ok_and(|b| b.as_bool()) };
+        } else if kind == BUTTON && n.starts_with("edit colo") {
             t.edit = centre(&e);
         } else if n.starts_with("color 1") || n.starts_with("colour 1") {
             t.color1 = centre(&e);
@@ -311,7 +310,7 @@ fn resize_canvas(hwnd: isize, want: (i32, i32), scale: f32) -> Result<(Rect, f32
     let t = Instant::now();
     loop {
         sleep(Duration::from_millis(100));
-        if changed_share(&before, &window_shot(v)?) > 0.15 {
+        if changed_share(&before, &window_shot(v)?) > 0.06 {
             break;
         }
         if t.elapsed() > Duration::from_millis(2500) {
@@ -502,7 +501,7 @@ fn visible_rect(hwnd: isize) -> (i32, i32, i32, i32) {
     if ok { (r.left, r.top, r.right, r.bottom) } else { winlist::rect_of(hwnd) }
 }
 
-const USED: &str = "not drawn: the canvas is not empty (or not fully visible), and Brian never draws over a drawing. Ask the user (ask_user) to open a new empty canvas or Paint window; never discard an unsaved drawing";
+const USED: &str = "not drawn: the canvas can't be used, it is not empty (or not visible), and Brian never draws over a drawing. Ask the user (ask_user) to open a new empty canvas or Paint window; never discard an unsaved drawing";
 
 /// The part of the canvas to draw on, in a picture of the Paint window: the largest pure white rectangle that is
 /// right of the floating size and opacity sliders and clear of the toolbar, scroll bars and status bar. The canvas
@@ -513,25 +512,24 @@ fn canvas_in(shot: &RgbImage, scale: f32) -> Result<Rect, String> {
     let (w, h) = (shot.width() as i32, shot.height() as i32);
     let within = Rect { x: s(70.0), y: h / 10, w: w - s(70.0) - s(24.0), h: h - h / 10 - s(44.0) };
     let white = draw::largest_white(shot, within).ok_or(USED)?;
-    // an empty canvas leaves most of the window white; a drawing or an opened picture does not
-    if white.w * 10 < w * 3 || white.h * 10 < h * 4 {
+    // the window is known to be untouched; this only asks for a canvas large enough to be seen
+    if white.w < s(200.0) || white.h < s(200.0) {
         return Err(USED.into());
     }
     Ok(Rect { x: white.x + 6, y: white.y + 6, w: white.w - 12, h: white.h - 12 })
 }
 
 /// A new Paint window nothing was done in yet: not a saved or opened picture, and nothing to undo.
-fn untouched(hwnd: isize) -> bool {
-    let title = apps::title_of(HWND(hwnd as *mut _)).to_lowercase();
-    title.starts_with("untitled") && button(hwnd, &|n| n == "undo" || n.starts_with("undo (")).is_none()
+fn untouched(hwnd: isize, tools: &Tools) -> bool {
+    apps::title_of(HWND(hwnd as *mut _)).to_lowercase().starts_with("untitled") && !tools.undo
 }
 
 /// The empty drawing area (screen pixels) of the window.
-fn find_canvas(hwnd: isize, paint: bool, area: Option<(i32, i32, i32, i32)>, scale: f32) -> Result<Rect, String> {
+fn find_canvas(hwnd: isize, paint: bool, tools: &Tools, area: Option<(i32, i32, i32, i32)>, scale: f32) -> Result<Rect, String> {
     let v = visible_rect(hwnd);
     let shot = window_shot(v)?;
     if paint {
-        if !untouched(hwnd) {
+        if !untouched(hwnd, tools) {
             return Err(USED.into());
         }
         let c = canvas_in(&shot, scale)?;
@@ -560,29 +558,42 @@ pub fn draw_in(hwnd: isize, picture: &RgbImage, style: Style, area: Option<(i32,
     }
     let paint = exe == "mspaint.exe";
     let scale = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(HWND(hwnd as *mut _)) }.max(96) as f32 / 96.0;
-    let mut canvas = find_canvas(hwnd, paint, area, scale)?;
+    let v = visible_rect(hwnd);
+    if !crate::screenlock::allows_point((v.0 + v.2) / 2, (v.1 + v.3) / 2) {
+        return Err("not drawn: the drawing window is on another screen than the one the command names. Move it there (move_window) or open the app there, then call draw_picture again".into());
+    }
+    // looked up once, while no dialog is open
+    let mut tools = if paint { look_up(hwnd) } else { Tools::default() };
+    let mut canvas = find_canvas(hwnd, paint, &tools, area, scale)?;
     let mut cursor = windows::Win32::Foundation::POINT::default();
     let had = unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut cursor) }.is_ok();
-    let (mut zoom, mut tools, mut resized) = (None, Tools::default(), None);
+    let (mut zoom, mut resized) = (None, None);
+    let mut held: Vec<Box<dyn std::any::Any>> = Vec::new();
     if paint {
-        let mut held: Vec<Box<dyn std::any::Any>> = Vec::new();
+        if tools.edit.is_none() || tools.color1.is_none() {
+            tools.brush = None;
+            return Err("not drawn: the canvas can't be used, Paint's colour controls were not found in this window (is it too small?). Maximise Paint and call draw_picture again".into());
+        }
         // Brian's box must not lie where the dialogs are used
-        let v = visible_rect(hwnd);
         for p in [((v.0 + v.2) / 2, (v.1 + v.3) / 2), ((v.0 + v.2) / 2, v.3 - (200.0 * scale) as i32)] {
             held.extend(crate::speech::hide_if_over(p.0, p.1).map(|g| Box::new(g) as Box<dyn std::any::Any>));
         }
-        tools = look_up(hwnd);
         // a small canvas in the picture's shape: Paint keeps up with the strokes there, and lags on a large one
-        let want = wanted_size(picture.dimensions(), canvas, scale);
+        let s = |d: f32| (d * scale).round() as i32;
+        let view = Rect { x: v.0 + s(76.0), y: v.1 + s(180.0), w: v.2 - v.0 - s(100.0), h: v.3 - v.1 - s(230.0) };
+        if view.w < s(400.0) || view.h < s(300.0) {
+            return Err("not drawn: the canvas can't be used, the Paint window is too small. Maximise it and call draw_picture again".into());
+        }
+        let want = wanted_size(picture.dimensions(), view, scale);
         gate().map_err(|h| h.words())?;
         if stop() {
             return Err("stopped".into());
         }
-        let (c, z) = resize_canvas(hwnd, want, scale).map_err(|e| format!("not drawn: {e}"))?;
+        let (c, z) = resize_canvas(hwnd, want, scale).map_err(|e| format!("not drawn: the canvas can't be used, {e}"))?;
         (canvas, zoom, resized) = (c, Some(z), Some(want));
     }
     crate::runlog::line(&format!("draw: canvas {}x{}, {}", canvas.w, canvas.h, if paint { "Paint" } else { "another app" }));
-    let mut board = PaintBoard { hwnd, rect: winlist::rect_of(hwnd), canvas, paint, tools, zoom, scale, stop, gate, progress, hidden: Vec::new() };
+    let mut board = PaintBoard { hwnd, rect: winlist::rect_of(hwnd), canvas, paint, tools, zoom, scale, stop, gate, progress, hidden: held };
     let mut report = draw_run::draw_on(&mut board, (canvas.w, canvas.h), picture, style, budget);
     drop(board);
     if let Some(w) = resized {

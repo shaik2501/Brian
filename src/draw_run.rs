@@ -123,6 +123,16 @@ fn probe(b: &mut dyn Board, size: (i32, i32)) -> Result<u32, Halt> {
 }
 
 fn calibrate(b: &mut dyn Board, size: (i32, i32), notes: &mut Vec<String>) -> Result<Width, Halt> {
+    // a resized canvas: no test stroke, because undoing it could undo the new size
+    if let Some(k) = b.known_scale() {
+        for tool in [0u32, 1] {
+            b.ready()?;
+            if b.select_tool(tool) && b.set_size(PROBE).is_ok() {
+                return Ok(Width::PerUnit(k));
+            }
+        }
+        return Err(Halt::Failed("the brush size could not be set".into()));
+    }
     let mut fixed = None;
     for tool in [0u32, 1] {
         b.ready()?;
@@ -130,9 +140,6 @@ fn calibrate(b: &mut dyn Board, size: (i32, i32), notes: &mut Vec<String>) -> Re
             continue;
         }
         if b.set_size(PROBE).is_ok() {
-            if let Some(k) = b.known_scale() {
-                return Ok(Width::PerUnit(k));
-            }
             let t = probe(b, size)?;
             if t >= 8 {
                 return Ok(Width::PerUnit(t as f32 / PROBE as f32));

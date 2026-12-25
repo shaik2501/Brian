@@ -19,7 +19,7 @@ impl Mouse for Log {
 
 #[test]
 fn the_button_is_released_on_stop_interruption_error_and_panic() {
-    let pts = [(0, 0), (100, 0)];
+    let pts = [(0, 0), (500, 0)];
     let cases: [fn(usize) -> Result<bool, Halt>; 4] = [|n| Ok(n < 100), |n| if n < 3 { Ok(true) } else { Err(Halt::Stopped) }, |n| Ok(n < 3), |n| if n < 3 { Ok(true) } else { panic!("boom") }];
     for (i, case) in cases.into_iter().enumerate() {
         let mut m = Log::default();
@@ -105,9 +105,8 @@ fn palette_names_match_both_spellings() {
 #[test]
 #[ignore]
 fn live_paint() {
-    use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
-    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, ShowWindow, SW_MAXIMIZE, WM_CLOSE};
+    use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_MAXIMIZE};
     if std::env::var("BRIAN_LIVE_PAINT").as_deref() != Ok("1") {
         println!("not run: set BRIAN_LIVE_PAINT=1");
         return;
@@ -127,25 +126,25 @@ fn live_paint() {
         }
         assert!(t.elapsed() < Duration::from_secs(20), "no new Paint window");
     };
-    struct Close(isize);
+    // ended by its own process id, so that no save question opens; only when no other Paint window shares it
+    let pid = |h: isize| {
+        let mut p = 0u32;
+        unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(HWND(h as *mut _), Some(&mut p)) };
+        p
+    };
+    struct Close(Option<u32>);
     impl Drop for Close {
         fn drop(&mut self) {
-            unsafe {
-                let _ = PostMessageW(Some(HWND(self.0 as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
-            }
-            for _ in 0..20 {
-                sleep(Duration::from_millis(250));
-                if !winlist::exists(self.0) {
-                    return;
+            match self.0 {
+                Some(p) => {
+                    let _ = std::process::Command::new("taskkill").args(["/PID", &p.to_string(), "/F"]).output();
                 }
-                if let Some(b) = button(self.0, &|n| n.starts_with("don") && n.ends_with("save")) {
-                    press(&b);
-                }
+                None => println!("the test's Paint window shares its process: close it without saving"),
             }
-            println!("the test's Paint window is still open: close it without saving");
         }
     }
-    let _close = Close(hwnd);
+    let mine = pid(hwnd);
+    let _close = Close((mine != 0 && !before.iter().any(|h| pid(*h) == mine)).then_some(mine));
     let mons = screen::monitors().unwrap();
     let m = &mons[screen::primary_index(&mons)];
     winlist::move_to_monitor(hwnd, (m.x, m.y, m.x + m.w as i32, m.y + m.h as i32), true);
