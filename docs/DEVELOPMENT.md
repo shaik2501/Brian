@@ -55,7 +55,6 @@ The script needs Python with Pillow, and the Segoe UI fonts of Windows. `docs/im
 | `src` | The program. |
 | `assets` | Icon and pictures. |
 | `bench` | Test scripts and test pages. |
-| `memory-dev` | Separate workspace where the memory feature was first built. |
 | `scripts` | Packaging and pictures. |
 | `docs` | This file and the pictures. |
 

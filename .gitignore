@@ -63,3 +63,12 @@ setup-record.toml
 /docs/UI-SKILL.md
 /assets/bubble-reference.png
 /assets/cursor-preview.png
+
+# Kept on disk only: working notes, local experiments, an old prototype, unused previews
+/PROGRESS.md
+/docs/DESIGN.md
+/bench/holo/
+/bench/tools/
+/memory-dev/
+/assets/bubble-preview.png
+/assets/icon-preview.png

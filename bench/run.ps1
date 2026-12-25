@@ -8,7 +8,8 @@
   .\run.ps1 -Rescore results\baseline-20261218-101500
 #>
 param(
-    [string]$Exe = 'E:\Brian\target-dev\debug\brian.exe',
+    # default: the debug build in target-dev, next to this folder
+    [string]$Exe = '',
     [string[]]$Tasks = @('all'),
     [int]$Repeat = 1,
     [string]$Label = 'run',
@@ -31,6 +32,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if (-not $Exe) { $Exe = Join-Path (Split-Path -Parent $PSScriptRoot) 'target-dev\debug\brian.exe' }
 . (Join-Path $PSScriptRoot 'lib.ps1')
 
 # -Screen left: put the practice window on the leftmost screen and in front, so the other screen stays free
@@ -125,8 +127,8 @@ $keepName = ($KeepState -replace '[^A-Za-z0-9_.-]', '_')
 New-Item -ItemType Directory -Path $WorkRoot -Force | Out-Null
 
 # only checks that a key source exists; never reads or prints the key
-if (-not $env:GEMINI_API_KEY -and -not (Test-Path (Join-Path $env:USERPROFILE '.config\deskdive\env'))) {
-    Write-Warning 'No GEMINI_API_KEY in the environment and no deskdive env file: Brian will probably fail with a missing-key error.'
+if (-not $env:GEMINI_API_KEY) {
+    Write-Warning 'No GEMINI_API_KEY in the environment: unless Brian finds a key elsewhere, it will fail with a missing-key error.'
 }
 
 function Save-Results {
