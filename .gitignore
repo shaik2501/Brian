@@ -58,3 +58,8 @@ remote_devices.json
 /bench/ui-tour*/
 bench/work/
 setup-record.toml
+
+# Kept on disk only: origin unclear, or a picture of Windows' own cursor
+/docs/UI-SKILL.md
+/assets/bubble-reference.png
+/assets/cursor-preview.png

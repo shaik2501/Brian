@@ -57,7 +57,7 @@ The script needs Python with Pillow, and the Segoe UI fonts of Windows. `docs/im
 | `bench` | Test scripts and test pages. |
 | `memory-dev` | Separate workspace where the memory feature was first built. |
 | `scripts` | Packaging and pictures. |
-| `docs` | This file, design rules for the windows (`UI-SKILL.md`) and the pictures. |
+| `docs` | This file and the pictures. |
 
 ## How the loop works
 
@@ -68,7 +68,7 @@ Hold the talk key, record, turn speech into text, take a screenshot, ask the mod
 - Screens are captured with `xcap`.
 - Settings, memory and logs are kept next to the exe.
 
-The window style is described in [UI-SKILL.md](UI-SKILL.md). A test keeps colour and size literals out of the page files.
+A test keeps colour and size literals out of the page files.
 
 ## Benchmarks
 
