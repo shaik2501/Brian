@@ -40,8 +40,8 @@ pub trait Board {
     fn capture(&mut self) -> Result<RgbImage, Halt>;
     fn undo(&mut self) -> Result<(), Halt>;
     fn progress(&mut self, percent: u32);
-    /// Screen pixels per unit of brush size, when the app tells it without a test stroke.
-    fn known_scale(&self) -> Option<f32> {
+    /// Screen pixels a stroke is wide with that brush size, when the app is known without a test stroke.
+    fn brush_px(&self, _units: u32) -> Option<f32> {
         None
     }
 }
@@ -80,11 +80,13 @@ fn thickness(img: &RgbImage, x: i32, y: i32) -> u32 {
 }
 
 const PROBE: u32 = 20;
-const MAX_UNITS: u32 = 50;
+const MAX_UNITS: u32 = 40;
 
 /// How wide the brush paints: screen pixels per size unit, or a fixed width when the size cannot be set.
 enum Width {
     PerUnit(f32),
+    /// (size, pixels) of every size
+    Table(Vec<(u32, f32)>),
     Fixed(u32),
 }
 
@@ -92,12 +94,14 @@ impl Width {
     fn px(&self, want: f32) -> u32 {
         match self {
             Width::PerUnit(k) => ((want / k).round().clamp(1.0, MAX_UNITS as f32) * k).round().max(1.0) as u32,
+            Width::Table(t) => t.iter().min_by(|a, b| (a.1 - want).abs().total_cmp(&(b.1 - want).abs())).map_or(1, |e| e.1.round().max(1.0) as u32),
             Width::Fixed(w) => *w,
         }
     }
     fn units(&self, px: u32) -> Option<u32> {
         match self {
             Width::PerUnit(k) => Some((px as f32 / k).round().clamp(1.0, MAX_UNITS as f32) as u32),
+            Width::Table(t) => t.iter().min_by(|a, b| (a.1 - px as f32).abs().total_cmp(&(b.1 - px as f32).abs())).map(|e| e.0),
             Width::Fixed(_) => None,
         }
     }
@@ -123,15 +127,16 @@ fn probe(b: &mut dyn Board, size: (i32, i32)) -> Result<u32, Halt> {
 }
 
 fn calibrate(b: &mut dyn Board, size: (i32, i32), notes: &mut Vec<String>) -> Result<Width, Halt> {
-    // a resized canvas: no test stroke, because undoing it could undo the new size
-    if let Some(k) = b.known_scale() {
-        for tool in [0u32, 1] {
+    // a known brush on a resized canvas: no test stroke, because undoing it could undo the new size
+    if b.brush_px(PROBE).is_some() {
+        for tool in [0u32, 0, 1] {
             b.ready()?;
-            if b.select_tool(tool) && b.set_size(PROBE).is_ok() {
-                return Ok(Width::PerUnit(k));
+            if b.select_tool(tool) && (b.set_size(PROBE).is_ok() || b.set_size(PROBE).is_ok()) {
+                notes.push(format!("Painted with the {}", if tool == 0 { "brush" } else { "pencil" }));
+                return Ok(Width::Table((1..=MAX_UNITS).filter_map(|u| Some((u, b.brush_px(u)?))).collect()));
             }
         }
-        return Err(Halt::Failed("the brush size could not be set".into()));
+        return Err(Halt::Failed("Paint's brush could not be chosen or its size set; call draw_picture again with an empty canvas".into()));
     }
     let mut fixed = None;
     for tool in [0u32, 1] {
@@ -256,10 +261,12 @@ pub fn draw_on(b: &mut dyn Board, size: (i32, i32), picture: &RgbImage, style: S
         b.ready()?;
         let exact = b.set_colour([0, 0, 0], false).is_ok() || b.set_colour([0, 0, 0], true).is_ok();
         let width = calibrate(b, size, &mut notes)?;
-        let mut style = style;
-        if style == Style::Colour && (!exact || matches!(width, Width::Fixed(_))) {
-            notes.push("So it is a sketch in one colour".into());
-            style = Style::Sketch;
+        // never a sketch when colour was asked for: say what is missing instead
+        if style == Style::Colour && !exact {
+            return Err(Halt::Failed("no colour could be chosen in this app; try again, or call draw_picture with style sketch if one colour is enough".into()));
+        }
+        if style == Style::Colour && matches!(width, Width::Fixed(_)) {
+            return Err(Halt::Failed("the brush size could not be set in this app; try again, or call draw_picture with style sketch".into()));
         }
         let brush = |want: f32| width.px(want);
         let plan = draw::plan(&target, style, budget, &brush);

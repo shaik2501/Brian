@@ -107,6 +107,7 @@ fn elements(hwnd: isize) -> Vec<(i32, String, IUIAutomationElement)> {
 }
 
 const BUTTON: i32 = 50000;
+const RADIO: i32 = 50013;
 const SLIDER: i32 = 50015;
 
 /// Invoke, select or toggle; never a real click.
@@ -145,40 +146,101 @@ fn centre(e: &IUIAutomationElement) -> Option<(i32, i32)> {
     (r.right > r.left).then_some(((r.left + r.right) / 2, (r.top + r.bottom) / 2))
 }
 
-fn look_up(hwnd: isize) -> Tools {
-    let mut t = Tools::default();
-    let palette: Vec<String> = PALETTE.iter().map(|p| plain_name(p.0)).collect();
-    for (kind, name, e) in elements(hwnd) {
-        let n = name.to_lowercase();
-        if kind == BUTTON && (n == "undo" || n.starts_with("undo (")) {
-            t.undo = unsafe { e.CurrentIsEnabled().is_ok_and(|b| b.as_bool()) };
-        } else if kind == BUTTON && n.starts_with("edit colo") {
-            t.edit = centre(&e);
-        } else if n.starts_with("color 1") || n.starts_with("colour 1") {
-            t.color1 = centre(&e);
-        } else if n.starts_with("brush") && t.brush.is_none() {
-            t.brush = Some(e);
-        } else if n.starts_with("pencil") && t.pencil.is_none() {
-            t.pencil = Some(e);
-        } else if kind == SLIDER && !n.contains("zoom") && !n.contains("opacity") && (t.size.is_none() || n.contains("size")) {
-            t.size = Some(e);
-        } else if palette.contains(&plain_name(&name)) {
-            t.swatches.push((plain_name(&name), e));
-        }
+/// What UI Automation says about one control.
+struct Seen {
+    kind: i32,
+    name: String,
+    id: String,
+}
+
+#[derive(Default, Debug, PartialEq)]
+struct Picked {
+    edit: Option<usize>,
+    color1: Option<usize>,
+    brush: Option<usize>,
+    pencil: Option<usize>,
+    size: Option<usize>,
+    undo: Option<usize>,
+}
+
+/// Which of the window's controls are which: by AutomationId first, by kind and name second. "Brushes" is also the
+/// name of a Group that can do nothing: only the RadioButton (or the split button's id) is the brush.
+fn pick(seen: &[Seen]) -> Picked {
+    let find = |f: &dyn Fn(&Seen, &str) -> bool| seen.iter().position(|e| f(e, &e.name.to_lowercase()));
+    let by_id = |id: &str| seen.iter().position(|e| e.id == id);
+    Picked {
+        edit: find(&|e, n| e.kind == BUTTON && n.starts_with("edit colo")),
+        color1: find(&|_, n| n.starts_with("color 1") || n.starts_with("colour 1")),
+        brush: by_id("BrushesSplitButton").or_else(|| find(&|e, n| e.kind == RADIO && n.starts_with("brush"))),
+        pencil: by_id("PencilTool").or_else(|| find(&|e, n| e.kind == BUTTON && n.starts_with("pencil"))),
+        size: find(&|e, n| e.kind == SLIDER && n.contains("size")).or_else(|| find(&|e, n| e.kind == SLIDER && !n.contains("zoom") && !n.contains("opacity"))),
+        undo: find(&|e, n| e.kind == BUTTON && (n == "undo" || n.starts_with("undo ("))),
     }
-    t
+}
+
+fn look_up(hwnd: isize) -> Tools {
+    let all = elements(hwnd);
+    let seen: Vec<Seen> = all.iter().map(|(kind, name, e)| Seen { kind: *kind, name: name.clone(), id: unsafe { e.CurrentAutomationId().map(|b| String::from_utf16_lossy(&b)).unwrap_or_default() } }).collect();
+    let p = pick(&seen);
+    let get = |i: Option<usize>| i.map(|i| all[i].2.clone());
+    let palette: Vec<String> = PALETTE.iter().map(|p| plain_name(p.0)).collect();
+    Tools {
+        edit: get(p.edit).as_ref().and_then(centre),
+        color1: get(p.color1).as_ref().and_then(centre),
+        brush: get(p.brush),
+        pencil: get(p.pencil),
+        size: get(p.size),
+        swatches: all.iter().filter(|x| palette.contains(&plain_name(&x.1))).map(|x| (plain_name(&x.1), x.2.clone())).collect(),
+        undo: get(p.undo).is_some_and(|e| unsafe { e.CurrentIsEnabled().is_ok_and(|b| b.as_bool()) }),
+    }
+}
+
+/// Choose a tool without ever invoking it (that opens the brush menu).
+fn choose_tool(e: &IUIAutomationElement) -> bool {
+    unsafe {
+        if let Ok(p) = e.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId) {
+            return p.CurrentIsSelected().is_ok_and(|b| b.as_bool()) || p.Select().is_ok();
+        }
+        e.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId).is_ok_and(|p| p.CurrentToggleState().is_ok_and(|s| s == ToggleState_On) || p.Toggle().is_ok())
+    }
+}
+
+// ---- looking at the canvas ----
+
+/// Where the pointer waits while the canvas is looked at (Paint paints the brush under it): right of the canvas
+/// when there is room, else on the empty middle of the status bar.
+fn park_point(v: (i32, i32, i32, i32), canvas: Option<Rect>, scale: f32) -> (i32, i32) {
+    let s = |d: f32| (d * scale).round() as i32;
+    match canvas {
+        Some(c) if v.2 - (c.x + c.w) >= s(90.0) => ((c.x + c.w + v.2) / 2, (v.1 + v.3) / 2),
+        _ => ((v.0 + v.2) / 2, v.3 - s(12.0)),
+    }
+}
+
+/// A picture of the window with the pointer out of the way.
+fn look(v: (i32, i32, i32, i32), canvas: Option<Rect>, scale: f32) -> Result<RgbImage, String> {
+    let p = park_point(v, canvas, scale);
+    input::pointer(p.0, p.1).map_err(|e| e.to_string())?;
+    sleep(Duration::from_millis(80));
+    window_shot(v)
+}
+
+// ---- Paint's brush ----
+
+/// Line thickness measured at 100% zoom for sizes of the slider; between them it is interpolated.
+const BRUSH: [(u32, u32); 7] = [(1, 2), (4, 5), (8, 9), (12, 13), (20, 21), (30, 38), (40, 55)];
+
+fn brush_thickness(units: u32) -> f32 {
+    let u = units.clamp(1, 40);
+    let i = BRUSH.iter().position(|b| b.0 >= u).unwrap_or(BRUSH.len() - 1);
+    let (hi, lo) = (BRUSH[i], BRUSH[i.saturating_sub(1)]);
+    if hi.0 == lo.0 { hi.1 as f32 } else { lo.1 as f32 + (hi.1 - lo.1) as f32 * (u - lo.0) as f32 / (hi.0 - lo.0) as f32 }
 }
 
 // ---- Paint's dialogs: seen in the pixels, used by mouse and keys ----
 
 fn window_shot(v: (i32, i32, i32, i32)) -> Result<RgbImage, String> {
     Ok(image::DynamicImage::ImageRgba8(screen::region(v).map_err(|e| e.to_string())?).to_rgb8())
-}
-
-/// The share of the window that looks different.
-fn changed_share(a: &RgbImage, b: &RgbImage) -> f32 {
-    let differs = |(p, q): &(&image::Rgb<u8>, &image::Rgb<u8>)| (0..3).any(|i| p.0[i].abs_diff(q.0[i]) > 12);
-    a.pixels().zip(b.pixels()).filter(differs).count() as f32 / (a.width() * a.height()).max(1) as f32
 }
 
 /// The blue button of an open dialog (its OK): a wide, low patch of the accent colour that was not there before.
@@ -331,7 +393,7 @@ fn resize_canvas(hwnd: isize, want: (i32, i32), scale: f32) -> Result<(Rect, f32
     }
     keys(hwnd, "enter")?;
     sleep(Duration::from_millis(1600));
-    let shot = window_shot(v)?;
+    let shot = look(v, None, scale)?;
     if accent_button(&before, &shot, scale).is_some() {
         click(hwnd, (ok.0 + s(252.0), ok.1))?;
         sleep(Duration::from_millis(500));
@@ -419,8 +481,9 @@ impl Board for PaintBoard<'_> {
             return n == 0;
         }
         let tool = if n == 0 { &self.tools.brush } else { &self.tools.pencil };
-        let done = tool.as_ref().is_some_and(press);
-        sleep(Duration::from_millis(250));
+        let done = tool.as_ref().is_some_and(choose_tool);
+        // Paint still paints with the old size for a moment
+        sleep(Duration::from_millis(400));
         // the size slider shows only with a tool that has sizes
         if self.tools.size.is_none() {
             self.tools.size = look_up(self.hwnd).size;
@@ -438,7 +501,7 @@ impl Board for PaintBoard<'_> {
             let (lo, hi) = (p.CurrentMinimum().unwrap_or(1.0), p.CurrentMaximum().unwrap_or(50.0));
             let want = (units as f64).clamp(lo, hi);
             p.SetValue(want).map_err(|e| format!("size: {e}"))?;
-            sleep(Duration::from_millis(120));
+            sleep(Duration::from_millis(200));
             let now = p.CurrentValue().unwrap_or(-1.0);
             if (now - want).abs() > 1.0 {
                 return Err(format!("the size stayed at {now}"));
@@ -462,8 +525,8 @@ impl Board for PaintBoard<'_> {
         if done { Ok(colour) } else { Err(format!("the palette colour {name} could not be chosen")) }
     }
 
-    fn known_scale(&self) -> Option<f32> {
-        self.zoom
+    fn brush_px(&self, units: u32) -> Option<f32> {
+        self.zoom.map(|z| brush_thickness(units) * z)
     }
 
     fn stroke(&mut self, pts: &[(i32, i32)]) -> Result<bool, Halt> {
@@ -492,10 +555,12 @@ impl Board for PaintBoard<'_> {
 
     fn capture(&mut self) -> Result<RgbImage, Halt> {
         self.same_window()?;
-        // the pointer out of the way, so that no brush outline is in the picture
-        input::pointer(self.canvas.x - 14, self.canvas.y - 14).map_err(|e| Halt::Failed(e.to_string()))?;
-        sleep(Duration::from_millis(300));
         let c = self.canvas;
+        // the pointer off the canvas, so that no brush preview is in the picture
+        let v = visible_rect(self.hwnd);
+        let p = park_point(v, Some(c), self.scale);
+        input::pointer(p.0, p.1).map_err(|e| Halt::Failed(e.to_string()))?;
+        sleep(Duration::from_millis(250));
         let shot = screen::region((c.x, c.y, c.x + c.w, c.y + c.h)).map_err(|e| Halt::Failed(e.to_string()))?;
         Ok(image::DynamicImage::ImageRgba8(shot).to_rgb8())
     }
@@ -545,7 +610,7 @@ fn untouched(hwnd: isize, tools: &Tools) -> bool {
 /// The empty drawing area (screen pixels) of the window.
 fn find_canvas(hwnd: isize, paint: bool, tools: &Tools, area: Option<(i32, i32, i32, i32)>, scale: f32) -> Result<Rect, String> {
     let v = visible_rect(hwnd);
-    let shot = window_shot(v)?;
+    let shot = look(v, None, scale)?;
     if paint {
         if !untouched(hwnd, tools) {
             return Err(USED.into());
@@ -608,7 +673,7 @@ pub fn draw_in(hwnd: isize, picture: &RgbImage, style: Style, area: Option<(i32,
             return Err("stopped".into());
         }
         // the canvas as it shows now, before anything is opened
-        let shown = shown_canvas(&window_shot(v)?, scale);
+        let shown = shown_canvas(&look(v, None, scale)?, scale);
         let near = |a: i32, b: i32| (a - b).abs() <= (10.0 * scale) as i32;
         if shown.is_some_and(|w| near(w.w, (want.0 as f32 * scale) as i32) && near(w.h, (want.1 as f32 * scale) as i32)) {
             // already the wanted size: no dialog
@@ -620,7 +685,7 @@ pub fn draw_in(hwnd: isize, picture: &RgbImage, style: Style, area: Option<(i32,
                 Ok((c, z)) => (canvas, zoom, resized) = (c, Some(z), Some(want)),
                 Err(e) => {
                     crate::runlog::line(&format!("draw: the canvas was not resized: {e}"));
-                    let shot = window_shot(v)?;
+                    let shot = look(v, None, scale)?;
                     // something still open over the canvas: nothing is painted on it
                     let open = accent_button(&before, &shot, scale).is_some();
                     let white = shown_canvas(&shot, scale).filter(|w| !open && usable_as_it_is(*w, scale)).ok_or_else(|| format!("not drawn: the canvas can't be used, {e}. Open a new empty Paint window (launch_app paint) and call draw_picture again"))?;

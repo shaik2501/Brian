@@ -324,7 +324,7 @@ pub fn base_declarations() -> Value {
          "parameters": xy(vec![("x", x()), ("y", y())], vec!["x","y"])},
         {"name": "drag", "description": "Press at (x1,y1), drag to (x2,y2), release.",
          "parameters": xy(vec![("x1", x()), ("y1", y()), ("x2", x()), ("y2", y())], vec!["x1","y1","x2","y2"])},
-        {"name": "remember_picture", "description": "Keep a picture that is on the screen in memory, to draw it later with draw_picture. Show it large first (open it), then give the box around exactly the picture, without the page around it.",
+        {"name": "remember_picture", "description": "Keep a picture that is on the screen in memory, to draw it later with draw_picture. Show it large first (open it), then give the box around exactly the picture, without the page around it. If the page offers a full-size view (a button such as Expand, Full screen, View larger or Zoom), open that first: the picture is larger there and no buttons lie on it.",
          "parameters": xy(vec![("x1", x()), ("y1", y()), ("x2", x()), ("y2", y())], vec!["x1","y1","x2","y2"])},
         {"name": "draw_picture", "description": "Draw the remembered picture with the real mouse in the working window (open Paint first, with an empty canvas). Brian chooses brushes and colours and paints every stroke itself; it takes up to 3 minutes. Never drag for drawing yourself. x1..y2 only for an app other than Paint: its empty drawing area.",
          "parameters": xy(vec![("style", json!({"type":"STRING","enum":["colour","sketch"],"description":"default colour"})), ("x1", x()), ("y1", y()), ("x2", x()), ("y2", y())], vec![])},

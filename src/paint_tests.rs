@@ -102,6 +102,47 @@ fn a_clean_canvas_of_a_sensible_size_is_drawn_on_when_the_resize_fails() {
 }
 
 #[test]
+fn the_brush_is_the_radio_button_not_the_group_of_the_same_name() {
+    let e = |kind, name: &str, id: &str| Seen { kind, name: name.into(), id: id.into() };
+    let seen = [e(50026, "Brushes", ""), e(RADIO, "Brushes", "BrushesSplitButton"), e(BUTTON, "Pencil", "PencilTool"), e(SLIDER, "Opacity", ""), e(SLIDER, "Zoom", ""), e(SLIDER, "Size", ""), e(BUTTON, "Edit colors", ""), e(RADIO, "Color 1: Black", ""), e(BUTTON, "Undo (Ctrl+Z)", "")];
+    assert_eq!(pick(&seen), Picked { edit: Some(6), color1: Some(7), brush: Some(1), pencil: Some(2), size: Some(5), undo: Some(8) });
+    // without ids: by kind and name, still not the group
+    let seen = [e(50026, "Brushes", ""), e(RADIO, "Brushes", ""), e(BUTTON, "Pencil", "")];
+    assert_eq!((pick(&seen).brush, pick(&seen).pencil), (Some(1), Some(2)));
+}
+
+#[test]
+fn the_parked_pointers_brush_preview_does_not_spoil_the_canvas() {
+    for (cw, ch) in [(640u32, 850u32), (1850, 850)] {
+        let mut w = RgbImage::from_pixel(1920, 1032, image::Rgb([32, 32, 32]));
+        let (x0, y0) = ((1920 - cw) / 2, 140);
+        for y in y0..y0 + ch {
+            for x in x0..x0 + cw {
+                w.put_pixel(x, y, image::Rgb([255, 255, 255]));
+            }
+        }
+        let clean = shown_canvas(&w, 1.0).unwrap();
+        let canvas = Rect { x: x0 as i32, y: y0 as i32, w: cw as i32, h: ch as i32 };
+        // before the canvas is known, and after
+        for known in [None, Some(canvas)] {
+            let p = park_point((0, 0, 1920, 1032), known, 1.0);
+            let mut shot = w.clone();
+            draw::paint_line(&mut shot, &[p], 30, [0, 0, 0]);
+            assert_eq!(shown_canvas(&shot, 1.0), Some(clean), "{known:?} {p:?}");
+        }
+    }
+}
+
+#[test]
+fn paints_brush_sizes_follow_what_was_measured() {
+    for (units, px) in [(4, 5.0), (8, 9.0), (12, 13.0), (20, 21.0), (30, 38.0)] {
+        assert_eq!(brush_thickness(units), px);
+    }
+    assert_eq!(brush_thickness(10), 11.0);
+    assert_eq!((brush_thickness(0), brush_thickness(50)), (2.0, 55.0));
+}
+
+#[test]
 fn palette_names_match_both_spellings() {
     assert_eq!(plain_name("Gray-50%"), plain_name("Grey 50%"));
     assert_eq!(nearest_palette([10, 5, 5]).0, "Black");

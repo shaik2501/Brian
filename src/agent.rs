@@ -5111,7 +5111,7 @@ async fn run_task(s: &Settings, cmd: Command, sh: &Shared, em: &Emitter) -> anyh
                         }
                         let (text, ok) = match r {
                             Ok(rep) => {
-                                crate::runlog::line(&format!("draw: {} strokes, {} redone, ssim {:.2}, {} s, {:?}", rep.strokes, rep.redone, rep.score.ssim, rep.secs, rep.halt));
+                                crate::runlog::line(&format!("draw: {} strokes, {} redone, ssim {:.2}, {} s, {:?}; {}", rep.strokes, rep.redone, rep.score.ssim, rep.secs, rep.halt, rep.notes.join("; ")));
                                 let ok = rep.halt.is_none();
                                 (rep.words(), ok)
                             }

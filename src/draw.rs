@@ -124,7 +124,7 @@ pub fn trim_borders(img: &RgbImage) -> RgbImage {
 
 /// Where a picture goes on a canvas: proportions kept, centred, with a small margin.
 pub fn fit(pic: (u32, u32), area: Rect) -> Rect {
-    let margin = (area.w.min(area.h) / 30).max(8);
+    let margin = (area.w.min(area.h) / 100).max(4);
     let (aw, ah) = ((area.w - 2 * margin).max(1) as f64, (area.h - 2 * margin).max(1) as f64);
     let k = (aw / pic.0.max(1) as f64).min(ah / pic.1.max(1) as f64);
     let (w, h) = (((pic.0 as f64 * k).floor() as i32).max(1), ((pic.1 as f64 * k).floor() as i32).max(1));
