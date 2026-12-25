@@ -7,7 +7,7 @@
 <p align="center">Say it. Brian does it on your screen.</p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.2.3-4A459F" alt="Version 0.2.3">
+  <img src="https://img.shields.io/badge/version-0.2.4-4A459F" alt="Version 0.2.4">
   <img src="https://img.shields.io/badge/Windows-11-4A459F" alt="Windows 11">
   <img src="https://img.shields.io/badge/built%20with-Rust-4A459F" alt="Built with Rust">
 </p>
@@ -37,6 +37,7 @@ Brian is a voice assistant for your Windows PC. You say or type a command. Brian
 ## Contents
 
 - [What it can do](#what-it-can-do)
+- [Draws what it sees](#draws-what-it-sees)
 - [Screenshots](#screenshots)
 - [What you need](#what-you-need)
 - [Install](#install)
@@ -70,6 +71,15 @@ Brian is a voice assistant for your Windows PC. You say or type a command. Brian
 - Keep a list of past jobs that you can search and export.
 
 Brian can make mistakes. Watch it while it works.
+
+## Draws what it sees
+
+Show Brian a picture and ask it to draw it. It remembers the picture that is on the screen, opens Paint and paints it stroke by stroke, in colour.
+
+- A painting takes about 4 to 5 minutes and about 6000 strokes. The result is a brush painting, not a copy.
+- It needs the Paint of Windows 11, with an empty canvas.
+- It uses your real mouse, so the mouse is busy meanwhile. Touching it pauses the drawing.
+- Tested live with one painting, on one PC, at 100% display scaling.
 
 ## Screenshots
 

@@ -1,6 +1,6 @@
 [package]
 name = "brian"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2021"
 description = "A voice assistant for Windows: say it, and Brian does it on your screen."
 repository = "https://github.com/shaik2501/Brian"

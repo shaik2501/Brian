@@ -4,6 +4,21 @@ All notable changes to Brian. The format follows [Keep a Changelog](https://keep
 
 Versions 0.2.1 and 0.2.2 were not published as downloads. Their changes come with 0.2.3.
 
+## [0.2.4] - 2026-12-25
+
+### Added
+
+- Brian can draw what it sees: it remembers a picture that is on the screen and paints it in Paint, stroke by stroke, in colour. Tested live with one painting, on one PC, at 100% scaling.
+
+### Changed
+
+- When your command names a screen, Brian may cover the window there to do the job.
+
+### Fixed
+
+- Typing in Notepad no longer loses or repeats letters.
+- Notepad's text area is recognised as a place to type.
+
 ## [0.2.3] - 2026-12-24
 
 ### Added
