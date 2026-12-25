@@ -1320,6 +1320,8 @@ struct TargetCtx {
     cover_ok: bool,
     /// the windows that yes was about: they are not asked about again in this job
     cover_agreed: Vec<isize>,
+    /// the user's own words for this job: a screen they name for an app is a yes to covering what lies there
+    words: String,
     /// a forced window (test hook): never moved by the late placement
     no_late: bool,
     /// added to the model's request after the user said yes to opening a missing app in the browser
@@ -1927,6 +1929,7 @@ fn decide_target(s: &Settings, sh: &Shared, em: &Emitter, cmd: &str, screen_word
         any_on: s.where_brian_works != "other",
         cover_ok: inp.cover_ok,
         cover_agreed: inp.cover_ok.then_some(plan.user_win).flatten().into_iter().collect(),
+        words: screen_words.split("\n\n(").next().unwrap_or("").to_string(),
         browser_note,
         no_late: inp.forced.is_some(),
         ..Default::default()
@@ -2564,6 +2567,17 @@ fn adopt_new_window(tgt: &mut TargetCtx, sh: &Shared, em: &Emitter, hint: &str) 
         }
         return None;
     };
+    if crate::target::opens_on_named_screen(&tgt.words, hint) {
+        // "here" and "this screen" are the screen the user is on
+        let mon = tgt.named_mon.or_else(|| scene.monitor_at(scene.cursor));
+        if let Some(m) = mon {
+            if tgt.named_mon.is_none() {
+                (tgt.named_mon, tgt.sep_mon, tgt.sep_span) = (Some(m), None, None);
+            }
+            tgt.cover_agreed.extend(crate::target::covered_by_words(&scene, nf, m));
+            crate::runlog::line("the command names the screen for this app: the window there may be covered");
+        }
+    }
     take_window(tgt, sh, em, nf, scene)
 }
 

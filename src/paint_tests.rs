@@ -94,6 +94,14 @@ fn a_dialogs_blue_button_is_seen_and_the_canvas_takes_the_pictures_shape() {
 }
 
 #[test]
+fn a_clean_canvas_of_a_sensible_size_is_drawn_on_when_the_resize_fails() {
+    let white = |w, h| Rect { x: 0, y: 0, w, h };
+    assert!(usable_as_it_is(white(639, 839), 1.0));
+    assert!(!usable_as_it_is(white(1900, 850), 1.0), "a huge canvas makes Paint lag");
+    assert!(!usable_as_it_is(white(250, 250), 1.0));
+}
+
+#[test]
 fn palette_names_match_both_spellings() {
     assert_eq!(plain_name("Gray-50%"), plain_name("Grey 50%"));
     assert_eq!(nearest_palette([10, 5, 5]).0, "Black");

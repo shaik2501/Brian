@@ -298,28 +298,30 @@ fn wanted_size(picture: (u32, u32), view: Rect, scale: f32) -> (i32, i32) {
     if w <= max_w { (w, max_h) } else { (max_w, ten(max_w as f32 / aspect)) }
 }
 
-/// Image Properties (ctrl+E) on the empty canvas: width and height, Enter. Returns the canvas as it then shows
-/// (screen pixels) and the screen pixels per canvas pixel.
+/// Image Properties (ctrl+E) on the empty canvas: width and height, Enter. The dialog is found by its blue OK
+/// button; nothing is clicked unless that is seen. Returns the canvas as it then shows (screen pixels) and the screen
+/// pixels per canvas pixel.
 fn resize_canvas(hwnd: isize, want: (i32, i32), scale: f32) -> Result<(Rect, f32), String> {
     let v = visible_rect(hwnd);
     let s = |d: f32| (d * scale).round() as i32;
-    // the dialog is centred in the window below its title and menu bars
-    let mid = ((v.0 + v.2) / 2, (v.1 + v.3) / 2 + s(35.0));
     let before = window_shot(v)?;
     keys(hwnd, "ctrl+e")?;
     let t = Instant::now();
-    loop {
+    let ok = loop {
         sleep(Duration::from_millis(100));
-        if changed_share(&before, &window_shot(v)?) > 0.06 {
-            break;
+        if let Some(p) = accent_button(&before, &window_shot(v)?, scale) {
+            break p;
         }
         if t.elapsed() > Duration::from_millis(2500) {
             return Err("the image size dialog did not show".into());
         }
-    }
+    };
+    // the dialog may still be sliding in: where the button rests
     sleep(Duration::from_millis(400));
-    for (dx, value) in [(-163.0, want.0), (36.0, want.1)] {
-        click(hwnd, (mid.0 + s(dx), mid.1 + s(191.0)))?;
+    let ok = accent_button(&before, &window_shot(v)?, scale).unwrap_or(ok);
+    let ok = (v.0 + ok.0, v.1 + ok.1);
+    for (dx, value) in [(-37.0, want.0), (162.0, want.1)] {
+        click(hwnd, (ok.0 + s(dx), ok.1 - s(83.0)))?;
         sleep(Duration::from_millis(120));
         keys(hwnd, "ctrl+a")?;
         sleep(Duration::from_millis(60));
@@ -330,14 +332,30 @@ fn resize_canvas(hwnd: isize, want: (i32, i32), scale: f32) -> Result<(Rect, f32
     keys(hwnd, "enter")?;
     sleep(Duration::from_millis(1600));
     let shot = window_shot(v)?;
-    let below = Rect { x: 0, y: shot.height() as i32 / 10, w: shot.width() as i32, h: shot.height() as i32 * 9 / 10 - s(30.0) };
-    let white = draw::largest_white(&shot, below).ok_or("the resized canvas was not found")?;
+    if accent_button(&before, &shot, scale).is_some() {
+        click(hwnd, (ok.0 + s(252.0), ok.1))?;
+        sleep(Duration::from_millis(500));
+        return Err("the image size dialog did not close".into());
+    }
+    let white = shown_canvas(&shot, scale).ok_or("the resized canvas was not found")?;
     let zoom = white.w as f32 / want.0 as f32;
     let shape = (white.w as f32 / white.h as f32) / (want.0 as f32 / want.1 as f32);
     if !(0.93..1.08).contains(&shape) || !(0.2..4.0).contains(&zoom) {
         return Err("the canvas did not take the new size".into());
     }
     Ok((Rect { x: v.0 + white.x + 4, y: v.1 + white.y + 4, w: white.w - 8, h: white.h - 8 }, zoom))
+}
+
+/// The white of the canvas in a picture of the window, below the toolbar and above the status bar.
+fn shown_canvas(shot: &RgbImage, scale: f32) -> Option<Rect> {
+    let below = Rect { x: 0, y: shot.height() as i32 / 10, w: shot.width() as i32, h: shot.height() as i32 * 9 / 10 - (30.0 * scale) as i32 };
+    draw::largest_white(shot, below)
+}
+
+/// A clean canvas that can be drawn on as it is: large enough to show a picture, not so large that Paint lags.
+fn usable_as_it_is(white: Rect, scale: f32) -> bool {
+    let s = |d: f32| (d * scale) as i32;
+    white.w >= s(296.0) && white.h >= s(396.0) && white.w <= s(1710.0) && white.h <= s(1110.0)
 }
 
 // ---- the board ----
@@ -589,8 +607,27 @@ pub fn draw_in(hwnd: isize, picture: &RgbImage, style: Style, area: Option<(i32,
         if stop() {
             return Err("stopped".into());
         }
-        let (c, z) = resize_canvas(hwnd, want, scale).map_err(|e| format!("not drawn: the canvas can't be used, {e}"))?;
-        (canvas, zoom, resized) = (c, Some(z), Some(want));
+        // the canvas as it shows now, before anything is opened
+        let shown = shown_canvas(&window_shot(v)?, scale);
+        let near = |a: i32, b: i32| (a - b).abs() <= (10.0 * scale) as i32;
+        if shown.is_some_and(|w| near(w.w, (want.0 as f32 * scale) as i32) && near(w.h, (want.1 as f32 * scale) as i32)) {
+            // already the wanted size: no dialog
+            let w = shown.unwrap();
+            (canvas, zoom) = (Rect { x: v.0 + w.x + 4, y: v.1 + w.y + 4, w: w.w - 8, h: w.h - 8 }, Some(w.w as f32 / want.0 as f32));
+        } else {
+            let before = window_shot(v)?;
+            match resize_canvas(hwnd, want, scale) {
+                Ok((c, z)) => (canvas, zoom, resized) = (c, Some(z), Some(want)),
+                Err(e) => {
+                    crate::runlog::line(&format!("draw: the canvas was not resized: {e}"));
+                    let shot = window_shot(v)?;
+                    // something still open over the canvas: nothing is painted on it
+                    let open = accent_button(&before, &shot, scale).is_some();
+                    let white = shown_canvas(&shot, scale).filter(|w| !open && usable_as_it_is(*w, scale)).ok_or_else(|| format!("not drawn: the canvas can't be used, {e}. Open a new empty Paint window (launch_app paint) and call draw_picture again"))?;
+                    canvas = Rect { x: v.0 + white.x + 4, y: v.1 + white.y + 4, w: white.w - 8, h: white.h - 8 };
+                }
+            }
+        }
     }
     crate::runlog::line(&format!("draw: canvas {}x{}, {}", canvas.w, canvas.h, if paint { "Paint" } else { "another app" }));
     let mut board = PaintBoard { hwnd, rect: winlist::rect_of(hwnd), canvas, paint, tools, zoom, scale, stop, gate, progress, hidden: held };
