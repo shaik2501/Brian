@@ -19,10 +19,10 @@ fn steps_open_in_order_and_only_the_key_cannot_wait() {
 
 #[test]
 fn an_existing_user_sees_no_change() {
-    let old = Settings::from_toml("onboarded = true\nwhisper_dir = \"D:\\\\SetUp-files\\\\Whisper\"\n").unwrap();
+    let old = Settings::from_toml("onboarded = true\nwhisper_dir = \"C:\\\\Old\\\\Whisper\"\n").unwrap();
     assert!(ready(&old));
     assert!(old.tools_dir.is_empty() && old.setup_later.is_empty() && later_names(&old).is_empty());
-    assert_eq!(old.whisper_dir, r"D:\SetUp-files\Whisper");
+    assert_eq!(old.whisper_dir, r"C:\Old\Whisper");
     assert!(!ready(&Settings::default()), "a new user is not ready");
 }
 
@@ -100,15 +100,45 @@ fn touch(p: &Path) {
 }
 
 #[test]
-fn helpers_are_found_in_the_old_place_first_and_otherwise_in_tools() {
+fn a_settings_file_with_explicit_paths_behaves_as_before() {
+    let d = folder("explicit");
+    let at = |n: &str| d.join(n).to_string_lossy().into_owned();
+    let text = format!(
+        "onboarded = true\ntools_dir = '{}'\nwhisper_dir = '{}'\nkokoro_dir = '{}'\nollama_exe = '{}'\nollama_models_dir = '{}'\n",
+        at("t"), at("w"), at("k"), at("o\\ollama.exe"), at("m")
+    );
+    let s = Settings::from_toml(&text).unwrap();
+    assert_eq!(tools_dir(&s), d.join("t"));
+    assert_eq!(whisper_dir(&s), d.join("w"));
+    assert_eq!(kokoro_dir(&s), d.join("k"));
+    assert_eq!(ollama_exe(&s), at("o\\ollama.exe"));
+    assert_eq!(ollama_models_dir(&s), at("m"));
+    // the helpers no setting names on its own are found under the named tools folder
+    assert_eq!(in_tools(&s, "everything"), d.join("t").join("everything"));
+    touch(&d.join("w").join("whisper-server.exe"));
+    touch(&d.join("w").join(&s.whisper_model));
+    assert_eq!(whisper_place(&s), (d.join("w"), d.join("w").join(&s.whisper_model)));
+}
+
+#[test]
+fn a_missing_entry_leads_to_the_tools_folder() {
+    let d = folder("missing");
+    let t = d.join("t");
+    let s = Settings::from_toml(&format!("onboarded = true\ntools_dir = '{}'\n", t.display())).unwrap();
+    assert_eq!(whisper_dir(&s), t.join("whisper"));
+    assert_eq!(kokoro_dir(&s), t.join("kokoro"));
+    assert_eq!(PathBuf::from(ollama_exe(&s)), t.join("ollama").join("ollama.exe"));
+    assert_eq!(PathBuf::from(ollama_models_dir(&s)), t.join("ollama").join("models"));
+    assert_eq!(whisper_place(&s).0, t.join("whisper"));
+    // with nothing named at all: the tools folder the setup uses, and no drive is built in
+    let new = Settings::default();
+    assert!(new.whisper_dir.is_empty() && new.kokoro_dir.is_empty() && new.ollama_exe.is_empty() && new.ollama_models_dir.is_empty() && new.tools_dir.is_empty());
+    assert_eq!(whisper_dir(&new), tools_dir(&new).join("whisper"));
+}
+
+#[test]
+fn the_tools_folder_is_beside_brian_or_in_local_app_data() {
     let d = folder("paths");
-    let (old, tools) = (d.join("old"), d.join("tools"));
-    let rel = r"silero-vad\silero_vad.onnx";
-    assert_eq!(place(&old, &tools, rel), tools.join(rel), "a computer without the old folders");
-    assert_eq!(cdp_profile_in(&old, &tools), tools.join("cdp-profile"));
-    touch(&old.join(rel));
-    assert_eq!(place(&old, &tools, rel), old.join(rel), "an existing installation keeps its files");
-    assert_eq!(cdp_profile_in(&old, &tools), old.join("cdp-profile"));
     let local = d.join("appdata");
     assert_eq!(default_tools(&d, Some(&local)), d.join("tools"));
     assert_eq!(default_tools(&d.join("no-such-folder"), Some(&local)), local.join("Brian").join("tools"), "a folder that cannot be written");

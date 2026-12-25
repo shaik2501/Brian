@@ -160,7 +160,8 @@ pub fn preset_firecrawl() -> Connector {
 
 /// Windows-MCP over stdio. Off until the user turns it on; the dangerous tools start Off and need their own switch.
 pub fn preset_windows_mcp() -> Connector {
-    let mut c = Connector::stdio("Windows-MCP", r"D:\Brian\tools\windows-mcp\.venv\Scripts\python.exe", vec!["-m".into(), "windows_mcp".into(), "serve".into()]);
+    let python = crate::setup::in_tools(&crate::settings::Settings::load(), r"windows-mcp\.venv\Scripts\python.exe");
+    let mut c = Connector::stdio("Windows-MCP", &python.to_string_lossy(), vec!["-m".into(), "windows_mcp".into(), "serve".into()]);
     c.enabled = false;
     for t in ["PowerShell", "Registry", "Process", "FileSystem"] {
         c.perms.insert(t.into(), Perm::Off);
@@ -836,7 +837,7 @@ mod tests {
         for t in ["PowerShell", "Registry", "Process", "FileSystem"] {
             assert_eq!(w.perms[t], Perm::Off);
         }
-        assert_eq!(w.command_line(), r"D:\Brian\tools\windows-mcp\.venv\Scripts\python.exe -m windows_mcp serve");
+        assert!(w.command_line().ends_with(r"tools\windows-mcp\.venv\Scripts\python.exe -m windows_mcp serve"), "{}", w.command_line());
     }
 
     #[test]

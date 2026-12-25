@@ -85,17 +85,6 @@ pub fn later_names(s: &Settings) -> Vec<&'static str> {
 
 // ---------------------------------------------------------------- where things are
 
-/// Where an installation made before the setup screen keeps its helpers.
-const LEGACY: &str = r"D:\Brian\tools";
-
-pub fn legacy() -> PathBuf {
-    #[cfg(test)]
-    if let Some(p) = std::env::var_os("BRIAN_TEST_LEGACY") {
-        return PathBuf::from(p);
-    }
-    PathBuf::from(LEGACY)
-}
-
 /// Can files be made here? Found out by making (and removing) a file of our own.
 fn writable(dir: &Path) -> bool {
     let p = dir.join(format!(".brian-write-test-{}", std::process::id()));
@@ -130,42 +119,57 @@ pub fn tools_dir(s: &Settings) -> PathBuf {
     default_tools(&exe, std::env::var_os("LOCALAPPDATA").map(PathBuf::from).as_deref())
 }
 
-/// The one rule for a helper: the place that already works, otherwise the tools folder.
-pub fn place(legacy: &Path, tools: &Path, rel: &str) -> PathBuf {
-    let old = legacy.join(rel);
-    if old.exists() { old } else { tools.join(rel) }
+/// A helper's place in the tools folder.
+pub fn in_tools(s: &Settings, rel: &str) -> PathBuf {
+    tools_dir(s).join(rel)
 }
 
 fn current(rel: &str) -> PathBuf {
-    let old = legacy().join(rel);
-    if old.exists() { old } else { tools_dir(&Settings::load()).join(rel) }
+    in_tools(&Settings::load(), rel)
+}
+
+/// A place the settings may name. An empty or missing entry means the tools folder beside brian.exe.
+fn named(value: &str, s: &Settings, rel: &str) -> PathBuf {
+    if value.trim().is_empty() { in_tools(s, rel) } else { PathBuf::from(value) }
+}
+
+pub fn whisper_dir(s: &Settings) -> PathBuf {
+    named(&s.whisper_dir, s, "whisper")
+}
+
+pub fn kokoro_dir(s: &Settings) -> PathBuf {
+    named(s.kokoro_dir.trim(), s, "kokoro")
+}
+
+pub fn ollama_exe(s: &Settings) -> String {
+    named(&s.ollama_exe, s, r"ollama\ollama.exe").to_string_lossy().into_owned()
+}
+
+pub fn ollama_models_dir(s: &Settings) -> String {
+    named(&s.ollama_models_dir, s, r"ollama\models").to_string_lossy().into_owned()
 }
 
 pub fn vad_model() -> PathBuf {
     current(r"silero-vad\silero_vad.onnx")
 }
 
-/// The runtime library the setup downloads (looked at after the older places).
+/// The runtime library the setup downloads.
 pub fn tools_dll() -> PathBuf {
-    tools_dir(&Settings::load()).join(r"onnxruntime\onnxruntime.dll")
+    current(r"onnxruntime\onnxruntime.dll")
 }
 
-/// The folder holding Everything: the older one only when it really has the program.
+/// The same library as the OCR helper carries it.
+pub fn ocr_dll() -> PathBuf {
+    current(r"ocr\.venv\Lib\site-packages\onnxruntime\capi\onnxruntime.dll")
+}
+
 pub fn everything_dir() -> PathBuf {
-    let old = legacy().join("everything");
-    if old.join("es.exe").exists() { old } else { tools_dir(&Settings::load()).join("everything") }
+    current("everything")
 }
 
-/// Brian's own browser profile: stays with an older installation, otherwise in the tools folder.
-pub fn cdp_profile_in(legacy: &Path, tools: &Path) -> PathBuf {
-    if legacy.is_dir() { legacy.join("cdp-profile") } else { tools.join("cdp-profile") }
-}
-
+/// Brian's own browser profile.
 pub fn cdp_profile() -> PathBuf {
-    if legacy().is_dir() {
-        return legacy().join("cdp-profile");
-    }
-    cdp_profile_in(&legacy(), &tools_dir(&Settings::load()))
+    current("cdp-profile")
 }
 
 fn model_in(dir: &Path, model: &str) -> PathBuf {
@@ -175,7 +179,7 @@ fn model_in(dir: &Path, model: &str) -> PathBuf {
 
 /// The Whisper folder and model file to use: the configured ones when both are there, else those in the tools folder.
 pub fn whisper_place_in(s: &Settings, tools: &Path) -> (PathBuf, PathBuf) {
-    let dir = PathBuf::from(&s.whisper_dir);
+    let dir = if s.whisper_dir.trim().is_empty() { tools.join("whisper") } else { PathBuf::from(&s.whisper_dir) };
     let model = model_in(&dir, &s.whisper_model);
     if crate::stt::find_server(&dir).is_some() && model.is_file() {
         return (dir, model);
@@ -189,7 +193,7 @@ pub fn whisper_place_in(s: &Settings, tools: &Path) -> (PathBuf, PathBuf) {
 }
 
 pub fn whisper_place(s: &Settings) -> (PathBuf, PathBuf) {
-    let dir = PathBuf::from(&s.whisper_dir);
+    let dir = whisper_dir(s);
     let model = model_in(&dir, &s.whisper_model);
     if crate::stt::find_server(&dir).is_some() && model.is_file() {
         return (dir, model);
@@ -221,8 +225,8 @@ pub fn speech_plan(s: &Settings, tools: &Path, nvidia: bool) -> SpeechPlan {
 
 /// As `speech_plan`, with the model the user picked ("model-turbo" or "model-small").
 pub fn speech_plan_with(s: &Settings, tools: &Path, nvidia: bool, picked: Option<&str>) -> SpeechPlan {
-    let configured = PathBuf::from(&s.whisper_dir);
     let own = tools.join("whisper");
+    let configured = if s.whisper_dir.trim().is_empty() { own.clone() } else { PathBuf::from(&s.whisper_dir) };
     let english = matches!(s.whisper_language.trim(), "" | "en");
     let server_id = if nvidia { "whisper-cuda" } else { "whisper-cpu" };
     let model = component(picked.unwrap_or(if nvidia || !english { "model-turbo" } else { "model-small" }));
@@ -426,7 +430,7 @@ pub fn check_memory_model(s: &Settings) -> MemoryCheck {
         return MemoryCheck::Ready;
     }
     let (up, has) = crate::blocking::block_on(async { (crate::local::running().await, crate::local::model_installed(&s.embed_model).await) });
-    memory_fault(up, has, crate::local::find_ollama(&s.ollama_exe, std::env::var("LOCALAPPDATA").ok().as_deref()).is_some())
+    memory_fault(up, has, crate::local::find_ollama(&ollama_exe(s), std::env::var("LOCALAPPDATA").ok().as_deref()).is_some())
 }
 
 pub fn memory_fault(running: bool, has_model: bool, installed: bool) -> MemoryCheck {

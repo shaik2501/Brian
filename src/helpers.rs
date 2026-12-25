@@ -295,7 +295,8 @@ pub fn clean_up(path: &Path, procs: &[Proc], ollama_dir: Option<&str>) -> usize 
 }
 
 pub fn clean_up_at_start(s: &crate::settings::Settings) {
-    let exe = Path::new(&s.ollama_exe);
+    let named = crate::setup::ollama_exe(s);
+    let exe = Path::new(&named);
     let dir = exe.is_file().then(|| exe.parent()).flatten().and_then(|d| d.to_str());
     let n = clean_up(&record_path(), &processes(), dir);
     if n > 0 {

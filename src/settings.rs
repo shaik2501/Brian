@@ -203,8 +203,9 @@ impl Default for Settings {
             vision_engine: "gemini".into(),
             local_model: "holo3.1-4b".into(),
             local_coords: "norm1000".into(),
-            ollama_exe: "D:\\OllamaModels\\ollama.exe".into(),
-            ollama_models_dir: "D:\\OllamaModels".into(),
+            // empty = in the tools folder beside brian.exe (see `setup`)
+            ollama_exe: String::new(),
+            ollama_models_dir: String::new(),
             local_idle_secs: 300,
             local_ctx: 8192,
             usage_rpm: 15,
@@ -229,7 +230,7 @@ impl Default for Settings {
             adaptive_thinking: true,
             streaming: false,
             stt: "whisper".into(),
-            whisper_dir: "D:\\SetUp-files\\Whisper".into(),
+            whisper_dir: String::new(),
             whisper_model: "ggml-large-v3-turbo-q5_0.bin".into(),
             whisper_language: "en".into(),
             mic_preroll: true,
@@ -259,7 +260,7 @@ impl Default for Settings {
             voice_speed: 1.0,
             voice_volume: 1.0,
             voice_reactions: true,
-            kokoro_dir: r"D:\SetUp-files\Kokoro".into(),
+            kokoro_dir: String::new(),
         }
     }
 }
@@ -337,7 +338,7 @@ impl Settings {
         }
     }
 
-    /// field -> env GEMINI_API_KEY -> %USERPROFILE%\.config\deskdive\env
+    /// field -> env GEMINI_API_KEY -> %USERPROFILE%\.config\deskdive\env (older key file, still read)
     pub fn resolve_api_key(&self) -> Option<String> {
         let k = self.api_key.trim();
         if !k.is_empty() {
@@ -367,6 +368,28 @@ impl Settings {
 
 #[cfg(test)]
 mod tests {
+    /// settings file, then Windows' environment, then the older key file
+    #[test]
+    fn the_key_comes_from_the_settings_then_the_environment_then_the_older_file() {
+        let home = std::env::temp_dir().join(format!("brian-keyorder-{}", std::process::id()));
+        let dir = home.to_string_lossy().into_owned();
+        let name = "settings::tests::the_key_comes_from_the_settings_then_the_environment_then_the_older_file";
+        if !crate::setup::net_tests::in_child(name, &[("USERPROFILE", dir.as_str()), ("GEMINI_API_KEY", "")]) {
+            let _ = std::fs::remove_dir_all(&home);
+            return;
+        }
+        let home = std::path::PathBuf::from(std::env::var_os("USERPROFILE").unwrap());
+        let mut s = super::Settings::default();
+        assert_eq!((s.resolve_api_key(), s.key_source()), (None, None));
+        std::fs::create_dir_all(home.join(".config").join("deskdive")).unwrap();
+        std::fs::write(home.join(".config").join("deskdive").join("env"), "export GEMINI_API_KEY='made-up-from-file'\n").unwrap();
+        assert_eq!((s.resolve_api_key().as_deref(), s.key_source()), (Some("made-up-from-file"), Some(super::KeySource::File)));
+        std::env::set_var("GEMINI_API_KEY", "made-up-from-environment");
+        assert_eq!((s.resolve_api_key().as_deref(), s.key_source()), (Some("made-up-from-environment"), Some(super::KeySource::Environment)));
+        s.api_key = "made-up-from-settings".into();
+        assert_eq!((s.resolve_api_key().as_deref(), s.key_source()), (Some("made-up-from-settings"), Some(super::KeySource::Saved)));
+    }
+
     #[test]
     fn old_files_load_with_free_memory_off() {
         let s = super::Settings::from_toml("memory_guard = true\nstt = \"whisper\"\n").unwrap();

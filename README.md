@@ -125,7 +125,7 @@ flowchart LR
 4. Windows may warn you, because the app is not signed. If you trust where you got it, choose "More info", then "Run anyway".
 5. Follow the steps on screen. Brian takes no commands until you have finished them.
 
-A ring counts the finished steps. Speech, microphone and hands-free have a "Do this later" button. The key cannot be skipped. A finished step can be opened again. After a restart Brian returns to the step you were on. "Start using Brian" is on the last step.
+A ring counts the finished steps. Speech, microphone and hands-free have a "Do this later" button. The key cannot be skipped. A finished step can be opened again. After a restart Brian returns to the step you were on. On the last step, new users get the button "Next: a short guide".
 
 ### Step 1: Gemini key (required)
 
@@ -177,6 +177,14 @@ Brian works without them. It links to them and checks them. It does not install 
 ### After the setup
 
 The **Setup** page in the sidebar shows what works and when it was last checked. When something has its own fix, the main button of that part is the fix. You can also change the key, the speech model and folder, and the microphone there. "Check all" checks everything.
+
+### The short guide
+
+After the setup, a new user sees a short guide, once: how to give a command, how to stop Brian, and some things to try. To read it again, press "Guide" on the Setup page.
+
+<p align="center">
+  <img src="docs/images/guide.png" width="640" alt="The short guide, page 1 of 2: how to give a command, how to stay in charge, and examples to try">
+</p>
 
 ### Gemini keys
 

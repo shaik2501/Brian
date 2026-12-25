@@ -91,6 +91,17 @@ pub fn default_roots() -> Vec<String> {
     v
 }
 
+/// The folders of Brian's helper programs, as the settings name them, and the Rust toolchain's. A drive's root is
+/// never taken: it would close the whole drive.
+fn helper_places(s: &crate::settings::Settings) -> Vec<PathBuf> {
+    use crate::setup;
+    let mut v = vec![setup::tools_dir(s), setup::whisper_dir(s), setup::kokoro_dir(s), PathBuf::from(setup::ollama_models_dir(s))];
+    v.extend(Path::new(&setup::ollama_exe(s)).parent().map(Path::to_path_buf));
+    v.extend(["CARGO_HOME", "RUSTUP_HOME"].iter().filter_map(|n| std::env::var_os(n)).map(PathBuf::from));
+    v.retain(|p| p.is_absolute() && p.parent().is_some());
+    v
+}
+
 impl Roots {
     /// The real rules: the settings' places, minus the protected ones.
     pub fn system(file_roots: &[String]) -> Roots {
@@ -104,7 +115,8 @@ impl Roots {
                 allow.push(norm(&resolve_real(Path::new(r)).unwrap_or_else(|_| PathBuf::from(r))));
             }
         }
-        let mut deny: Vec<String> = ["C:\\Windows", "C:\\Program Files", "C:\\Program Files (x86)", "C:\\ProgramData", "D:\\SetUp-files\\Rust", "D:\\SetUp-files\\Ollama", "D:\\OllamaModels"].iter().map(|s| norm(Path::new(s))).collect();
+        let mut deny: Vec<String> = ["C:\\Windows", "C:\\Program Files", "C:\\Program Files (x86)", "C:\\ProgramData"].iter().map(|s| norm(Path::new(s))).collect();
+        deny.extend(helper_places(&crate::settings::Settings::load()).iter().map(|p| norm(&resolve_real(p).unwrap_or_else(|_| p.clone()))));
         if let Ok(local) = std::env::var("LOCALAPPDATA") {
             deny.push(norm(Path::new(&local)));
         }
@@ -1225,10 +1237,22 @@ mod tests {
     #[test]
     fn the_real_rules_protect_windows_program_files_and_brian() {
         let r = Roots::system(&default_roots());
-        for p in ["C:\\Windows\\System32", "C:\\Program Files\\x", "C:\\ProgramData\\y", "C:\\Users", "D:\\OllamaModels\\home", "D:\\SetUp-files\\Rust\\cargo"] {
+        for p in ["C:\\Windows\\System32", "C:\\Program Files\\x", "C:\\ProgramData\\y", "C:\\Users"] {
             assert!(r.check(p).is_err(), "{p}");
         }
         assert!(r.check("Downloads").is_ok() || known_folder("Downloads").is_none());
+    }
+
+    #[test]
+    fn the_helper_folders_the_settings_name_are_protected() {
+        let s = crate::settings::Settings { tools_dir: r"D:\T\tools".into(), whisper_dir: r"D:\A\whisper".into(), kokoro_dir: r"D:\B\kokoro".into(), ollama_exe: r"D:\C\ollama.exe".into(), ollama_models_dir: r"D:\M".into(), ..Default::default() };
+        let v = helper_places(&s);
+        for p in [r"D:\T\tools", r"D:\A\whisper", r"D:\B\kokoro", r"D:\C", r"D:\M"] {
+            assert!(v.contains(&PathBuf::from(p)), "{p}: {v:?}");
+        }
+        // a program at a drive's root does not close the drive
+        let root = crate::settings::Settings { ollama_exe: r"D:\ollama.exe".into(), ..s };
+        assert!(!helper_places(&root).contains(&PathBuf::from(r"D:\")));
     }
 }
 

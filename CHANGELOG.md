@@ -8,12 +8,14 @@ Versions 0.2.1 and 0.2.2 were not published as downloads. Their changes come wit
 
 ### Added
 
+- A short guide for new users, shown once after the setup. The "Guide" link on the Setup page opens it again.
 - Brian is now open source under the MIT licence. The download includes the licence and the notices for the libraries and fonts inside.
 - Brian can draw what it sees: it remembers a picture that is on the screen and paints it in Paint, stroke by stroke, in colour. Tested live with one painting, on one PC, at 100% scaling.
 
 ### Changed
 
 - When your command names a screen, Brian may cover the window there to do the job.
+- Helper programs are looked for in the `tools` folder beside `brian.exe`, unless the settings name another place. No folder of the author's PC is built in any more. If you kept helpers elsewhere without naming the folder, set `tools_dir` in `settings.toml`.
 
 ### Fixed
 

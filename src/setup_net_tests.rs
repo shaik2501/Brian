@@ -246,10 +246,8 @@ fn real_check_speech_nvidia() {
 #[ignore]
 fn real_check_voice_detector_and_plans() {
     let root = real_root();
-    let empty = root.join("empty-legacy");
-    std::fs::create_dir_all(&empty).unwrap();
     let cpu = root.join("cpu");
-    if !in_child("setup::net_tests::real_check_voice_detector_and_plans", &[("BRIAN_TEST_LEGACY", empty.to_str().unwrap()), ("BRIAN_TEST_TOOLS", cpu.to_str().unwrap()), ("ORT_DYLIB_PATH", cpu.join(r"onnxruntime\onnxruntime.dll").to_str().unwrap())]) {
+    if !in_child("setup::net_tests::real_check_voice_detector_and_plans", &[("BRIAN_TEST_TOOLS", cpu.to_str().unwrap()), ("ORT_DYLIB_PATH", cpu.join(r"onnxruntime\onnxruntime.dll").to_str().unwrap())]) {
         return;
     }
     assert_eq!(vad_model(), cpu.join(r"silero-vad\silero_vad.onnx"));

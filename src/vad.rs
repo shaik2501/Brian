@@ -23,9 +23,8 @@ fn dll_candidates() -> Vec<PathBuf> {
             v.push(d.join("onnxruntime.dll"));
         }
     }
-    v.push(crate::setup::legacy().join(r"onnxruntime\onnxruntime.dll"));
-    v.push(crate::setup::legacy().join(r"ocr\.venv\Lib\site-packages\onnxruntime\capi\onnxruntime.dll"));
     v.push(crate::setup::tools_dll());
+    v.push(crate::setup::ocr_dll());
     v
 }
 

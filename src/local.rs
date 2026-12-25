@@ -57,7 +57,7 @@ pub fn configure(s: &crate::settings::Settings) {
         short_prompt: s.local_short_prompt,
         fast_server: s.local_fast_server,
     });
-    *ENGINE.lock().unwrap() = (s.vision_engine.clone(), s.local_model.clone(), s.local_coords.clone(), s.ollama_exe.clone(), s.ollama_models_dir.clone());
+    *ENGINE.lock().unwrap() = (s.vision_engine.clone(), s.local_model.clone(), s.local_coords.clone(), crate::setup::ollama_exe(s), crate::setup::ollama_models_dir(s));
 }
 
 /// How long a command's memory work waits for Ollama to start (20 s), and the setup check (60 s).
@@ -90,7 +90,7 @@ impl LocalEmbedder {
         // a search waits 150 ms at most; the request itself lives on, so that a cold model finishes loading
         let secs = 30;
         let inner = crate::memory::HttpEmbedder::new(&s.embed_url, api, &s.embed_model, Duration::from_secs(secs)).ok()?;
-        Some(LocalEmbedder { inner, exe: s.ollama_exe.clone(), models_dir: s.ollama_models_dir.clone(), start, start_tries: START_TRIES })
+        Some(LocalEmbedder { inner, exe: crate::setup::ollama_exe(s), models_dir: crate::setup::ollama_models_dir(s), start, start_tries: START_TRIES })
     }
 
     /// For the setup check, where someone is watching and a cold start is fine: up to a minute to start and to answer.
@@ -795,16 +795,16 @@ mod tests {
 
     #[test]
     fn a_started_ollama_keeps_everything_on_d() {
-        let e = child_env("D:\\OllamaModels\\", true, "15m");
+        let e = child_env("Z:\\Models\\", true, "15m");
         let get = |k: &str| e.iter().find(|x| x.0 == k).map(|x| x.1.clone()).unwrap();
-        assert_eq!(get("OLLAMA_MODELS"), "D:\\OllamaModels");
+        assert_eq!(get("OLLAMA_MODELS"), "Z:\\Models");
         for k in ["USERPROFILE", "HOME"] {
-            assert_eq!(get(k), "D:\\OllamaModels\\home");
+            assert_eq!(get(k), "Z:\\Models\\home");
         }
         for k in ["TEMP", "TMP"] {
-            assert_eq!(get(k), "D:\\OllamaModels\\home\\tmp");
+            assert_eq!(get(k), "Z:\\Models\\home\\tmp");
         }
-        assert_eq!(get("LOCALAPPDATA"), "D:\\OllamaModels\\home\\local");
+        assert_eq!(get("LOCALAPPDATA"), "Z:\\Models\\home\\local");
         assert!(e.iter().all(|x| !x.1.to_uppercase().starts_with("C:")));
     }
 

@@ -78,7 +78,7 @@ pub struct Paths {
 
 /// The one place that looks for the voice files. Err is the plain reason shown in Settings.
 pub fn find(s: &Settings) -> Result<Paths, String> {
-    let root = PathBuf::from(s.kokoro_dir.trim());
+    let root = crate::setup::kokoro_dir(s);
     let p = Paths { model: root.join("model"), engine_lib: root.join("engine-1.13.8").join("lib") };
     let model = ["model.onnx", "voices.bin", "tokens.txt"].iter().all(|f| p.model.join(f).is_file()) && p.model.join("espeak-ng-data").is_dir();
     let engine = ["sherpa-onnx-c-api.dll", "onnxruntime.dll"].iter().all(|f| p.engine_lib.join(f).is_file());

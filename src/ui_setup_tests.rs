@@ -80,7 +80,10 @@ fn leak(s: String) -> &'static str {
 }
 
 fn fake_component(c: &'static Component) -> &'static Component {
-    FAKE.get().unwrap().iter().find(|f| f.id == c.id).copied().unwrap()
+    // a test without the made-up downloads: the same part, with an address nothing answers at
+    FAKE.get().and_then(|v| v.iter().find(|f| f.id == c.id).copied()).unwrap_or_else(|| {
+        &*Box::leak(Box::new(Component { id: c.id, name: c.name, url: "http://127.0.0.1:9/none", size: c.size, sha256: c.sha256, licence: c.licence, from: c.from, unpacked: c.unpacked, wanted: c.wanted, only_wanted: c.only_wanted, target: c.target }))
+    })
 }
 
 /// Made-up files under the real names, served locally.
@@ -237,8 +240,8 @@ fn scenario(name: &str) -> Option<(PathBuf, Settings)> {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let d = dir.to_string_lossy().into_owned();
-        let (legacy, tools) = (format!("{d}\\no-old-folder"), format!("{d}\\tools"));
-        in_child(&full, &[("BRIAN_TEST_DIR", d.as_str()), ("BRIAN_TEST_LEGACY", legacy.as_str()), ("BRIAN_TEST_TOOLS", tools.as_str()), ("BRIAN_TEST_INSTANCE", "clicks"), ("USERPROFILE", d.as_str()), ("GEMINI_API_KEY", ""), ("ORT_DYLIB_PATH", "")]);
+        let tools = format!("{d}\\tools");
+        in_child(&full, &[("BRIAN_TEST_DIR", d.as_str()), ("BRIAN_TEST_TOOLS", tools.as_str()), ("BRIAN_TEST_INSTANCE", "clicks"), ("USERPROFILE", d.as_str()), ("GEMINI_API_KEY", ""), ("ORT_DYLIB_PATH", "")]);
         let _ = std::fs::remove_dir_all(&dir);
         return None;
     }

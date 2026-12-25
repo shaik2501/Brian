@@ -247,9 +247,9 @@ mod tests {
 
     #[test]
     fn the_port_is_loopback_and_the_profile_is_ours() {
-        let a = launch_args(PORT, r"D:\Brian\tools\cdp-profile").join(" ");
+        let a = launch_args(PORT, r"C:\Tools\cdp-profile").join(" ");
         assert!(a.contains("--remote-debugging-address=127.0.0.1"));
-        assert!(a.contains("--user-data-dir=D:\\Brian\\tools\\cdp-profile"));
+        assert!(a.contains("--user-data-dir=C:\\Tools\\cdp-profile"));
         assert!(is_loopback_ws("ws://127.0.0.1:9333/devtools/page/X"));
         assert!(!is_loopback_ws("ws://192.168.1.5:9333/x"));
         assert!(!is_loopback_ws("wss://evil.example/x"));

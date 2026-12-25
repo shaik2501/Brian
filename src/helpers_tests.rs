@@ -52,17 +52,17 @@ fn a_connector_ends_alone_and_what_it_opened_lives_on() {
 
 #[test]
 fn without_a_record_only_an_orphaned_idle_llama_server_of_brians_ollama_is_ended() {
-    let ls = r"D:\OllamaModels\lib\ollama\llama-server.exe";
-    let dir = Some(r"D:\OllamaModels");
+    let ls = r"C:\Models\lib\ollama\llama-server.exe";
+    let dir = Some(r"C:\Models");
     let l = |v: &[Proc]| leftovers(&[], v, dir);
     assert_eq!(l(&[p(5, 4, 100, ls)]), vec![5]);
     assert_eq!(l(&[p(5, 4, 100, ls), p(4, 1, 200, r"C:\x.exe")]), vec![5], "the parent's number is reused");
-    assert!(l(&[p(5, 4, 100, ls), p(4, 1, 50, r"D:\OllamaModels\ollama.exe")]).is_empty(), "the parent is running");
+    assert!(l(&[p(5, 4, 100, ls), p(4, 1, 50, r"C:\Models\ollama.exe")]).is_empty(), "the parent is running");
     assert!(l(&[p(5, 4, 100, ls), p(4, 1, 0, "")]).is_empty(), "a parent we may not look at is running");
     assert!(l(&[Proc { connected: true, ..p(5, 4, 100, ls) }]).is_empty(), "somebody is using it");
     assert!(l(&[p(5, 4, 100, r"C:\Users\u\Ollama\lib\ollama\llama-server.exe")]).is_empty(), "another Ollama's");
-    assert!(l(&[p(5, 4, 100, r"D:\OllamaModels2\llama-server.exe")]).is_empty());
-    assert!(l(&[p(5, 4, 100, r"D:\OllamaModels\ollama.exe")]).is_empty(), "Ollama itself is never ended without a record");
+    assert!(l(&[p(5, 4, 100, r"C:\Models2\llama-server.exe")]).is_empty());
+    assert!(l(&[p(5, 4, 100, r"C:\Models\ollama.exe")]).is_empty(), "Ollama itself is never ended without a record");
     assert!(leftovers(&[], &[p(5, 4, 100, ls)], None).is_empty());
 }
 
