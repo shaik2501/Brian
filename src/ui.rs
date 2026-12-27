@@ -29,6 +29,8 @@ mod listening;
 mod windowing;
 #[path = "ui_setup.rs"]
 mod setup_screen;
+#[path = "ui_myvoice.rs"]
+mod my_voice;
 #[path = "guide.rs"]
 pub(crate) mod guide;
 #[cfg(test)]
@@ -441,6 +443,10 @@ struct BrianApp {
     export_rx: Option<std::sync::mpsc::Receiver<Result<std::path::PathBuf, String>>>,
     alert_at: Option<Instant>,
     setup: setup_screen::SetupUi,
+    /// Settings > Voice, "Your voice"
+    my_voice: my_voice::MyVoice,
+    /// when Windows' lock was last looked at while teaching
+    teach_looked: Instant,
     /// the short guide, while it is open (see guide.rs)
     guide: Option<guide::Guide>,
     vad: Option<crate::vad::EndDetector>,
@@ -558,6 +564,8 @@ impl BrianApp {
             export_rx: None,
             alert_at: None,
             setup: Default::default(),
+            my_voice: Default::default(),
+            teach_looked: Instant::now(),
             guide: None,
             vad: None,
             vad_cursor: 0,
@@ -658,7 +666,7 @@ impl BrianApp {
     /// question waiting: record an answer. Busy with nothing to answer: ignored, as before.
     fn begin_talk(&mut self) {
         self.stop_voice(); // never record Brian's own voice
-        if self.recorder.is_some() || matches!(self.pick, Pick::Capturing(_)) || self.gated() {
+        if self.teaching() || self.recorder.is_some() || matches!(self.pick, Pick::Capturing(_)) || self.gated() {
             return;
         }
         self.answer_mode = self.confirm.is_some();
@@ -688,10 +696,10 @@ impl BrianApp {
         }
         // `listen.txt` presses "Start listening" / "End listening" without touching the window
         if std::env::current_exe().ok().and_then(|p| Some(p.parent()?.join("listen.txt"))).is_some_and(|p| std::fs::remove_file(p).is_ok()) {
-            self.toggle_listening();
+            self.listening_switch();
         }
         let Some(path) = std::env::current_exe().ok().and_then(|p| Some(p.parent()?.join("say.wav"))) else { return };
-        if self.recorder.is_some() || !path.is_file() {
+        if self.teaching() || self.recorder.is_some() || !path.is_file() {
             return;
         }
         let Ok(wav) = std::fs::read(&path) else { return };
@@ -1116,7 +1124,7 @@ impl BrianApp {
                     }
                 }
                 BubbleEvent::Hide => self.set_bubble(false, None),
-                BubbleEvent::ToggleListening => self.toggle_listening(),
+                BubbleEvent::ToggleListening => self.listening_switch(),
                 BubbleEvent::DragEnd(x, y) => {
                     let on = self.bubble_on;
                     self.set_bubble(on, Some((x, y)));
@@ -1426,7 +1434,7 @@ impl BrianApp {
                 }
                 UiAct::Run => self.submit_text(),
                 UiAct::Stop => self.stop_task(),
-                UiAct::ToggleListening => self.toggle_listening(),
+                UiAct::ToggleListening => self.listening_switch(),
                 UiAct::Continue => self.agent.control(Control::Continue),
                 UiAct::OpenSettings => self.go_page(crate::pages::page_for_open_settings()),
                 UiAct::Allow(id) => self.answer_permission(id, true, false),
@@ -1453,6 +1461,7 @@ impl BrianApp {
         self.hist_ui.export_open = false;
         if self.page == Page::Settings && p != Page::Settings {
             self.cancel_pick("");
+            self.my_voice.leave();
         }
         match p {
             Page::Settings => {
@@ -1573,7 +1582,7 @@ impl BrianApp {
         for ev in events {
             match ev {
                 crate::remote::RemoteEvent::Command { text, device } => {
-                    if self.gated() || self.busy || crate::remote::session_locked() {
+                    if self.gated() || self.busy || self.teaching() || crate::remote::session_locked() {
                         crate::remote::with(|s| s.live.reserved = false);
                         continue;
                     }
@@ -1974,6 +1983,8 @@ impl BrianApp {
             s.voice_name = e.voice_name;
             s.voice_speed = e.voice_speed;
             s.voice_volume = e.voice_volume;
+            s.only_my_voice = e.only_my_voice;
+            s.voice_strictness = e.voice_strictness;
         });
     }
 
@@ -2009,6 +2020,7 @@ impl BrianApp {
         let voice_reason = self.voice_reason(&edit);
         let voice_note = self.voice_note(&edit);
         let mem_view = if section == Section::Memory { self.mem_view() } else { view::MemView::default() };
+        let your_voice = if section == Section::Voice { self.my_voice.view() } else { Default::default() };
         let acts = {
             let mut cx = SettingsCtx {
                 edit: &mut edit,
@@ -2031,6 +2043,7 @@ impl BrianApp {
                 mem: &mem_view,
                 mem_ui: &mut self.mem_ui,
                 rules_ui: &mut self.rules_ui,
+                your_voice: &your_voice,
             };
             view::settings_page(ui, &mut section, &mut cx)
         };
@@ -2060,6 +2073,7 @@ impl BrianApp {
                 }
                 SAct::Close => {
                     self.cancel_pick("");
+                    self.my_voice.leave();
                     self.page = crate::pages::Page::Home;
                 }
                 SAct::Quit => self.quit(ctx, "Quit Brian (Settings)"),
@@ -2102,6 +2116,7 @@ impl BrianApp {
                     self.notice = Some((true, "Saved".into(), None, Instant::now()));
                 }
                 SAct::PlaySample => self.play_sample(),
+                SAct::MyVoice(a) => self.my_voice_act(a, ctx),
                 SAct::ChangeKey => self.change_key(),
                 SAct::MemEditFact(id, t) => {
                     if let Err(e) = self.agent.memory().ui_edit_fact(&crate::memory::UiAction::from_memory_page(), id, &t, &crate::memory::Now::system()) {
@@ -2334,7 +2349,7 @@ impl BrianApp {
                     self.show_window(ctx, Why::Tray);
                 }
                 crate::tray::TrayEvent::ToggleBubble => self.set_bubble(!self.bubble_on, None),
-                crate::tray::TrayEvent::ToggleListening => self.toggle_listening(),
+                crate::tray::TrayEvent::ToggleListening => self.listening_switch(),
                 crate::tray::TrayEvent::Quit => {
                     crate::runlog::line("quit from tray");
                     self.quit(ctx, "Quit Brian (tray menu)");
@@ -2360,6 +2375,8 @@ impl eframe::App for BrianApp {
         let events = self.hotkeys.as_ref().map(|h| h.poll()).unwrap_or_default();
         for ev in events {
             match ev {
+                // the talk key does nothing while the sentences are being read
+                HotkeyEvent::TalkPressed | HotkeyEvent::TalkReleased if self.teaching() => self.key_talk = false,
                 HotkeyEvent::TalkPressed => {
                     crate::runlog::line("hotkey down");
                     self.stop_voice();
@@ -2434,6 +2451,7 @@ impl eframe::App for BrianApp {
         #[cfg(feature = "remote")]
         self.remote_tick();
         self.vad_tick();
+        self.my_voice_tick(ctx);
 
         if self.busy || self.recorder.is_some() || self.level > 0.0 || self.item.is_some() || self.confirm.is_some() || self.next_command.is_some() || matches!(self.pick, Pick::Capturing(_)) {
             ctx.request_repaint_after(Duration::from_millis(16));
@@ -2950,6 +2968,7 @@ fn render_settings(r: &mut crate::preview::Renderer, w: f32, h: f32, ppp: f32, s
                 mem: &mem_view,
                 mem_ui: &mut mem_ui,
                 rules_ui: &mut rules_ui,
+                your_voice: &Default::default(),
             };
             view::settings_page(ui, &mut section, &mut cx);
         });
@@ -3112,7 +3131,7 @@ fn newlook(dir: &str, outputs: &mut Vec<String>) -> anyhow::Result<()> {
                         Page::Setup => setup_screen::newlook_setup(ui, name),
                         _ => {
                             let mut section = if name == "settings-permissions" { Section::Permissions } else { Section::General };
-                            let mut cx = SettingsCtx { edit: &mut edit, models: &[], mics: &["Microphone Array (Realtek)".to_string()], show_key: &mut show_key, testing: false, test_msg: None, live_mode: PermMode::Remember, allowed: &allowed, bypass_confirm: false, reduce_motion: &mut reduce, show_cursor: &mut cursor, bubble_on: &mut bub, talk_label: "F9", voice_reason: None, voice_note: None, pick: view::PickView::Idle, pick_msg: None, mem: &mem_view, mem_ui: &mut mem_ui, rules_ui: &mut rules_ui };
+                            let mut cx = SettingsCtx { edit: &mut edit, models: &[], mics: &["Microphone Array (Realtek)".to_string()], show_key: &mut show_key, testing: false, test_msg: None, live_mode: PermMode::Remember, allowed: &allowed, bypass_confirm: false, reduce_motion: &mut reduce, show_cursor: &mut cursor, bubble_on: &mut bub, talk_label: "F9", voice_reason: None, voice_note: None, pick: view::PickView::Idle, pick_msg: None, mem: &mem_view, mem_ui: &mut mem_ui, rules_ui: &mut rules_ui, your_voice: &Default::default() };
                             view::settings_page(ui, &mut section, &mut cx);
                         }
                     });

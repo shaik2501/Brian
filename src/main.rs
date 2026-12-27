@@ -29,6 +29,7 @@ mod cdp;
 mod ocr;
 mod everything;
 mod vad;
+mod voiceid;
 mod settings_bubble;
 mod settings_connectors;
 mod settings_memory;

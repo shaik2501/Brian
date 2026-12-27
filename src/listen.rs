@@ -4,6 +4,7 @@
 //! or sent.
 use crate::answer::{self, Heard};
 use crate::settings::Settings;
+use crate::voiceid::{self, Who};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -143,6 +144,10 @@ pub enum Act {
     NeedsName,
     /// said to Brian at a card, but neither allow nor deny
     Unclear(String),
+    /// an allow in a voice that may not be the user's
+    NotSure,
+    /// something to do, in a voice that may not be the user's: only the note that it didn't sound like them
+    NotYou,
 }
 
 const DENY_ALONE: [&str; 12] = ["deny", "deny it", "deny that", "deny this", "denied", "denny", "no", "nope", "cancel", "don't", "dont allow", "don't allow"];
@@ -218,6 +223,102 @@ pub fn gate(text: &str, s: &Situation) -> Act {
         return Act::Drop;
     }
     if s.busy { Act::Correct(rest) } else { Act::Command(rest) }
+}
+
+// ---------------------------------------------------------------- only listen to my voice
+
+/// Whose voice a sentence was in. With the check off every sentence is `Sure`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Voice {
+    /// the user's, surely enough to allow something
+    #[default]
+    Sure,
+    /// the user's, but not surely enough to allow something
+    NotSure,
+    /// perhaps the user's: heard only while a job runs or a card is open
+    Unsure,
+    /// somebody else's
+    Other,
+}
+
+impl Voice {
+    /// Taken as the user's own.
+    pub fn own(self) -> bool {
+        matches!(self, Voice::Sure | Voice::NotSure)
+    }
+}
+
+/// What a voice that is not taken as the user's may still do while a job runs or a card is open: say stop, deny or end, in a short sentence.
+const OTHER_MAX_SECS: f32 = 3.0;
+
+/// What happens to a checked sentence, before anything is transcribed.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Admit {
+    Hear(Voice),
+    /// dropped, and the user is told: it may have been them
+    NotYou,
+    /// dropped without a word
+    Silent,
+}
+
+pub fn admit(who: Who, sure: bool, secs: f32, urgent: bool) -> Admit {
+    match who {
+        Who::Me => Admit::Hear(if sure { Voice::Sure } else { Voice::NotSure }),
+        Who::Unsure if urgent && secs <= OTHER_MAX_SECS => Admit::Hear(Voice::Unsure),
+        Who::NotMe if urgent && secs <= OTHER_MAX_SECS => Admit::Hear(Voice::Other),
+        Who::Unsure => Admit::NotYou,
+        Who::NotMe => Admit::Silent,
+    }
+}
+
+/// The last word on what a voice may do. Every gate decision goes through here.
+pub fn by_voice(act: Act, voice: Voice) -> Act {
+    match voice {
+        Voice::Sure => act,
+        Voice::NotSure if act == Act::Allow => Act::NotSure,
+        Voice::NotSure => act,
+        Voice::Unsure | Voice::Other if matches!(act, Act::Stop | Act::Deny | Act::End) => act,
+        Voice::Unsure => match act {
+            Act::Drop => Act::Drop,
+            Act::Allow | Act::NotSure => Act::NotSure,
+            _ => Act::NotYou,
+        },
+        Voice::Other => Act::Drop,
+    }
+}
+
+pub const CANT_CHECK: &str = "I can't check your voice, so I'm not listening. Open Settings > Voice to fix it or turn the check off.";
+
+/// The model and the saved voice, loaded when listening starts.
+struct Checker {
+    model: voiceid::VoiceId,
+    mean: Vec<f32>,
+    bar: f32,
+}
+
+impl Checker {
+    fn new(model: voiceid::VoiceId, print: &voiceid::Print, strictness: &str) -> Checker {
+        Checker { model, mean: print.mean(), bar: voiceid::bar(print, strictness) }
+    }
+    fn load(strictness: &str) -> anyhow::Result<Checker> {
+        let print = voiceid::Print::load()?;
+        Ok(Checker::new(voiceid::VoiceId::load()?, &print, strictness))
+    }
+    /// Check one sentence. The log line holds numbers and the verdict, never words.
+    fn check(&mut self, wav: &[u8], urgent: bool) -> anyhow::Result<Admit> {
+        let t = Instant::now();
+        let samples = voiceid::wav_samples(wav)?;
+        let secs = voiceid::speech_secs(&samples);
+        let score = voiceid::cosine(&self.model.embed(&samples)?, &self.mean);
+        let who = voiceid::judge(score, secs, self.bar);
+        let verdict = match who {
+            Who::Me => "me",
+            Who::Unsure => "unsure",
+            Who::NotMe => "not me",
+        };
+        crate::runlog::line(&format!("listening: voice {score:.2} (bar {:.2}) {verdict}, {secs:.1} s, {} ms", voiceid::bar_for(secs, self.bar), t.elapsed().as_millis()));
+        Ok(admit(who, voiceid::sure(score, self.bar), secs, urgent))
+    }
 }
 
 // ---------------------------------------------------------------- the listening session
@@ -341,7 +442,9 @@ pub fn locked() -> bool {
 // ---------------------------------------------------------------- the threads
 
 pub enum Msg {
-    Heard { text: String, started: Instant, playing: bool },
+    Heard { text: String, started: Instant, playing: bool, voice: Voice },
+    /// a sentence that may have been the user's was dropped by the voice check
+    NotYou,
     /// the sound could not be made into words (a repetition loop)
     Unclear,
     /// listening cannot go on; the words to show
@@ -351,6 +454,8 @@ pub enum Msg {
 pub struct Listener {
     pub rx: mpsc::Receiver<Msg>,
     stop: Arc<AtomicBool>,
+    /// set by the window while a job runs or a permission card is open
+    pub urgent: Arc<AtomicBool>,
 }
 
 impl Drop for Listener {
@@ -375,6 +480,7 @@ struct Utterance {
     wav: Vec<u8>,
     started: Instant,
     playing: bool,
+    voice: Voice,
 }
 
 fn another_app_playing() -> bool {
@@ -425,53 +531,111 @@ fn keep_newest<T>(waiting: &mut VecDeque<T>) -> usize {
     extra
 }
 
+/// When too much waits, voices not taken as the user's go first: they must not push out the user's own sentence.
+fn shed_others(waiting: &mut VecDeque<Utterance>) {
+    while waiting.len() > 2 {
+        let Some(i) = waiting.iter().position(|u| !u.voice.own()) else { break };
+        waiting.remove(i);
+    }
+}
+
 /// Is this sound to be thrown away? While the talk key records, and while Brian's own voice is playing (and a
 /// moment after), so it can never give itself a command or a permission.
 pub(crate) fn deaf(muted: &AtomicBool) -> bool {
     muted.load(Ordering::SeqCst) || crate::tts::speaking_within(crate::tts::TAIL_MS)
 }
 
+type Transcribe = Box<dyn Fn(&[u8]) -> anyhow::Result<String> + Send>;
+
 /// Start listening. `muted` is true while the talk key records: that speech is the key's, not ours.
+/// With "only my voice" on, nothing starts unless the voice can be checked.
 pub fn start(s: Settings, source: Source, muted: Arc<AtomicBool>, wake: Box<dyn Fn() + Send>) -> Result<Listener, String> {
+    let checker = if s.only_my_voice {
+        Some(Checker::load(&s.voice_strictness).map_err(|e| {
+            crate::runlog::line(&format!("listening: the voice check could not load: {}", crate::runlog::sanitize(&e.to_string())));
+            CANT_CHECK.to_string()
+        })?)
+    } else {
+        None
+    };
+    let s2 = s.clone();
+    // a runtime for each utterance, as the talk key does: a kept connection goes stale in a pause
+    let transcribe: Transcribe = Box::new(move |wav| tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(anyhow::Error::from).and_then(|rt| rt.block_on(crate::stt::heard(wav, &s2))));
+    run(s, source, muted, wake, checker, transcribe)
+}
+
+fn run(s: Settings, source: Source, muted: Arc<AtomicBool>, wake: Box<dyn Fn() + Send>, mut checker: Option<Checker>, transcribe: Transcribe) -> Result<Listener, String> {
     let mut vad = crate::vad::Vad::load().map_err(|_| VAD_FAILED.to_string())?;
     let mut input = match &source {
         Source::Mic(d) => Input::Mic(crate::audio::Stream16k::open(d).map_err(|_| "I couldn't open the microphone, so I'm not listening.".to_string())?),
         Source::Wav(p) => Input::Wav { path: p.clone(), queue: VecDeque::new(), last: Instant::now() },
     };
     let stop = Arc::new(AtomicBool::new(false));
+    let urgent = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel::<Msg>();
     let (utx, urx) = mpsc::channel::<Utterance>();
 
-    let (s2, stop2, tx2) = (s.clone(), stop.clone(), tx.clone());
+    let (stop2, tx2, urgent2) = (stop.clone(), tx.clone(), urgent.clone());
     std::thread::Builder::new()
         .name("brian-listen-stt".into())
         .spawn(move || {
-            let mut failures = 0;
+            let (mut failures, mut check_failures) = (0, 0);
             let mut waiting = VecDeque::new();
             loop {
+                let mut arrived = Vec::new();
                 if waiting.is_empty() {
                     let Ok(u) = urx.recv() else { break };
+                    arrived.push(u);
+                }
+                arrived.extend(urx.try_iter());
+                if stop2.load(Ordering::SeqCst) {
+                    break;
+                }
+                // the voice is checked first: what is not the user's is never made into words
+                for mut u in arrived {
+                    if let Some(c) = checker.as_mut() {
+                        match c.check(&u.wav, urgent2.load(Ordering::SeqCst)) {
+                            Ok(Admit::Hear(voice)) => {
+                                check_failures = 0;
+                                u.voice = voice;
+                            }
+                            Ok(dropped) => {
+                                check_failures = 0;
+                                if dropped == Admit::NotYou {
+                                    let _ = tx2.send(Msg::NotYou);
+                                    wake();
+                                }
+                                continue;
+                            }
+                            Err(e) => {
+                                check_failures += 1;
+                                crate::runlog::line(&format!("listening: a voice check failed: {}", crate::runlog::sanitize(&e.to_string())));
+                                if check_failures >= 3 {
+                                    let _ = tx2.send(Msg::Failed(CANT_CHECK));
+                                    wake();
+                                }
+                                continue;
+                            }
+                        }
+                    }
                     waiting.push_back(u);
                 }
-                waiting.extend(urx.try_iter());
+                shed_others(&mut waiting);
                 if keep_newest(&mut waiting) > 0 {
                     crate::runlog::line("listening: behind; an older sentence was skipped");
                 }
                 let Some(u) = waiting.pop_front() else { continue };
-                if stop2.load(Ordering::SeqCst) {
-                    break;
-                }
-                // a runtime for each utterance, as the talk key does: a kept connection goes stale in a pause
-                let heard = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(anyhow::Error::from).and_then(|rt| rt.block_on(crate::stt::heard(&u.wav, &s2)));
-                match heard {
+                match transcribe(&u.wav) {
                     Ok(text) => {
                         failures = 0;
                         if crate::stt::is_repetition_loop(&text) {
                             crate::runlog::line("listening: a repetition loop was dropped");
-                            let _ = tx2.send(Msg::Unclear);
-                            wake();
+                            if u.voice.own() {
+                                let _ = tx2.send(Msg::Unclear);
+                                wake();
+                            }
                         } else if !text.is_empty() {
-                            let _ = tx2.send(Msg::Heard { text, started: u.started, playing: u.playing });
+                            let _ = tx2.send(Msg::Heard { text, started: u.started, playing: u.playing, voice: u.voice });
                             wake();
                         }
                     }
@@ -539,19 +703,23 @@ pub fn start(s: Settings, source: Source, muted: Arc<AtomicBool>, wake: Box<dyn 
                     if let Some(samples) = done {
                         playing = playing || another_app_playing();
                         if let Ok(wav) = crate::audio::Recorder::finish(samples) {
-                            let _ = utx.send(Utterance { wav, started, playing });
+                            let _ = utx.send(Utterance { wav, started, playing, voice: Voice::Sure });
                         }
                     }
                 });
             }
         })
         .map_err(|e| e.to_string())?;
-    Ok(Listener { rx, stop })
+    Ok(Listener { rx, stop, urgent })
 }
 
 #[cfg(test)]
 #[path = "listen_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "listen_voice_tests.rs"]
+mod voice_tests;
 
 #[cfg(test)]
 mod backlog_tests {

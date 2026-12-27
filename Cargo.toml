@@ -1,6 +1,6 @@
 [package]
 name = "brian"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2021"
 license = "MIT"
 description = "A voice assistant for Windows: say it, and Brian does it on your screen."

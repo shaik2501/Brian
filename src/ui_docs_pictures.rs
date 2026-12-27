@@ -183,7 +183,7 @@ fn draw(shot: Shot, light: bool) -> image::RgbaImage {
                     Shot::Voice => Section::Voice,
                     _ => Section::General,
                 };
-                let mut cx = SettingsCtx { edit: &mut edit, models: &[], mics: &["Built-in microphone".to_string()], show_key: &mut show_key, testing: false, test_msg: None, live_mode: PermMode::Remember, allowed: &[], bypass_confirm: false, reduce_motion: &mut reduce, show_cursor: &mut cursor, bubble_on: &mut bub, talk_label: "F9", voice_reason: None, voice_note: None, pick: view::PickView::Idle, pick_msg: None, mem: &mem_view, mem_ui: &mut mem_ui, rules_ui: &mut rules_ui };
+                let mut cx = SettingsCtx { edit: &mut edit, models: &[], mics: &["Built-in microphone".to_string()], show_key: &mut show_key, testing: false, test_msg: None, live_mode: PermMode::Remember, allowed: &[], bypass_confirm: false, reduce_motion: &mut reduce, show_cursor: &mut cursor, bubble_on: &mut bub, talk_label: "F9", voice_reason: None, voice_note: None, pick: view::PickView::Idle, pick_msg: None, mem: &mem_view, mem_ui: &mut mem_ui, rules_ui: &mut rules_ui, your_voice: &Default::default() };
                 view::settings_page(ui, &mut section, &mut cx);
             }
         });

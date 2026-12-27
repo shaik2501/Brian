@@ -72,3 +72,6 @@ setup-record.toml
 /memory-dev/
 /assets/bubble-preview.png
 /assets/icon-preview.png
+
+# The saved voice (voiceid.rs)
+my_voice.dat

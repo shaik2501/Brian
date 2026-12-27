@@ -100,7 +100,7 @@ impl State {
     }
     fn draw(&mut self, ui: &mut egui::Ui) {
         let (mut reduce, mut show_key) = (false, false);
-        let mut cx = SettingsCtx { edit: &mut self.edit, models: &[], mics: &["Example microphone".to_string()], show_key: &mut show_key, testing: false, test_msg: None, live_mode: PermMode::Remember, allowed: &[], bypass_confirm: false, reduce_motion: &mut reduce, show_cursor: &mut self.cursor, bubble_on: &mut self.bubble, talk_label: "F9", voice_reason: self.voice_reason.as_deref(), voice_note: self.voice_note.as_deref(), pick: view::PickView::Idle, pick_msg: None, mem: &self.mem, mem_ui: &mut self.mem_ui, rules_ui: &mut self.rules_ui };
+        let mut cx = SettingsCtx { edit: &mut self.edit, models: &[], mics: &["Example microphone".to_string()], show_key: &mut show_key, testing: false, test_msg: None, live_mode: PermMode::Remember, allowed: &[], bypass_confirm: false, reduce_motion: &mut reduce, show_cursor: &mut self.cursor, bubble_on: &mut self.bubble, talk_label: "F9", voice_reason: self.voice_reason.as_deref(), voice_note: self.voice_note.as_deref(), pick: view::PickView::Idle, pick_msg: None, mem: &self.mem, mem_ui: &mut self.mem_ui, rules_ui: &mut self.rules_ui, your_voice: &Default::default() };
         let acts = view::settings_page(ui, &mut self.section, &mut cx);
         self.acts.extend(acts);
     }

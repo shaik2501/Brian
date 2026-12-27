@@ -7,7 +7,7 @@
 <p align="center">Say it. Brian does it on your screen.</p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.2.4-4A459F" alt="Version 0.2.4">
+  <img src="https://img.shields.io/badge/version-0.2.5-4A459F" alt="Version 0.2.5">
   <img src="https://img.shields.io/badge/Windows-11-4A459F" alt="Windows 11">
   <img src="https://img.shields.io/badge/built%20with-Rust-4A459F" alt="Built with Rust">
   <img src="https://img.shields.io/badge/licence-MIT-4A459F" alt="Licence: MIT">
@@ -156,6 +156,7 @@ This installs Whisper, which turns your voice into text on your PC.
 | With an NVIDIA card: Whisper and the large turbo model | about 1.3 GB | github.com (ggml-org), huggingface.co |
 | Without one: Whisper for the processor and the small English model | about 200 MB | the same |
 | Silero voice detector and ONNX Runtime (step 4) | about 100 MB | github.com (snakers4, microsoft) |
+| WeSpeaker voice check (Settings, Voice; only if you press Download) | about 27 MB | huggingface.co (Wespeaker) |
 
 The files go into a `tools` folder next to `brian.exe`. If that folder cannot be written to, they go into `%LOCALAPPDATA%\Brian\tools`.
 
@@ -233,6 +234,8 @@ This needs the Speech and Hands-free setup steps.
 3. To stop, say "Brian, end listening".
 
 If Brian asks a question, you can usually answer without the name. Listening also ends after 10 minutes with nothing said to Brian, and when Windows locks or sleeps.
+
+**Only listen to my voice.** In Settings, Voice, Brian can learn your voice from 5 short sentences. With the switch on, hands-free listening ignores other people and the TV. Anyone can still say stop or deny, and holding the talk key works for anyone. The check runs on this computer and the recordings are not kept. It stops accidents, but it is not a security lock: a recording of you could fool it.
 
 ### The bubble
 
@@ -561,6 +564,7 @@ The setup downloads these from their own sites. They are not part of Brian's dow
 | [whisper.cpp](https://github.com/ggml-org/whisper.cpp) | MIT |
 | [Whisper speech models](https://huggingface.co/ggerganov/whisper.cpp) | MIT |
 | [Silero voice detector](https://github.com/snakers4/silero-vad) | MIT |
+| [WeSpeaker voice check](https://huggingface.co/Wespeaker/wespeaker-voxceleb-resnet34) | Apache-2.0 |
 | [ONNX Runtime](https://github.com/microsoft/onnxruntime) | MIT |
 
 The voice files for spoken replies are not installed by the setup. Their terms are on the [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M) and [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) pages.

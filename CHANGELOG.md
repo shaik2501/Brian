@@ -4,6 +4,12 @@ All notable changes to Brian. The format follows [Keep a Changelog](https://keep
 
 Versions 0.2.1 and 0.2.2 were not published as downloads. Their changes come with 0.2.3.
 
+## [0.2.5] - 2026-12-27
+
+### Added
+
+- "Only listen to my voice" (Settings, Voice). Brian learns your voice from 5 short sentences, and hands-free listening then ignores other people and the TV. Off by default. It needs a 27 MB download, which you start yourself, and runs on your computer. So far it has been tested with computer-made voices only. It is not a security lock.
+
 ## [0.2.4] - 2026-12-25
 
 ### Added

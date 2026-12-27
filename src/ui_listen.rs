@@ -8,7 +8,22 @@ pub(super) struct Listening {
     listener: listen::Listener,
     lock_checked: Instant,
     wall: std::time::SystemTime,
+    /// how the voice was to be checked when the listener started
+    voice_check: VoiceCheck,
+    /// when "That didn't sound like you." was last shown
+    not_you_shown: Option<Instant>,
 }
+
+/// None = the check is off; else how strict, and which saved voice.
+type VoiceCheck = Option<(String, u64)>;
+
+fn voice_check(s: &Settings) -> VoiceCheck {
+    s.only_my_voice.then(|| (s.voice_strictness.clone(), crate::voiceid::generation()))
+}
+
+const NOT_SURE_HINT: &str = "I'm not sure that was you. Say it again, or click Allow.";
+const NOT_YOU: &str = "That didn't sound like you.";
+const NOT_YOU_GAP: Duration = Duration::from_secs(10);
 
 pub(super) const CARD_HINT: &str = "Say \"Brian, allow it\" or \"deny\"";
 
@@ -40,8 +55,7 @@ impl BrianApp {
         }
     }
 
-    fn start_listening(&mut self) {
-        let s = self.settings.read().unwrap().clone();
+    fn open_listener(&self, s: Settings) -> Result<listen::Listener, String> {
         let source = if test_instance() {
             // never the real microphone in a test instance: `mic.wav` next to the program stands in for it
             listen::Source::Wav(std::env::current_exe().ok().and_then(|p| Some(p.parent()?.join("mic.wav"))).unwrap_or_default())
@@ -49,12 +63,18 @@ impl BrianApp {
             listen::Source::Mic(s.mic_device.clone())
         };
         let ctx = self.ctx.clone();
-        let started = crate::stt::local_available(&s).map_err(str::to_string).and_then(|_| listen::start(s, source, self.listen_muted.clone(), Box::new(move || ctx.request_repaint())));
+        crate::stt::local_available(&s).map_err(str::to_string).and_then(|_| listen::start(s, source, self.listen_muted.clone(), Box::new(move || ctx.request_repaint())))
+    }
+
+    fn start_listening(&mut self) {
+        let s = self.settings.read().unwrap().clone();
+        let check = voice_check(&s);
+        let started = self.open_listener(s);
         match started {
             Ok(listener) => {
                 crate::stt::set_listening(true);
                 crate::watch::set_listening(true);
-                self.listening = Some(Listening { session: listen::Session::new(Instant::now()), listener, lock_checked: Instant::now(), wall: std::time::SystemTime::now() });
+                self.listening = Some(Listening { session: listen::Session::new(Instant::now()), listener, lock_checked: Instant::now(), wall: std::time::SystemTime::now(), voice_check: check, not_you_shown: None });
                 crate::runlog::line("listening: started");
                 self.listen_line("I'm listening. Start with \"Brian\".");
                 self.warm_voice();
@@ -73,6 +93,39 @@ impl BrianApp {
         crate::watch::set_listening(false);
         crate::runlog::line(&format!("listening: ended; {} not for Brian", l.session.dropped));
         self.listen_line(why);
+    }
+
+    /// The voice setting or the saved voice changed: a new listener takes it up, or listening ends.
+    fn follow_voice_setting(&mut self) {
+        // asked every tick: the settings are copied only when the check really changed
+        let (s, check) = {
+            let s = self.settings.read().unwrap();
+            let check = voice_check(&s);
+            if self.listening.as_ref().is_none_or(|l| l.voice_check == check) {
+                return;
+            }
+            (s.clone(), check)
+        };
+        match self.open_listener(s) {
+            Ok(listener) => {
+                if let Some(l) = self.listening.as_mut() {
+                    l.listener = listener;
+                    l.voice_check = check;
+                    crate::runlog::line("listening: restarted for the voice setting");
+                }
+            }
+            Err(e) => self.end_listening(&e),
+        }
+    }
+
+    /// Said at most once in ten seconds, and never over a card or a question.
+    fn not_you(&mut self) {
+        let asking = self.confirm.is_some() || self.agent.open_question().is_some() || (!self.agent.is_busy() && self.agent.ended_question().is_some());
+        let Some(l) = self.listening.as_mut() else { return };
+        if !asking && l.not_you_shown.is_none_or(|t| t.elapsed() >= NOT_YOU_GAP) {
+            l.not_you_shown = Some(Instant::now());
+            self.show_text(BoxKind::Error, NOT_YOU);
+        }
     }
 
     fn listen_line(&mut self, text: &str) {
@@ -116,8 +169,12 @@ impl BrianApp {
             _ => {}
         }
         // while the talk key records, the speech is the key's: it must not arrive twice
-        self.listen_muted.store(self.recorder.is_some() || self.key_talk || self.tap.pending(), Ordering::SeqCst);
+        self.listen_muted.store(self.recorder.is_some() || self.key_talk || self.tap.pending() || self.teaching(), Ordering::SeqCst);
+        // before anything it heard is acted on
+        self.follow_voice_setting();
+        let urgent = self.agent.is_busy() || self.confirm.is_some();
         let Some(l) = self.listening.as_mut() else { return };
+        l.listener.urgent.store(urgent, Ordering::SeqCst);
         self.ctx.request_repaint_after(Duration::from_millis(100));
         let slept = l.wall.elapsed().is_ok_and(|d| d > Duration::from_secs(30));
         l.wall = std::time::SystemTime::now();
@@ -139,7 +196,8 @@ impl BrianApp {
             return;
         }
         match l.listener.rx.try_recv() {
-            Ok(listen::Msg::Heard { text, started, playing }) => self.heard(text, started, playing),
+            Ok(listen::Msg::Heard { text, started, playing, voice }) => self.heard(text, started, playing, voice),
+            Ok(listen::Msg::NotYou) => self.not_you(),
             Ok(listen::Msg::Unclear) => self.show_text(BoxKind::Error, "I didn't catch that."),
             Ok(listen::Msg::Failed(why)) => self.end_listening(why),
             Err(_) => {}
@@ -147,7 +205,7 @@ impl BrianApp {
     }
 
     /// One transcribed utterance. Nothing of it is kept unless it was for Brian.
-    fn heard(&mut self, text: String, started: Instant, playing: bool) {
+    fn heard(&mut self, text: String, started: Instant, playing: bool, voice: listen::Voice) {
         let busy = self.agent.is_busy();
         // a question a running job waits on, or the one the last job ended with
         let question = match (self.confirm.is_some(), busy) {
@@ -166,19 +224,29 @@ impl BrianApp {
                 playing,
             },
         );
+        let act = listen::by_voice(act, voice);
         let Some(l) = self.listening.as_mut() else { return };
-        l.session.note(&act, Instant::now());
+        // a voice not taken as the user's never moves the quiet clock or uses up the "Yes?"
+        let own = voice.own();
+        if own {
+            l.session.note(&act, Instant::now());
+        }
         if act == Act::Drop {
-            if l.session.dropped % 10 == 0 {
+            if own && l.session.dropped % 10 == 0 {
                 crate::runlog::line(&format!("listening: {} not for Brian", l.session.dropped));
             }
+            return;
+        }
+        // nothing of its words is shown or kept
+        if act == Act::NotYou {
+            self.not_you();
             return;
         }
         let log_words = self.settings.read().unwrap().log_transcripts;
         crate::runlog::transcript(&text, log_words);
         let card = self.confirm.clone();
         match act {
-            Act::Drop => {}
+            Act::Drop | Act::NotYou => {}
             Act::Yes => self.show_text(BoxKind::Say, "Yes?"),
             Act::End => self.end_listening("I stopped listening."),
             // with nothing running there is nothing to stop, and "stop" is never sent as a command
@@ -218,6 +286,11 @@ impl BrianApp {
             Act::NeedsName => {
                 crate::runlog::line("listening: card answer: needs the name");
                 self.perm_note = Some(CARD_HINT.into());
+                self.agent.control(Control::Rearm);
+            }
+            Act::NotSure => {
+                crate::runlog::line("listening: card answer: not sure of the voice");
+                self.perm_note = Some(NOT_SURE_HINT.into());
                 self.agent.control(Control::Rearm);
             }
             Act::Unclear(t) => {

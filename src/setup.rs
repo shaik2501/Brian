@@ -153,6 +153,11 @@ pub fn vad_model() -> PathBuf {
     current(r"silero-vad\silero_vad.onnx")
 }
 
+/// The voice check's model (voiceid.rs).
+pub fn speaker_model() -> PathBuf {
+    current(r"speaker\voxceleb_resnet34.onnx")
+}
+
 /// The runtime library the setup downloads.
 pub fn tools_dll() -> PathBuf {
     current(r"onnxruntime\onnxruntime.dll")
@@ -284,13 +289,14 @@ impl Component {
     }
 }
 
-pub const COMPONENTS: [Component; 6] = [
+pub const COMPONENTS: [Component; 7] = [
     Component { id: "whisper-cuda", name: "Whisper for NVIDIA cards", url: "https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-win-cuda-12.4.0-x64.zip", size: 735_571_214, sha256: "34f872ce724ca1ff0a4afca481853e5ee74250f8cb22153e499f953562846039", licence: "MIT", from: "github.com (ggml-org)", unpacked: 2_200_000_000, wanted: Some("whisper-server.exe"), only_wanted: false, target: r"whisper\bin" },
     Component { id: "whisper-cpu", name: "Whisper for the processor", url: "https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip", size: 9_168_428, sha256: "ecca07b277d943e9b9f4712856a144b857271a6b333104e511e1988e80db582b", licence: "MIT", from: "github.com (ggml-org)", unpacked: 60_000_000, wanted: Some("whisper-server.exe"), only_wanted: false, target: r"whisper\bin" },
     Component { id: "model-turbo", name: "Speech model (large turbo)", url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3-turbo-q5_0.bin", size: 574_041_195, sha256: "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2", licence: "MIT", from: "huggingface.co (ggerganov)", unpacked: 0, wanted: None, only_wanted: false, target: r"whisper\ggml-large-v3-turbo-q5_0.bin" },
     Component { id: "model-small", name: "Speech model (small English)", url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-small.en-q5_1.bin", size: 190_098_681, sha256: "bfdff4894dcb76bbf647d56263ea2a96645423f1669176f4844a1bf8e478ad30", licence: "MIT", from: "huggingface.co (ggerganov)", unpacked: 0, wanted: None, only_wanted: false, target: r"whisper\ggml-small.en-q5_1.bin" },
     Component { id: "silero", name: "Silero voice detector", url: "https://raw.githubusercontent.com/snakers4/silero-vad/57053ec6ef95ab4704d380e3ff5b98c2f093586c/src/silero_vad/data/silero_vad.onnx", size: 2_204_103, sha256: "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31", licence: "MIT", from: "raw.githubusercontent.com (snakers4)", unpacked: 0, wanted: None, only_wanted: false, target: r"silero-vad\silero_vad.onnx" },
     Component { id: "onnxruntime", name: "ONNX Runtime 1.32.0", url: "https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-win-x64-1.32.0.zip", size: 96_945_131, sha256: "aaa1d04fcf86bd31e84b90bc0cbde80e632bd0720dcc5d8ba05c4fe45c09d127", licence: "MIT", from: "github.com (microsoft)", unpacked: 600_000_000, wanted: Some("onnxruntime.dll"), only_wanted: true, target: "onnxruntime" },
+    Component { id: "speaker", name: "WeSpeaker voice check", url: "https://huggingface.co/Wespeaker/wespeaker-voxceleb-resnet34/resolve/ff1ac5bca8ef11e90662b879aa923979e0bd277b/voxceleb_resnet34.onnx", size: 26_534_127, sha256: "9fea6516d7ad6bf0a76c7689f5a49b65d330fad6dde96c91bb4435ffbfe056a1", licence: "Apache-2.0", from: "huggingface.co (Wespeaker)", unpacked: 0, wanted: None, only_wanted: false, target: r"speaker\voxceleb_resnet34.onnx" },
 ];
 
 pub fn component(id: &str) -> &'static Component {

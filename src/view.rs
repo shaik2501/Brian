@@ -508,6 +508,7 @@ pub struct SettingsCtx<'a> {
     pub mem: &'a MemView,
     pub mem_ui: &'a mut MemUi,
     pub rules_ui: &'a mut RulesUi,
+    pub your_voice: &'a crate::settings_voice::YourVoice,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -533,6 +534,7 @@ pub enum SAct {
     ClearAllowed,
     Quit,
     VoiceChanged,
+    MyVoice(crate::settings_voice::MyAct),
     PlaySample,
     CursorToggled,
     BubbleToggled,

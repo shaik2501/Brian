@@ -392,7 +392,7 @@ mod tests {
             let mem = crate::view::MemView::default();
             let (mut mem_ui, mut rules_ui) = (crate::view::MemUi::default(), crate::view::RulesUi::default());
             let mut out = self.ctx.run_ui(raw, |ui| {
-                let mut c = SettingsCtx { edit: &mut *edit, models: &[], mics: &[], show_key: &mut show_key, testing: false, test_msg: None, live_mode: PermMode::Remember, allowed: &allowed, bypass_confirm, reduce_motion: &mut reduce, show_cursor: &mut cursor, bubble_on: &mut bub, talk_label: "F9", voice_reason: None, voice_note: None, pick: PickView::Idle, pick_msg: None, mem: &mem, mem_ui: &mut mem_ui, rules_ui: &mut rules_ui };
+                let mut c = SettingsCtx { edit: &mut *edit, models: &[], mics: &[], show_key: &mut show_key, testing: false, test_msg: None, live_mode: PermMode::Remember, allowed: &allowed, bypass_confirm, reduce_motion: &mut reduce, show_cursor: &mut cursor, bubble_on: &mut bub, talk_label: "F9", voice_reason: None, voice_note: None, pick: PickView::Idle, pick_msg: None, mem: &mem, mem_ui: &mut mem_ui, rules_ui: &mut rules_ui, your_voice: &Default::default() };
                 if perms {
                     permissions(ui, &mut c, acts);
                 } else {

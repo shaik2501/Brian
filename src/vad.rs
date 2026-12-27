@@ -37,7 +37,7 @@ pub fn check() -> Result<()> {
     Vad::load()?.prob(&[0.0; CHUNK]).map(|_| ())
 }
 
-fn init_runtime() -> Result<&'static ort::environment::Environment> {
+pub(crate) fn init_runtime() -> Result<&'static ort::environment::Environment> {
     // only success is kept: the library may be installed while Brian runs
     static R: std::sync::OnceLock<ort::environment::Environment> = std::sync::OnceLock::new();
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());

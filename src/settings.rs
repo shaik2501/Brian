@@ -69,6 +69,10 @@ pub struct Settings {
     pub mic_preroll: bool,
     /// stop listening this many ms after you stop speaking (Silero VAD); 0 = only the key or the second click ends it
     pub vad_end_ms: u32,
+    /// nonstop listening obeys only the saved voice (see voiceid.rs); never turned on without a saved voice
+    pub only_my_voice: bool,
+    /// how sure the voice check must be: "relaxed", "normal" or "strict"
+    pub voice_strictness: String,
     /// write what you said into brian.log (off by default; only its length is logged otherwise)
     pub log_transcripts: bool,
     /// write typed commands and typed text into the job logs (off for new installs; files of finished setups that
@@ -235,6 +239,8 @@ impl Default for Settings {
             whisper_language: "en".into(),
             mic_preroll: true,
             vad_end_ms: 500,
+            only_my_voice: false,
+            voice_strictness: "normal".into(),
             log_transcripts: false,
             log_commands: false,
             routines_on: true,
